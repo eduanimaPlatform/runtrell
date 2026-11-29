@@ -31,6 +31,15 @@ count failure or an unusable reply prevents inference.
 [File inputs](https://developers.openai.com/api/docs/guides/file-inputs) ·
 [Image tokenization](https://developers.openai.com/api/docs/guides/images-vision).
 
+A failed count reports `INPUT_TOKEN_COUNT_UNAVAILABLE` with a
+`provider_diagnostic` in phase `pre_send`. The inference request is
+`definitely_not_sent` and the attempt settles at zero. The diagnostic records
+the HTTP status when available and validated error type, code, and parameter
+from the count response. For local failures, `provider_code` may instead be
+`request_builder`, `transport_error`, `response_too_large`, or
+`invalid_response`. Provider messages, response headers, and credentials are
+excluded. The count response body is limited to 4 KiB.
+
 Resolution rejects unknown IDs, disabled features and unverified bindings
 before acquiring credentials.
 The host also pins the model retry policy (`max_attempts`, `backoff`, `max_elapsed`,

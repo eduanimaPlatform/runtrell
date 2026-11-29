@@ -2065,6 +2065,131 @@ async fn bundled_model_requires_reservation_and_settles_once() {
 
 #[cfg(feature = "openai")]
 #[tokio::test]
+async fn managed_input_count_failure_preserves_safe_diagnostic() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    use runtrell::memory::MemoryStore;
+    use runtrell_testkit::{
+        BusinessTool, DecisionFinalizer, DecisionValidator, FakePolicy, TestClock,
+    };
+
+    for (status, body, provider_type, provider_code, provider_param) in [
+        (
+            Some(401),
+            json!({"error":{"type":"invalid_request_error","code":"expired_secret_key",
+                "param":"api_key","message":"PRIVATE-MESSAGE FIXTURE-KEY"}}).to_string(),
+            Some("invalid_request_error"), Some("expired_secret_key"), Some("api_key"),
+        ),
+        (
+            Some(403),
+            json!({"error":{"type":"permission_error","code":"FIXTURE-KEY","param":"invalid param"}}).to_string(),
+            Some("permission_error"), None, None,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}).to_string(),
+            Some("rate_limit_error"), Some("rate_limit_exceeded"), None,
+        ),
+        (
+            Some(200),
+            json!({"error":{"type":"invalid_request_error","code":"invalid_value","param":"input"}}).to_string(),
+            Some("invalid_request_error"),
+            Some("invalid_value"),
+            Some("input"),
+        ),
+        (Some(502), "Bad gateway".into(), None, None, None),
+        (None, String::new(), None, Some("transport_error"), None),
+        (Some(200), "{".into(), None, Some("invalid_response"), None),
+        (Some(200), json!({"object":"response.input_tokens","input_tokens":"5"}).to_string(),
+            None, Some("invalid_response"), None),
+        (Some(200), "x".repeat(4097), None, Some("response_too_large"), None),
+    ] {
+        let response = status.map_or_else(String::new, |status| {
+            format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\nx-request-id: PRIVATE-HEADER\r\n\r\n{body}", body.len())
+        });
+        let (url, server) = raw_server_at_least(response, 1).await;
+        let store = Arc::new(MemoryStore::default());
+        let account = store
+            .create_account("tenant", Amount::new(272_064, 700_000), None)
+            .await
+            .unwrap();
+        let run = store
+            .start(RunSpec::new(
+                "tenant",
+                "count-failure",
+                account.clone(),
+                "answer",
+            ))
+            .await
+            .unwrap();
+        let base = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let claim = store.claim(&run, "worker", base, 100_000).await.unwrap();
+        let clock = TestClock::default();
+        clock.set(base);
+        let mut model = connect_model(
+            "openai/gpt-6.2-sol",
+            None,
+            Connection {
+                run,
+                session: None,
+                credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+                attachment_resolver: None,
+                retry_policy: RetryPolicy::default(),
+                timeout_ms: 10_000,
+                context_cap: Some(272_000),
+                input_token_cap: None,
+                max_output_tokens: Some(64),
+                reasoning: Some("low".into()),
+            },
+        )
+        .unwrap();
+        model.0.config.endpoint = url;
+        let runtime = Runtime {
+            store: store.clone(),
+            model,
+            tools: Vec::<BusinessTool>::new(),
+            policy: FakePolicy::default(),
+            clock,
+            validator: Arc::new(DecisionValidator::default()),
+            finalizer: Arc::new(DecisionFinalizer),
+        };
+        let _ = runtime.drive(&claim).await;
+        let calls = server.await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].starts_with("POST /test/input_tokens "));
+        let account = store.account(&account).await.unwrap();
+        assert_eq!(account.used, Amount::default());
+        assert_eq!(account.reserved, Amount::default());
+        let op = store.operations(&claim.run).await.unwrap().remove(0);
+        assert!(op.settled);
+        let Some(ExternalResult::Failed {
+            code,
+            usage,
+            provider_diagnostic: Some(diagnostic),
+            ..
+        }) = op.result else {
+            panic!("missing count failure diagnostic for {status:?}");
+        };
+        assert_eq!(code, "INPUT_TOKEN_COUNT_UNAVAILABLE");
+        assert_eq!(usage.amount(), Ok(Amount::default()));
+        assert_eq!(diagnostic.phase, ProviderFailurePhase::PreSend);
+        assert_eq!(diagnostic.send_certainty, ProviderSendCertainty::DefinitelyNotSent);
+        assert_eq!(diagnostic.http_status, status);
+        assert_eq!(diagnostic.provider_type.as_deref(), provider_type);
+        assert_eq!(diagnostic.provider_code.as_deref(), provider_code);
+        assert_eq!(diagnostic.provider_param.as_deref(), provider_param);
+        assert!(diagnostic.request_id.is_none());
+        let serialized = serde_json::to_string(&diagnostic).unwrap();
+        for private in ["PRIVATE-MESSAGE", "PRIVATE-HEADER", "FIXTURE-KEY"] {
+            assert!(!serialized.contains(private));
+        }
+    }
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
 async fn managed_context_cap_counts_final_input_and_blocks_long_context() {
     let _outcomes = runtrell::test_outcomes::guard();
     use runtrell::memory::MemoryStore;

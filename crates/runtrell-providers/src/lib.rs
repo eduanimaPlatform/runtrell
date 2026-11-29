@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #![forbid(unsafe_code)]
 //! Optional, single-send ModelPort implementations. See docs/design/providers.md.
+//!
+//! Managed OpenAI Responses input-count failures use `INPUT_TOKEN_COUNT_UNAVAILABLE`.
+//! The attempt settles at zero with a pre-send diagnostic containing the count
+//! endpoint's HTTP status and safe error identifiers, or a local failure class
+//! in `provider_code`. The send certainty applies to inference.
 #[cfg(any(feature = "openai", feature = "gemini", feature = "openrouter"))]
 use runtrell::attachments::AttachmentResolver;
 pub use runtrell::models;

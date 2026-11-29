@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.6
+
+- Preserve HTTP status and safe error identifiers or a local failure class
+  when OpenAI Responses input-token counting fails. Inference remains unsent
+  and the attempt settles at zero.
+
 ## 0.11.5
 
 - Return `RenewOutcome::Released` when the current claim sealed an intermediate
@@ -194,7 +200,7 @@
   DELETE are rejected. `PgStore::{resume_held_in,settle_recovered_in}` let hosts
   commit their own audit in the same transaction, using the same transitions.
 
-## Unreleased
+## 0.11.6
 
 - OpenAI Images usage and unsettled-operation recovery. `OpenAiImages` now normalizes the
   `ImagesUsage` response itself (`runtrell_providers::openai_images_usage`) instead of the

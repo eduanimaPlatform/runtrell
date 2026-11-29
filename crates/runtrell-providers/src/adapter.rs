@@ -167,6 +167,18 @@ fn diagnostic(
         request_id: None,
     }
 }
+fn redact_credential(diagnostic: &mut ProviderDiagnostic, key: &ApiKey) {
+    for field in [
+        &mut diagnostic.provider_type,
+        &mut diagnostic.provider_code,
+        &mut diagnostic.provider_param,
+        &mut diagnostic.request_id,
+    ] {
+        if field.as_deref().is_some_and(|field| field.contains(&key.0)) {
+            *field = None;
+        }
+    }
+}
 fn invalid() -> Error {
     Error::Invalid("provider request or configuration".into())
 }
@@ -860,7 +872,22 @@ impl Adapter {
         body: &Value,
         authorization: HeaderValue,
         timeout: Duration,
-    ) -> Option<u64> {
+        key: &ApiKey,
+    ) -> std::result::Result<u64, ProviderDiagnostic> {
+        let count_diagnostic = |status, body: &Value| {
+            diagnostic(
+                ProviderFailurePhase::PreSend,
+                ProviderSendCertainty::DefinitelyNotSent,
+                status,
+                body,
+                self.wire,
+            )
+        };
+        let failure = |status, class: &str| {
+            let mut diagnostic = count_diagnostic(status, &Value::Null);
+            diagnostic.provider_code = SafeProviderField::try_from(class.to_owned()).ok();
+            diagnostic
+        };
         let input = Self::responses_input(body);
         let mut response = self
             .client
@@ -868,25 +895,66 @@ impl Adapter {
             .timeout(timeout)
             .header("authorization", authorization)
             .header("content-type", "application/json")
-            .body(serde_json::to_vec(&input).ok()?)
+            .body(serde_json::to_vec(&input).map_err(|_| failure(None, "request_builder"))?)
             .send()
             .await
-            .ok()?
-            .error_for_status()
-            .ok()?;
+            .map_err(|error| {
+                failure(
+                    None,
+                    if error.is_builder() {
+                        "request_builder"
+                    } else {
+                        "transport_error"
+                    },
+                )
+            })?;
+        let status = Some(response.status().as_u16());
+        let success = response.status().is_success();
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if bytes.len().checked_add(chunk.len())? > 4096 {
-                return None;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| failure(status, "transport_error"))?
+        {
+            if chunk.len() > 4096usize.saturating_sub(bytes.len()) {
+                return Err(failure(status, "response_too_large"));
             }
             bytes.extend_from_slice(&chunk);
         }
-        let value: Value = serde_json::from_slice(&bytes).ok()?;
-        (value["object"] == "response.input_tokens").then_some(())?;
-        value["input_tokens"].as_u64()
+        let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        if !success || value["error"].is_object() {
+            let mut diagnostic = count_diagnostic(status, &value);
+            redact_credential(&mut diagnostic, key);
+            return Err(diagnostic);
+        }
+        if value["object"] == "response.input_tokens"
+            && let Some(count) = value["input_tokens"].as_u64()
+        {
+            return Ok(count);
+        }
+        Err(failure(status, "invalid_response"))
     }
 
     pub(crate) fn unsent(&self, code: &str, reason: NonBillableReason) -> HttpResult {
+        self.unsent_with_diagnostic(
+            code,
+            reason,
+            diagnostic(
+                ProviderFailurePhase::PreSend,
+                ProviderSendCertainty::DefinitelyNotSent,
+                None,
+                &Value::Null,
+                self.wire,
+            ),
+        )
+    }
+
+    fn unsent_with_diagnostic(
+        &self,
+        code: &str,
+        reason: NonBillableReason,
+        diagnostic: ProviderDiagnostic,
+    ) -> HttpResult {
         HttpResult::Failure(HttpFailure {
             code: code.into(),
             usage: Usage {
@@ -894,13 +962,7 @@ impl Adapter {
                 ..Usage::non_billable(reason)
             },
             retry_after: None,
-            diagnostic: diagnostic(
-                ProviderFailurePhase::PreSend,
-                ProviderSendCertainty::DefinitelyNotSent,
-                None,
-                &Value::Null,
-                self.wire,
-            ),
+            diagnostic,
         })
     }
 
@@ -1082,17 +1144,28 @@ impl Adapter {
         if self.counts_responses_input() {
             let bound = input_bound.ok_or(Error::ReservationDenied)?;
             let start = Instant::now();
-            let count = self
-                .count_responses_input(endpoint, &body, value.clone(), timeout)
-                .await;
-            timeout = timeout.saturating_sub(start.elapsed());
-            let code = match count {
-                Some(count) if count > self.config.input_token_upper_bound => {
-                    Some("CONTEXT_CAP_EXCEEDED")
+            let count = match self
+                .count_responses_input(endpoint, &body, value.clone(), timeout, &key)
+                .await
+            {
+                Ok(count) => count,
+                Err(diagnostic) => {
+                    return Ok(self.unsent_with_diagnostic(
+                        "INPUT_TOKEN_COUNT_UNAVAILABLE",
+                        NonBillableReason::NotSent,
+                        diagnostic,
+                    ));
                 }
-                Some(count) if count > bound => Some("INPUT_TOKEN_ESTIMATE_EXCEEDED"),
-                Some(_) if !timeout.is_zero() => None,
-                _ => Some("INPUT_TOKEN_COUNT_UNAVAILABLE"),
+            };
+            timeout = timeout.saturating_sub(start.elapsed());
+            let code = if count > self.config.input_token_upper_bound {
+                Some("CONTEXT_CAP_EXCEEDED")
+            } else if count > bound {
+                Some("INPUT_TOKEN_ESTIMATE_EXCEEDED")
+            } else if timeout.is_zero() {
+                Some("INPUT_TOKEN_COUNT_UNAVAILABLE")
+            } else {
+                None
             };
             if let Some(code) = code {
                 return Ok(self.unsent(code, NonBillableReason::NotSent));
@@ -1160,16 +1233,7 @@ impl Adapter {
                 self.wire,
             );
             diagnostic.request_id = request_id.clone();
-            for field in [
-                &mut diagnostic.provider_type,
-                &mut diagnostic.provider_code,
-                &mut diagnostic.provider_param,
-                &mut diagnostic.request_id,
-            ] {
-                if field.as_deref().is_some_and(|field| field.contains(&key.0)) {
-                    *field = None;
-                }
-            }
+            redact_credential(&mut diagnostic, &key);
             diagnostic
         };
         let retry_header_present = response.headers().contains_key("retry-after");
