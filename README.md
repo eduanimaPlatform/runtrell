@@ -33,6 +33,9 @@ discarding partial tool calls and reserving a newly sized request. Hosts set
 `ModelPort::compaction_limits` selects the summary model, which the host port
 routes by request model. Original history and the active summary remain in the
 same Run checkpoint and survive resume. See [driver contracts](docs/design/api.md).
+Hosts can subscribe to driver lifecycle events, route asynchronous approvals,
+and track cancellation acceptance and stop confirmation. See the
+[observation and approval contract](docs/design/observation-and-approval.md).
 Schema failures return JSON Pointer, cause and hint diagnostics for repair.
 Host validators classify custom failures with `ValidationReceipt.repairable`.
 `RepairPolicy` sets optional count and time limits for validation repair.

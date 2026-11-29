@@ -324,6 +324,7 @@ fn admit_child(
     s.operations.insert(
         id.clone(),
         Operation {
+            approvals: Vec::new(),
             id,
             run: c.run.clone(),
             retired: false,
@@ -347,6 +348,62 @@ fn admit_child(
     );
     get_mut(s, &c.run)?.settlement = Progress::Pending;
     Ok(child)
+}
+impl PgStore {
+    async fn cancel_run(
+        &self,
+        h: &RunHandle,
+        reason: &str,
+        claim: Option<(&Claim, u64)>,
+    ) -> Result<()> {
+        self.tx(Scope::Run(h, Mode::Tree), |s| {
+            if let Some((claim, now)) = claim {
+                fence(s, claim, now, false)?;
+            }
+            if matches!(get(s, h)?.state, RunState::Terminal(Terminal::Cancelled(_))) {
+                return Ok(());
+            }
+            if matches!(get(s, h)?.state, RunState::Terminal(_)) {
+                return Err(Error::Closed);
+            }
+            let mut pending = vec![h.clone()];
+            while let Some(h) = pending.pop() {
+                pending.extend(
+                    s.runs
+                        .values()
+                        .filter(|r| r.spec.parent.as_ref() == Some(&h))
+                        .map(|r| r.handle.clone()),
+                );
+                if matches!(get(s, &h)?.state, RunState::Terminal(_)) {
+                    continue;
+                }
+                for op in s.operations.values_mut().filter(|op| op.run == h) {
+                    op.cancel_pending_approval();
+                }
+                let has_ops = s
+                    .operations
+                    .values()
+                    .any(|o| o.run == h && !o.settled && !o.abortable_on_cancel());
+                let r = get_mut(s, &h)?;
+                r.cancel = Some(reason.into());
+                r.state = RunState::Terminal(Terminal::Cancelled(reason.into()));
+                r.stop = if has_ops {
+                    Progress::Pending
+                } else {
+                    Progress::NotRequired
+                };
+                r.cleanup = if has_ops {
+                    Progress::Pending
+                } else {
+                    Progress::NotRequired
+                };
+                r.revision += 1;
+                s.queue.retain(|e| e.key != key(&h));
+            }
+            Ok(())
+        })
+        .await
+    }
 }
 impl RunStore for PgStore {
     fn supports_phases(&self) -> bool {
@@ -532,47 +589,11 @@ impl RunStore for PgStore {
         .await
     }
     async fn cancel(&self, h: &RunHandle, reason: &str) -> Result<()> {
-        self.tx(Scope::Run(h, Mode::Tree), |s| {
-            if matches!(get(s, h)?.state, RunState::Terminal(Terminal::Cancelled(_))) {
-                return Ok(());
-            }
-            if matches!(get(s, h)?.state, RunState::Terminal(_)) {
-                return Err(Error::Closed);
-            }
-            let mut pending = vec![h.clone()];
-            while let Some(h) = pending.pop() {
-                pending.extend(
-                    s.runs
-                        .values()
-                        .filter(|r| r.spec.parent.as_ref() == Some(&h))
-                        .map(|r| r.handle.clone()),
-                );
-                if matches!(get(s, &h)?.state, RunState::Terminal(_)) {
-                    continue;
-                }
-                let has_ops = s
-                    .operations
-                    .values()
-                    .any(|o| o.run == h && !o.settled && !o.abortable_on_cancel());
-                let r = get_mut(s, &h)?;
-                r.cancel = Some(reason.into());
-                r.state = RunState::Terminal(Terminal::Cancelled(reason.into()));
-                r.stop = if has_ops {
-                    Progress::Pending
-                } else {
-                    Progress::NotRequired
-                };
-                r.cleanup = if has_ops {
-                    Progress::Pending
-                } else {
-                    Progress::NotRequired
-                };
-                r.revision += 1;
-                s.queue.retain(|e| e.key != key(&h));
-            }
-            Ok(())
-        })
-        .await
+        self.cancel_run(h, reason, None).await
+    }
+    async fn cancel_claim(&self, claim: &Claim, reason: &str, now: u64) -> Result<()> {
+        self.cancel_run(&claim.run, reason, Some((claim, now)))
+            .await
     }
     async fn terminate(&self, c: &Claim, t: Terminal, now: u64) -> Result<()> {
         let mut tx = self
@@ -616,7 +637,9 @@ impl RunStore for PgStore {
         self.tx(Scope::Run(&c.run, Mode::Bare), |s| {
             fence(s, c, now, false)?;
             let r = get_mut(s, &c.run)?;
-            r.stop = stop;
+            if r.cancellation_status() != Some(CancellationStatus::StopConfirmed) {
+                r.stop = stop;
+            }
             r.cleanup = cleanup;
             r.revision += 1;
             Ok(())
@@ -727,6 +750,47 @@ impl BudgetAuthority for PgStore {
         .await
     }
 }
+impl PgStore {
+    async fn mark_send(&self, c: &Claim, id: &str, approval: Option<&str>, now: u64) -> Result<()> {
+        self.tx(Scope::Attempt(&c.run, id, approval.is_some()), |s| {
+            let r = fence(s, c, now, true)?;
+            let op = s.operations.get(id).ok_or(Error::NotFound)?;
+            op.validate_approval_send(c, approval, now)?;
+            if approval.is_some() {
+                budget_open(s, &r.spec.account)?;
+            }
+            let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
+            if op.run != c.run {
+                return Err(Error::PermissionDenied);
+            }
+            if op.retired {
+                return Err(Error::Closed);
+            }
+            op.request.validate_extension_send(now)?;
+            if op.state != OperationState::Intent || op.saved_settlement_result()?.is_some() {
+                return Err(Error::Conflict);
+            }
+            if op.request.recovery_proof.is_some()
+                && !op.request.recovery_until.is_some_and(|until| now < until)
+            {
+                return Err(Error::UsageUnknown);
+            }
+            if op.send_count > 0 {
+                if op.replay_proof_generation != Some(c.generation) {
+                    return Err(Error::OwnershipLost);
+                }
+                if !op.request.recovery_until.is_some_and(|until| now < until) {
+                    return Err(Error::UsageUnknown);
+                }
+            }
+            op.state = OperationState::Sent;
+            op.send_generation = Some(c.generation);
+            op.send_count = op.send_count.checked_add(1).ok_or(Error::Conflict)?;
+            Ok(())
+        })
+        .await
+    }
+}
 impl OperationStore for PgStore {
     async fn record_lookup_failure(
         &self,
@@ -823,6 +887,22 @@ impl OperationStore for PgStore {
         })
         .await
     }
+    async fn approval(
+        &self,
+        c: &Claim,
+        id: &str,
+        update: ApprovalUpdate,
+        now: u64,
+    ) -> Result<ApprovalEntry> {
+        self.tx(Scope::Attempt(&c.run, id, false), |s| {
+            let r = fence(s, c, now, matches!(update, ApprovalUpdate::Request { .. }))?;
+            let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
+            op.update_approval(&r, c, update, now)?;
+            op.approvals.last().cloned().ok_or(Error::Conflict)
+        })
+        .await
+    }
+
     async fn abort_unsent(&self, c: &Claim, id: &str, now: u64) -> Result<ExternalResult> {
         self.tx(Scope::Attempt(&c.run, id, true), |s| {
             let r = fence(s, c, now, false)?;
@@ -840,7 +920,11 @@ impl OperationStore for PgStore {
                     OperationKind::Model | OperationKind::Compaction
                 );
             let cancelled_before_send = r.cancel.is_some() && old.abortable_on_cancel();
-            if !(cancelled_before_send || expired_extension || retry) || !old.is_unsent_intent() {
+            let approval_rejected = old.approval_rejected()
+                || !old.approvals.is_empty() && r.spec.deadline.is_some_and(|end| now >= end);
+            if !(cancelled_before_send || expired_extension || retry || approval_rejected)
+                || !old.is_unsent_intent()
+            {
                 return Err(Error::Conflict);
             }
             let mut usage = Usage::measured(0, 0, 0);
@@ -865,6 +949,8 @@ impl OperationStore for PgStore {
                 physical_evidence: None,
                 code: if cancelled_before_send {
                     "CANCELLED_BEFORE_SEND"
+                } else if approval_rejected {
+                    "PERMISSION_DENIED"
                 } else if expired_extension {
                     "RESOURCE_LEASE_EXPIRED"
                 } else {
@@ -985,6 +1071,7 @@ impl OperationStore for PgStore {
                     a.reserve_quantities(&request)?;
                 }
                 let op = Operation {
+                    approvals: Vec::new(),
                     id: id.clone(),
                     run: c.run.clone(),
                     retired: false,
@@ -1038,38 +1125,16 @@ impl OperationStore for PgStore {
         .await
     }
     async fn mark_sent(&self, c: &Claim, id: &str, now: u64) -> Result<()> {
-        self.tx(Scope::Attempt(&c.run, id, false), |s| {
-            fence(s, c, now, true)?;
-            let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
-            if op.run != c.run {
-                return Err(Error::PermissionDenied);
-            }
-            if op.retired {
-                return Err(Error::Closed);
-            }
-            op.request.validate_extension_send(now)?;
-            if op.state != OperationState::Intent || op.saved_settlement_result()?.is_some() {
-                return Err(Error::Conflict);
-            }
-            if op.request.recovery_proof.is_some()
-                && !op.request.recovery_until.is_some_and(|until| now < until)
-            {
-                return Err(Error::UsageUnknown);
-            }
-            if op.send_count > 0 {
-                if op.replay_proof_generation != Some(c.generation) {
-                    return Err(Error::OwnershipLost);
-                }
-                if !op.request.recovery_until.is_some_and(|until| now < until) {
-                    return Err(Error::UsageUnknown);
-                }
-            }
-            op.state = OperationState::Sent;
-            op.send_generation = Some(c.generation);
-            op.send_count = op.send_count.checked_add(1).ok_or(Error::Conflict)?;
-            Ok(())
-        })
-        .await
+        self.mark_send(c, id, None, now).await
+    }
+    async fn mark_approved_sent(
+        &self,
+        c: &Claim,
+        id: &str,
+        approval: &str,
+        now: u64,
+    ) -> Result<()> {
+        self.mark_send(c, id, Some(approval), now).await
     }
     async fn record(&self, c: &Claim, id: &str, result: ExternalResult, now: u64) -> Result<()> {
         result.validate_evidence()?;

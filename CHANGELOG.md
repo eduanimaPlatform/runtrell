@@ -1,4 +1,10 @@
 # Changelog
+## Unreleased
+
+- Publish driver lifecycle observations with store-backed reconstruction.
+- Route asynchronous, single-send host approvals through a fenced operation ledger.
+  Fresh PostgreSQL schemas use version 7 and persist the review history.
+- Expose cancellation acceptance separately from external stop confirmation.
 
 ## 0.11.6
 

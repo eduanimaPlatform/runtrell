@@ -119,6 +119,9 @@ impl RunStore for TestPg {
     async fn cancel(&self, run: &RunHandle, reason: &str) -> Result<()> {
         self.0.cancel(run, reason).await
     }
+    async fn cancel_claim(&self, claim: &Claim, reason: &str, now: u64) -> Result<()> {
+        self.0.cancel_claim(claim, reason, now).await
+    }
     async fn terminate(&self, claim: &Claim, terminal: Terminal, now: u64) -> Result<()> {
         self.0.terminate(claim, terminal, now).await
     }

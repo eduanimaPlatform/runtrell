@@ -1791,3 +1791,105 @@ async fn correctable_input_authorization() {
     ))
     .await;
 }
+
+#[tokio::test]
+async fn approval_permit_is_durable_and_consumed_with_dispatch() {
+    let (pool, schema, store, _, claim) = setup().await;
+    let mut dispatch = request("approved-action", 20);
+    dispatch.scope = Some("catalog-v1".into());
+    let op = store.begin(&claim, dispatch, 0).await.unwrap();
+    let run = store.get(&claim.run).await.unwrap();
+    let review = ApprovalRequest {
+        id: "request-1".into(),
+        run: claim.run.clone(),
+        operation: op.id.clone(),
+        target: op.request.target.clone(),
+        input_digest: digest(&op.request.input),
+        principal: run.spec.principal,
+        catalog_revision: "catalog-v1".into(),
+        generation: claim.generation,
+        send_count: 0,
+        route: ApprovalRoute {
+            name: "host".into(),
+            timeout_ms: 10,
+            escalate_on_timeout: false,
+        },
+        route_index: 0,
+        has_next: false,
+        deadline: 10,
+    };
+    store
+        .approval(
+            &claim,
+            &op.id,
+            ApprovalUpdate::Request {
+                index: 0,
+                request: Box::new(review.clone()),
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let reopened = PgStore::connect(pool, &schema, Capacity::default())
+        .await
+        .unwrap();
+    let pending = reopened
+        .operation(&claim.run, "approved-action")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.approvals[0].request, review);
+    assert_eq!(
+        reopened.mark_sent(&claim, &op.id, 0).await,
+        Err(Error::PermissionDenied)
+    );
+    reopened
+        .approval(
+            &claim,
+            &op.id,
+            ApprovalUpdate::Resolve {
+                id: review.id.clone(),
+                decision: ApprovalDecision::AllowOnce,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .mark_approved_sent(&claim, &op.id, "wrong", 2)
+            .await,
+        Err(Error::PermissionDenied)
+    );
+    reopened
+        .mark_approved_sent(&claim, &op.id, &review.id, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .mark_approved_sent(&claim, &op.id, &review.id, 2)
+            .await,
+        Err(Error::PermissionDenied)
+    );
+    reopened
+        .record(
+            &claim,
+            &op.id,
+            ExternalResult::Applied {
+                physical_evidence: None,
+                output: serde_json::Value::Null,
+                usage: Usage::measured(1, 0, 1),
+                external_id: None,
+            },
+            3,
+        )
+        .await
+        .unwrap();
+    let settled = reopened
+        .operation(&claim.run, "approved-action")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(settled.settled);
+    assert_eq!(settled.send_count, 1);
+}
