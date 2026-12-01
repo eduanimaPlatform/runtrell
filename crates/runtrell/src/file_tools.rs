@@ -587,6 +587,9 @@ impl<T: Tool, S: StandardToolStore> Tool for StoredOutputTool<T, S> {
     fn operation_kind(&self) -> OperationKind {
         self.inner.operation_kind()
     }
+    fn requires_approval(&self) -> bool {
+        self.inner.requires_approval()
+    }
     fn requires_recovery_preparation(&self) -> bool {
         self.inner.requires_recovery_preparation()
     }

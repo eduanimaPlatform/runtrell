@@ -5,6 +5,8 @@
 - Route asynchronous, single-send host approvals through a fenced operation ledger.
   Fresh PostgreSQL schemas use version 7 and persist the review history.
 - Expose cancellation acceptance separately from external stop confirmation.
+- Add ACP v1 sessions, streamed tool updates and scoped approval over stdio.
+- Discover and invoke MCP 2026-07-28 tools over stdio through the driver.
 
 ## 0.11.6
 

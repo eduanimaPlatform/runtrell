@@ -13,8 +13,16 @@ pub struct Event {
     pub run: RunHandle,
     /// The host turn is identified by the Run ID within its tenant.
     pub operation: Option<String>,
+    /// Stable, payload-free identity for a persisted operation.
+    pub item: Option<ItemDescriptor>,
     pub sequence: u64,
     pub kind: EventKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemDescriptor {
+    pub kind: crate::OperationKind,
+    pub target: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,6 +124,7 @@ fn event(run: &RunHandle, operation: Option<&str>, kind: EventKind) -> Event {
     Event {
         run: run.clone(),
         operation: operation.map(str::to_owned),
+        item: None,
         sequence: 0,
         kind,
     }
@@ -128,16 +137,24 @@ pub(crate) fn started(run: &RunHandle) -> [Event; 2] {
     ]
 }
 
+fn operation_event(op: &Operation, kind: EventKind) -> Event {
+    let mut event = event(&op.run, Some(&op.id), kind);
+    event.item = Some(ItemDescriptor {
+        kind: op.request.kind,
+        target: op.request.target.clone(),
+    });
+    event
+}
+
 pub(crate) fn dispatched(op: &Operation, send_count: u32) -> Event {
-    event(
-        &op.run,
-        Some(&op.id),
+    operation_event(
+        op,
         EventKind::ItemUpdated(ItemUpdate::Dispatched(send_count)),
     )
 }
 
 pub(crate) fn item(op: &Operation) -> Vec<Event> {
-    let item_event = |kind| event(&op.run, Some(&op.id), kind);
+    let item_event = |kind| operation_event(op, kind);
     let mut events = vec![item_event(EventKind::ItemStarted)];
     let mut approvals = op.approvals.iter().enumerate().peekable();
     for sent in 0..=op.send_count {

@@ -14,3 +14,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "macros"]
 
 [features]
 python = ["runtrell/python"]
+
+[dev-dependencies]
+agent-client-protocol = "=5.6.1"
+tokio-util = { version = "0.7", features = ["compat"] }

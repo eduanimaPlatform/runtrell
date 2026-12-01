@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 
+const MISSING_REVIEWER: &str = "runtime:missing-reviewer";
+
 pub(super) enum Review {
     NotRequired,
     Allowed(String),
@@ -64,7 +66,26 @@ impl<
         op: &Operation,
         permission: &str,
     ) -> Result<Review> {
-        let routes = self.policy.approval_routes(run, op, permission);
+        let mut routes = self.policy.approval_routes(run, op, permission);
+        let missing_reviewer = routes.is_empty()
+            && op
+                .approvals
+                .last()
+                .is_none_or(|entry| entry.request.route.name == MISSING_REVIEWER)
+            && self.tools.iter().any(|tool| {
+                tool.operation_kind() == op.request.kind
+                    && tool.descriptor().name == op.request.target
+                    && tool.requires_approval()
+            });
+        if missing_reviewer {
+            // Record the fail-closed decision so the normal rejection
+            // transaction can settle the unsent intent and release its reserve.
+            routes.push(ApprovalRoute {
+                name: MISSING_REVIEWER.into(),
+                timeout_ms: 30_000,
+                escalate_on_timeout: false,
+            });
+        }
         if routes.is_empty() {
             return Ok(if op.approvals.is_empty() {
                 Review::NotRequired
@@ -105,6 +126,15 @@ impl<
                         return Ok(Review::Rejected);
                     }
                     Some(decision) => decision,
+                    None if previous.request.route.name == MISSING_REVIEWER => {
+                        self.resolve_review(
+                            claim,
+                            op,
+                            previous.request.id.clone(),
+                            ApprovalDecision::Deny,
+                        )
+                        .await?
+                    }
                     None => return Err(Error::Pending("operation approval".into())),
                 };
                 match decision {
@@ -164,29 +194,33 @@ impl<
             self.observe_operation(op).await;
             let id = request.id.clone();
             let escalate_on_timeout = request.route.escalate_on_timeout;
-            let decision = match self
-                .bounded(
-                    async {
-                        tokio::select! {
-                            biased;
-                            error = self.review_fence(claim) => Err(error),
-                            answer = self.policy.review(request) => Ok(answer),
-                        }
-                    },
-                    Some(deadline),
-                )
-                .await
-            {
-                Some(Ok(Some(
-                    decision @ (ApprovalDecision::AllowOnce
-                    | ApprovalDecision::Deny
-                    | ApprovalDecision::Escalate { .. }),
-                ))) => decision,
-                Some(Ok(_)) => ApprovalDecision::Disconnected,
-                None => ApprovalDecision::Expired,
-                Some(Err(Error::Closed)) => ApprovalDecision::Cancelled,
-                Some(Err(Error::Deadline)) => ApprovalDecision::Expired,
-                Some(Err(error)) => return Err(error),
+            let decision = if request.route.name == MISSING_REVIEWER {
+                ApprovalDecision::Deny
+            } else {
+                match self
+                    .bounded(
+                        async {
+                            tokio::select! {
+                                biased;
+                                error = self.review_fence(claim) => Err(error),
+                                answer = self.policy.review(request) => Ok(answer),
+                            }
+                        },
+                        Some(deadline),
+                    )
+                    .await
+                {
+                    Some(Ok(Some(
+                        decision @ (ApprovalDecision::AllowOnce
+                        | ApprovalDecision::Deny
+                        | ApprovalDecision::Escalate { .. }),
+                    ))) => decision,
+                    Some(Ok(_)) => ApprovalDecision::Disconnected,
+                    None => ApprovalDecision::Expired,
+                    Some(Err(Error::Closed)) => ApprovalDecision::Cancelled,
+                    Some(Err(Error::Deadline)) => ApprovalDecision::Expired,
+                    Some(Err(error)) => return Err(error),
+                }
             };
             let resolved = self.resolve_review(claim, op, id.clone(), decision).await?;
             match resolved {

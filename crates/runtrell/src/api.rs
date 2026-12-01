@@ -1880,6 +1880,11 @@ pub trait Tool: Send + Sync {
     fn operation_kind(&self) -> OperationKind {
         OperationKind::Tool
     }
+    /// Require a host approval chain before any new physical send.
+    fn requires_approval(&self) -> bool {
+        false
+    }
+
     /// Only declared adapters are prepared; ordinary local tools need no proof.
     fn requires_recovery_preparation(&self) -> bool {
         false

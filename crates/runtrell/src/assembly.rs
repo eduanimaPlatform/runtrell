@@ -14,6 +14,7 @@ trait ErasedTool: Send + Sync {
     fn operation_kind(&self) -> OperationKind;
     fn pricing_snapshot(&self) -> Option<models::PricingSnapshot>;
     fn descriptor(&self) -> ToolDescriptor;
+    fn requires_approval(&self) -> bool;
     fn requires_recovery_preparation(&self) -> bool;
     fn prepare_recovery<'a>(
         &'a self,
@@ -43,6 +44,9 @@ impl<T: Tool> ErasedTool for Erase<T> {
     }
     fn pricing_snapshot(&self) -> Option<models::PricingSnapshot> {
         self.0.pricing_snapshot()
+    }
+    fn requires_approval(&self) -> bool {
+        self.0.requires_approval()
     }
     fn requires_recovery_preparation(&self) -> bool {
         self.0.requires_recovery_preparation()
@@ -93,6 +97,9 @@ impl Tool for RegisteredTool {
     }
     fn pricing_snapshot(&self) -> Option<models::PricingSnapshot> {
         self.0.pricing_snapshot()
+    }
+    fn requires_approval(&self) -> bool {
+        self.0.requires_approval()
     }
     fn requires_recovery_preparation(&self) -> bool {
         self.0.requires_recovery_preparation()
