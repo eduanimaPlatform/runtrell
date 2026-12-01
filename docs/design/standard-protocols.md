@@ -1,4 +1,4 @@
-# ACP agent and MCP tools
+# Standard protocols
 
 The `runtrell` crate exposes an [ACP v1 agent](https://agentclientprotocol.com/protocol/v1/overview)
 for editor integration and an [MCP 2026-07-28 client](https://modelcontextprotocol.io/specification/2026-07-28)
@@ -118,3 +118,76 @@ outside the current surface.
 The adapters use the official Rust SDKs
 [`agent-client-protocol` 5.6.1](https://docs.rs/agent-client-protocol/5.6.1)
 and [`rmcp` 3.12.0](https://docs.rs/rmcp/3.12.0), both Apache-2.0.
+
+## Serve A2A text tasks over HTTP
+
+Mount `runtrell::a2a::router` with the same `Arc<PgStore>` your workers serve.
+Pass the configured public HTTPS URL for the `POST /a2a` endpoint. Clients
+discover the public Agent Card at `GET /.well-known/agent-card.json`. The card
+advertises A2A 1.0 over JSON-RPC and one text skill, `run-text`.
+
+Implement `a2a::Host::authenticate` to verify bearer tokens and resolve each
+credential to a tenant and principal. In `configure`, choose an account,
+model configuration, policy and finite absolute deadline for that identity and
+message ID. Return the same configuration for a retransmission. Keep credentials,
+tool selection and execution permissions under host control. Run the usual
+scheduler and driver, renew their claims, and keep serving pending Run work and
+reconciliation after HTTP clients disconnect. Pass the workers' shared
+`ObservationStream` for low-latency updates within one process. The router
+also checks the store so separate workers need no shared in-process channel.
+
+This request returns as soon as the server accepts the task.
+
+```sh
+curl -fsS https://agent.example/a2a \
+  -H "Authorization: Bearer $A2A_TOKEN" \
+  -H 'A2A-Version: 1.0' \
+  -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"client-job-123","role":"ROLE_USER","parts":[{"text":"Summarize this deployment note."}]},"configuration":{"returnImmediately":true}}}'
+```
+
+The response contains `result.task.id`. Retain this ID and send it as
+`params.id` for `GetTask`, `SubscribeToTask`, and `CancelTask`. Every call
+uses the same authorization and version headers. A repeated message ID for
+the same tenant and principal and the same input and Run configuration
+returns the original Task. A conflicting submission returns an error. For
+blocking `SendMessage`, omit `returnImmediately` or set it to false.
+
+Use `SendStreamingMessage` with the same parameters to start with SSE.
+`SubscribeToTask` reconnects to a live Task and starts with its committed
+snapshot, followed by status and artifact updates. Recover a terminal Task
+with `GetTask` if the connection was lost. The server stores Task identity and
+state in the Run record. Completed output is a text artifact. Structured output
+is encoded as JSON text. Cancellation acceptance closes admission. The runtime's
+existing stop and reconciliation receipts track work that was already sent.
+
+This binding covers single-turn text submissions and authorized Task lookup,
+cancellation and subscription. ListTasks, follow-up messages, webhook push,
+and extended cards are outside this surface.
+[A2A specification](https://a2a-protocol.org/latest/specification/)
+
+## Launch a local DAP session
+
+Build a development adapter executable in your host. Create a fresh
+`dap::Control::new(stop_timeout)` for each launch. Return this controller from
+the worker's `Policy::debugger` while preserving the host's permissions and
+approval routes. Pass the controller, store and a host-configured `RunSpec`
+to `dap::serve` along with a buffered Tokio stdin and Tokio stdout. Tokio's
+`io-std` feature provides those streams. Write diagnostics to stderr. Register
+that executable as a Debug Adapter in your IDE's debugger integration.
+
+The adapter accepts `initialize`, `launch` and `configurationDone`. On
+`configurationDone` it admits the Run for the development worker to claim and drive.
+The first stop is before the phase runs. Use `next` to stop at the next phase
+or eligible tool dispatch. Use `continue` to run to completion. In the IDE,
+expand the Observations scope to see the number of operation starts in the
+committed observation view. Frame and variable references expire on resume.
+
+Tool stops occur before admission of a new operation, approval and send.
+Keep the worker lease valid and choose
+a Run deadline and a stop timeout for the development session. The adapter
+closes the Run at the stop timeout or when the IDE disconnects, including EOF.
+Run deadlines and lease fences still apply while paused. Attach, source
+breakpoints, evaluation, variable writes and reverse execution are outside
+this launch surface.
+[Debug Adapter Protocol specification](https://microsoft.github.io/debug-adapter-protocol/specification)

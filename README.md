@@ -36,8 +36,9 @@ same Run checkpoint and survive resume. See [driver contracts](docs/design/api.m
 Hosts can subscribe to driver lifecycle events, route asynchronous approvals,
 and track cancellation acceptance and stop confirmation. See the
 [observation and approval contract](docs/design/observation-and-approval.md).
-Embed the [ACP v1 agent and MCP stdio tool client](docs/design/standard-protocols.md)
-for editor sessions and external tools.
+Embed the ACP v1 agent for editor sessions, the MCP stdio client for tools,
+the A2A JSON-RPC server for text tasks, or the DAP adapter for local development.
+See [standard protocols](docs/design/standard-protocols.md).
 Schema failures return JSON Pointer, cause and hint diagnostics for repair.
 Host validators classify custom failures with `ValidationReceipt.repairable`.
 `RepairPolicy` sets optional count and time limits for validation repair.

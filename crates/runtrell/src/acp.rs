@@ -133,6 +133,10 @@ impl<P: Policy> Policy for AcpPolicy<P> {
         Some(&self.context.observations)
     }
 
+    fn debugger(&self) -> Option<&crate::dap::Control> {
+        self.inner.debugger()
+    }
+
     fn approval_routes(
         &self,
         run: &RunRecord,

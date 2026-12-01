@@ -19,6 +19,49 @@ impl<
     F: Finalizer + 'static,
 > Runtime<S, M, T, P, C, V, F>
 {
+    pub(super) async fn debug_checkpoint(
+        &self,
+        claim: &Claim,
+        run: &RunRecord,
+        phase: Option<usize>,
+    ) -> Result<()> {
+        let Some(debugger) = self
+            .policy
+            .debugger()
+            .filter(|debugger| debugger.matches(run))
+        else {
+            return Ok(());
+        };
+        let events =
+            bx(|| observation::committed_observations(self.store.as_ref(), &run.handle)).await?;
+        let (mut result, stop_ended) = tokio::select! {
+            biased;
+            error = self.review_fence(claim) => (Err(error), false),
+            result = debugger.checkpoint(phase, &events) => {
+                let stop_ended = result == Err(Error::Closed);
+                (result, stop_ended)
+            }
+        };
+        if result.is_ok() {
+            result = bx(|| self.store.check(claim, self.clock.now(), true))
+                .await
+                .map(|_| ());
+        }
+        if let Err(error) = result {
+            debugger.close();
+            if stop_ended
+                || error == Error::Closed
+                    && bx(|| self.store.get(&claim.run)).await?.cancel.is_some()
+            {
+                // The tool may already have an unsent intent and a reservation.
+                // Use the driver's cancellation and reconciliation path.
+                bx(|| self.cancel(claim, "DAP stop ended")).await?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(super) fn observe_dispatch(&self, op: &Operation) {
         if let Some(observer) = self.policy.observations() {
             observer.observe(&observation::dispatched(op, op.send_count + 1));

@@ -1740,6 +1740,10 @@ pub trait Policy: Send + Sync {
     fn observations(&self) -> Option<&crate::ObservationStream> {
         None
     }
+    /// An optional local development debugger, scoped to its own launch.
+    fn debugger(&self) -> Option<&crate::dap::Control> {
+        None
+    }
     /// An empty chain leaves the ordinary authorization decision in force.
     fn approval_routes(
         &self,

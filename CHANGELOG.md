@@ -7,6 +7,8 @@
 - Expose cancellation acceptance separately from external stop confirmation.
 - Add ACP v1 sessions, streamed tool updates and scoped approval over stdio.
 - Discover and invoke MCP 2026-07-28 tools over stdio through the driver.
+- Serve authenticated A2A 1.0 text tasks with durable status lookup and SSE.
+- Inspect local development Runs through DAP at phase and tool dispatch boundaries.
 
 ## 0.11.6
 

@@ -401,6 +401,16 @@ impl<
         {
             return Err(Error::Invalid("RETRY_EXHAUSTED: total elapsed".into()));
         }
+        if (request.kind == OperationKind::Tool
+            || request.kind == OperationKind::Sandbox && request.scope.is_some())
+            && existing.as_ref().is_none_or(|op| !op.settled)
+            && self.policy.debugger().is_some()
+        {
+            let run = bx(|| self.store.check(c, self.clock.now(), true)).await?;
+            check_phase_dispatch(&run, &request)?;
+            self.policy.authorize(&run, &request.target, permission)?;
+            bx(|| self.debug_checkpoint(c, &run, None)).await?;
+        }
         let op = if let Some(op) = existing {
             // Stored request is authoritative, including exact output cap and price.
             if request.recovery_proof.is_some()
@@ -1054,6 +1064,14 @@ impl<
         if matches!(r.state, RunState::Terminal(_)) {
             bx(|| self.reconcile(c)).await?;
             return bx(|| self.store.get(&c.run)).await;
+        }
+        if self
+            .policy
+            .debugger()
+            .is_some_and(|debugger| debugger.matches(&r))
+        {
+            let phase = r.phase.as_ref().map_or(0, |phase| phase.seals.len());
+            bx(|| self.debug_checkpoint(c, &r, Some(phase))).await?;
         }
         r.check_child_phase(self.clock.now())?;
         if bx(|| self.store.list_operations(&c.run))
