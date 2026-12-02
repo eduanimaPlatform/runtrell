@@ -316,7 +316,7 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         ))
         .await;
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 5"
+            "UPDATE \"{schema}\".schema_config SET version = 6"
         ))
         .await;
         let versioned = env.snapshot().await;
@@ -328,7 +328,7 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         );
         assert_eq!(env.snapshot().await, versioned);
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 6"
+            "UPDATE \"{schema}\".schema_config SET version = 7"
         ))
         .await;
 

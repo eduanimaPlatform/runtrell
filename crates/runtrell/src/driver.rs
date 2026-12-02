@@ -15,6 +15,7 @@ use runtrell_protocol::{
 use serde_json::Value;
 use std::{future::Future, sync::Arc};
 mod context;
+mod host;
 mod progress;
 
 const MAX_TOOL_INPUT_CORRECTIONS: u64 = 8;
@@ -77,7 +78,7 @@ impl<
     async fn persist_result(
         &self,
         c: &Claim,
-        id: &str,
+        op: &Operation,
         result: ExternalResult,
     ) -> Result<ExternalResult> {
         let now = self.clock.now();
@@ -85,12 +86,14 @@ impl<
         {
             // Retain the receipt for reconciliation if the allowance settlement
             // cannot commit yet. A successor can retry without provider I/O.
-            bx(|| self.store.observe_result(c, id, result.clone(), now)).await?;
+            bx(|| self.store.observe_result(c, &op.id, result.clone(), now)).await?;
         }
-        match bx(|| self.store.record(c, id, result.clone(), now)).await {
+        match bx(|| self.store.record(c, &op.id, result.clone(), now)).await {
             Ok(()) | Err(Error::UsageUnknown) => {}
             Err(e) => return Err(e),
         }
+        self.observe_start(&c.run);
+        bx(|| self.observe_operation(op)).await;
         Ok(result)
     }
     async fn model_budget(&self, c: &Claim, input: u64) -> Result<(u64, Amount)> {
@@ -113,11 +116,18 @@ impl<
         }
     }
 
+    /// Accepts cancellation in the store and closes admission. The returned
+    /// receipt can still require external stop, cleanup or settlement.
+    pub async fn request_cancellation(&self, c: &Claim, reason: &str) -> Result<RunRecord> {
+        bx(|| self.store.cancel_claim(c, reason, self.clock.now())).await?;
+        let run = bx(|| self.store.get(&c.run)).await?;
+        bx(|| self.observe_run(&run)).await;
+        Ok(run)
+    }
+
     /// Cancellation, external stop and resource reclamation have separate receipts.
     pub async fn cancel(&self, c: &Claim, reason: &str) -> Result<RunRecord> {
-        bx(|| self.store.check(c, self.clock.now(), false)).await?;
-        bx(|| self.store.cancel(&c.run, reason)).await?;
-        let r = bx(|| self.store.get(&c.run)).await?;
+        let r = bx(|| self.request_cancellation(c, reason)).await?;
         let mut stop = Progress::Confirmed;
         let mut found = false;
         for op in bx(|| self.operations_to_reconcile(c, &r)).await? {
@@ -170,7 +180,9 @@ impl<
             .await?;
         }
         self.reconcile(c).await?;
-        bx(|| self.store.get(&c.run)).await
+        let r = bx(|| self.store.get(&c.run)).await?;
+        bx(|| self.observe_run(&r)).await;
+        Ok(r)
     }
     async fn bounded<U>(
         &self,
@@ -223,7 +235,7 @@ impl<
             return Err(Error::Pending(reason));
         }
         if !op.settled {
-            self.persist_result(c, &op.id, child_result(&child.handle))
+            self.persist_result(c, &op, child_result(&child.handle))
                 .await?;
         }
         if parent.phase.is_some() {
@@ -238,7 +250,9 @@ impl<
             if op.settled {
                 continue;
             }
-            if run.cancel.is_some() && op.abortable_on_cancel() {
+            if op.approval_rejected() && op.is_unsent_intent()
+                || run.cancel.is_some() && op.abortable_on_cancel()
+            {
                 // The store rechecks both the claim and the absence of send
                 // evidence. Release local reservations before any remote lookup.
                 bx(|| self.store.abort_unsent(c, &op.id, self.clock.now())).await?;
@@ -327,7 +341,7 @@ impl<
             if let Lookup::Found(result) = found
                 && Self::can_adopt_lookup_result(&op, &result)
             {
-                self.persist_result(c, &op.id, result).await?;
+                self.persist_result(c, &op, result).await?;
             }
         }
         Ok(())
@@ -386,6 +400,16 @@ impl<
         if existing.is_none() && retry_deadline.is_some_and(|deadline| self.clock.now() >= deadline)
         {
             return Err(Error::Invalid("RETRY_EXHAUSTED: total elapsed".into()));
+        }
+        if (request.kind == OperationKind::Tool
+            || request.kind == OperationKind::Sandbox && request.scope.is_some())
+            && existing.as_ref().is_none_or(|op| !op.settled)
+            && self.policy.debugger().is_some()
+        {
+            let run = bx(|| self.store.check(c, self.clock.now(), true)).await?;
+            check_phase_dispatch(&run, &request)?;
+            self.policy.authorize(&run, &request.target, permission)?;
+            bx(|| self.debug_checkpoint(c, &run, None)).await?;
         }
         let op = if let Some(op) = existing {
             // Stored request is authoritative, including exact output cap and price.
@@ -493,7 +517,12 @@ impl<
             return op.result.ok_or(Error::Conflict);
         }
         if let Some(result) = op.saved_settlement_result()? {
-            return self.persist_result(c, &op.id, result.clone()).await;
+            return self.persist_result(c, &op, result.clone()).await;
+        }
+        self.observe_start(&c.run);
+        bx(|| self.observe_operation(&op)).await;
+        if op.approval_rejected() {
+            return bx(|| self.release_rejected_review(c, &op)).await;
         }
         let ctx = self.context(c, &r, &op, permission);
         let recovery = op.state != OperationState::Intent || op.send_count > 0;
@@ -510,13 +539,13 @@ impl<
                 .find(|result| result.ambiguity().is_none());
             match (found, known) {
                 (Lookup::Found(result), _) if Self::can_adopt_lookup_result(&op, &result) => {
-                    return self.persist_result(c, &op.id, result).await;
+                    return self.persist_result(c, &op, result).await;
                 }
                 (_, Some(result)) => {
                     if op.result.as_ref() == Some(result) {
                         return Ok(result.clone());
                     }
-                    return self.persist_result(c, &op.id, result.clone()).await;
+                    return self.persist_result(c, &op, result.clone()).await;
                 }
                 (Lookup::NotFound { scope }, None) => {
                     let r = bx(|| self.store.check(c, self.clock.now(), true)).await?;
@@ -544,6 +573,17 @@ impl<
         }
         let r = bx(|| self.store.check(c, self.clock.now(), true)).await?;
         self.policy.authorize(&r, &op.request.target, permission)?;
+        let approval = match bx(|| self.approve(c, &r, &op, permission)).await? {
+            host::Review::NotRequired => None,
+            host::Review::Allowed(id) => Some(id),
+            host::Review::Rejected => return bx(|| self.release_rejected_review(c, &op)).await,
+        };
+        let permit = approval.as_deref();
+        let r = if permit.is_some() {
+            bx(|| self.check_reviewed_send(c, &op, permission, permit)).await?
+        } else {
+            r
+        };
         let repair_policy = self.checked_repair_policy(&r)?;
         let deadline = match (
             r.spec.deadline,
@@ -577,7 +617,16 @@ impl<
         if op.request.extension_expired(now) && !recovery {
             return bx(|| self.store.abort_unsent(c, &op.id, now)).await;
         }
-        bx(|| self.store.mark_sent(c, &op.id, now)).await?;
+        if let Err(error) = bx(|| self.dispatch_commit(c, &op, permit, now)).await {
+            if matches!(
+                error,
+                Error::PermissionDenied | Error::BudgetAtLimit | Error::UsageUnknown
+            ) {
+                bx(|| self.release_blocked_send(c, &op, permit)).await?;
+            }
+            return Err(error);
+        }
+        self.observe_dispatch(&op);
         let mut ctx = ctx;
         ctx.deadline = deadline;
         ctx.managed_send = ManagedSend::new(c, &op);
@@ -623,7 +672,7 @@ impl<
                 AmbiguityReason::InvocationInterrupted,
             ),
         };
-        self.persist_result(c, &op.id, result).await
+        bx(|| self.persist_result(c, &op, result)).await
     }
 
     fn lookup_error(error: Error) -> Lookup {
@@ -669,7 +718,7 @@ impl<
                 AmbiguityEvidence::DispatchRecorded,
                 AmbiguityReason::RecoveryUnconfirmed,
             );
-            self.persist_result(claim, &op.id, result).await?;
+            self.persist_result(claim, op, result).await?;
         }
         Ok(())
     }
@@ -837,6 +886,7 @@ impl<
         .await?;
         // The loop owns prepared payloads and adapter futures. Keep its storage
         // off caller stacks, including hosts using small executor threads.
+        self.observe_start(&c.run);
         let result = bx(|| self.drive_gated(c)).await;
         // Sealing already releases this slot atomically with revoking the
         // claim. A successor may have reacquired it by the time we return.
@@ -846,7 +896,9 @@ impl<
         if !(sealed || phased && result == Err(Error::OwnershipLost)) {
             bx(|| self.store.release_slot(&slot_key)).await?;
         }
-        bx(|| self.finish_drive(c, result)).await
+        let result = bx(|| self.finish_drive(c, result)).await?;
+        bx(|| self.observe_run(&result)).await;
+        Ok(result)
     }
 
     /// True when some operation is stalled on an owner decision (`Operation::stalled`).
@@ -1012,6 +1064,14 @@ impl<
         if matches!(r.state, RunState::Terminal(_)) {
             bx(|| self.reconcile(c)).await?;
             return bx(|| self.store.get(&c.run)).await;
+        }
+        if self
+            .policy
+            .debugger()
+            .is_some_and(|debugger| debugger.matches(&r))
+        {
+            let phase = r.phase.as_ref().map_or(0, |phase| phase.seals.len());
+            bx(|| self.debug_checkpoint(c, &r, Some(phase))).await?;
         }
         r.check_child_phase(self.clock.now())?;
         if bx(|| self.store.list_operations(&c.run))

@@ -2,8 +2,16 @@
 #![forbid(unsafe_code)]
 #![allow(async_fn_in_trait)]
 //! Host-independent execution contracts. In-memory adapters are not durable storage.
+pub mod a2a;
+pub mod acp;
 mod api;
+mod approval;
+pub mod dap;
+pub mod mcp;
+mod observation;
 pub use api::*;
+pub use approval::*;
+pub use observation::*;
 mod owner;
 pub use owner::*;
 mod erasure;

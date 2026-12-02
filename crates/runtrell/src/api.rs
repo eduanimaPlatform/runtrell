@@ -822,7 +822,25 @@ pub struct RunRecord {
     #[serde(default)]
     pub phase: Option<PhaseState>,
 }
+/// Host-facing status derived from the persisted cancellation and stop receipts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancellationStatus {
+    Accepted,
+    StopConfirmed,
+}
+
 impl RunRecord {
+    pub fn cancellation_status(&self) -> Option<CancellationStatus> {
+        self.cancel.as_ref()?;
+        Some(
+            if matches!(self.stop, Progress::Confirmed | Progress::NotRequired) {
+                CancellationStatus::StopConfirmed
+            } else {
+                CancellationStatus::Accepted
+            },
+        )
+    }
+
     /// State identity supplied by the trusted validator before an ACK turn.
     /// A host finalizer can compare it with the version it is about to adopt.
     pub fn validated_ack_basis(&self) -> Option<&str> {
@@ -1230,6 +1248,8 @@ impl ExternalResult {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Operation {
+    #[serde(default)]
+    pub approvals: Vec<crate::ApprovalEntry>,
     pub id: String,
     pub run: RunHandle,
     /// Retired by an intermediate boundary. Only accounting evidence remains.
@@ -1271,12 +1291,13 @@ impl Operation {
             && !self.settled
             && !self.unknown_usage
     }
-    /// A cancelled model or compaction intent needs no adapter cleanup.
+    /// Cancelled model, compaction and approval intents need no adapter cleanup.
     pub fn abortable_on_cancel(&self) -> bool {
-        matches!(
+        (matches!(
             self.request.kind,
             OperationKind::Model | OperationKind::Compaction
-        ) && self.is_unsent_intent()
+        ) || !self.approvals.is_empty())
+            && self.is_unsent_intent()
     }
     /// Usage evidence in the context of the durable operation and its settlement.
     pub fn usage_outcome(&self) -> UsageOutcome<'_> {
@@ -1716,6 +1737,30 @@ pub trait Clock: Send + Sync {
 }
 pub trait Policy: Send + Sync {
     fn authorize(&self, run: &RunRecord, target: &str, permission: &str) -> Result<()>;
+    fn observations(&self) -> Option<&crate::ObservationStream> {
+        None
+    }
+    /// An optional local development debugger, scoped to its own launch.
+    fn debugger(&self) -> Option<&crate::dap::Control> {
+        None
+    }
+    /// An empty chain leaves the ordinary authorization decision in force.
+    fn approval_routes(
+        &self,
+        _run: &RunRecord,
+        _op: &Operation,
+        _permission: &str,
+    ) -> Vec<crate::ApprovalRoute> {
+        Vec::new()
+    }
+    /// Returning None signals a reviewer disconnect. Dropping the future closes
+    /// the request at the host. Its response must belong to this request ID.
+    fn review(
+        &self,
+        _request: crate::ApprovalRequest,
+    ) -> impl std::future::Future<Output = Option<crate::ApprovalDecision>> + Send {
+        async { None }
+    }
 }
 pub trait ModelPort: Send + Sync {
     fn supports_output_schema(&self) -> bool {
@@ -1839,6 +1884,11 @@ pub trait Tool: Send + Sync {
     fn operation_kind(&self) -> OperationKind {
         OperationKind::Tool
     }
+    /// Require a host approval chain before any new physical send.
+    fn requires_approval(&self) -> bool {
+        false
+    }
+
     /// Only declared adapters are prepared; ordinary local tools need no proof.
     fn requires_recovery_preparation(&self) -> bool {
         false
@@ -1945,17 +1995,6 @@ pub trait SecretProvider: Send + Sync {
         use_secret: impl FnOnce(&[u8]) -> Result<R> + Send,
     ) -> impl std::future::Future<Output = Result<R>> + Send;
 }
-pub trait Observer {
-    fn observe(&self, event: &Event);
-}
-#[derive(Clone, Debug)]
-pub struct Event {
-    pub run: RunHandle,
-    pub operation: Option<String>,
-    pub revision: u64,
-    pub code: String,
-}
-
 pub trait RunStore: Send + Sync {
     /// Support for the atomic seal/scrub and fenced phase handoff.
     fn supports_phases(&self) -> bool {
@@ -2053,6 +2092,14 @@ pub trait RunStore: Send + Sync {
         run: &RunHandle,
         reason: &str,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// The runtime's cancellation entry point. Check the owner and accept
+    /// cancellation atomically. Hosts with separate authority can use cancel.
+    fn cancel_claim(
+        &self,
+        claim: &Claim,
+        reason: &str,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
     fn terminate(
         &self,
         claim: &Claim,
@@ -2117,6 +2164,16 @@ pub trait BudgetAuthority: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Vec<Warning>>> + Send;
 }
 pub trait OperationStore: Send + Sync {
+    /// Atomic append or resolution under the operation and owner fence.
+    fn approval(
+        &self,
+        _claim: &Claim,
+        _operation: &str,
+        _update: crate::ApprovalUpdate,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<crate::ApprovalEntry>> + Send {
+        async { Err(Error::Unsupported("operation approval ledger".into())) }
+    }
     /// Persist a final adapter result under the current claim without settling.
     /// A complete saved result is immutable and can be recovered by a successor.
     /// Incomplete evidence retains reservations; stale observations never authorize
@@ -2144,7 +2201,9 @@ pub trait OperationStore: Send + Sync {
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Atomically settle a cancelled, never-sent model or compaction intent,
-    /// an unsent retry intent, or an expired, unsent resource extension intent. Requires the current claim and no result or usage evidence. Keeps
+    /// an unsent retry, an expired resource extension, or an unsent intent whose
+    /// review closed without a usable permit. Requires the current claim and
+    /// no result or usage evidence. Keeps
     /// a failed no-send audit record and releases only this attempt's reservation
     /// and slot; a sent or observed attempt can never be aborted this way.
     fn abort_unsent(
@@ -2172,6 +2231,16 @@ pub trait OperationStore: Send + Sync {
         run: &RunHandle,
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<Operation>>> + Send;
+    /// Consumes this specific permit with the send fence and budget check.
+    fn mark_approved_sent(
+        &self,
+        _claim: &Claim,
+        _operation: &str,
+        _approval: &str,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Err(Error::Unsupported("approved operation dispatch".into())) }
+    }
     /// Every send, including a proven-not-sent replay, requires a fresh fence.
     /// A resource extension may only be sent before the previous lease expires.
     fn mark_sent(

@@ -15,3 +15,7 @@ crates/runtrell/src/driver.rs dispatch ResponseIdentityUnverified 1
 crates/runtrell/src/driver.rs unresolved_outcome TerminalOutcomeUnknown 1
 # Guard self-test deliberately writes an invalid terminal state.
 crates/runtrell/src/test_outcomes.rs undeclared_terminal_unknown_fails_on_scope_exit TerminalOutcomeUnknown 1
+# A dispatched MCP tool may have applied an effect before losing a usable reply.
+crates/runtrell/src/mcp.rs invoke ResponseLost 1
+crates/runtrell/src/mcp.rs invoke ResponseDecode 1
+crates/runtrell/src/mcp.rs invoke ResponseByteLimit 1

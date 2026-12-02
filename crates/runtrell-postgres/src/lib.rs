@@ -66,7 +66,7 @@ pub struct LateResult {
     pub result: ExternalResult,
 }
 
-/// Tables the schema-5 migration creates; `connect` requires every one.
+/// Tables the schema creates; `connect` requires every one.
 const SCHEMA_TABLES: [&str; 16] = [
     "owner_receipts",
     "schema_config",
@@ -85,7 +85,7 @@ const SCHEMA_TABLES: [&str; 16] = [
     "queue_policy",
     "executions",
 ];
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 impl PgStore {
     fn new(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
@@ -236,17 +236,15 @@ impl PgStore {
                 return Err(Error::NotFound);
             }
         }
-        // Columns added after the first schema 4 release; an older runtime must be
-        // re-initialized by its owner before a least-privilege process can attach.
-        let has_recovery: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname = 'recovery' AND NOT attisdropped)",
+        let has_attempt_columns: bool = sqlx::query_scalar(
+            "SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = to_regclass($1) \
+             AND attname IN ('recovery', 'approvals') AND NOT attisdropped",
         )
         .bind(format!("{}.attempts", store.schema))
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| storage("PgStore::connect", e))?;
-        if !has_recovery {
+        if !has_attempt_columns {
             return Err(Error::NotFound);
         }
         let has_erasure: bool = sqlx::query_scalar(
