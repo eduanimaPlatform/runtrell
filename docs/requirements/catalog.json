@@ -201,7 +201,8 @@
     "id": "ARC-06",
     "requirement": "MUST / Model、Sandbox、保存、queue等のbackendを交換できる。サービス固有の識別子を業務データの唯一の正本にしない",
     "classification": "core",
-    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。"
+    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。",
+    "execution_service": "The service MUST support cloud-independent execution with host integrations for identity, storage, wake and shutdown. The deployment owns worker activation, replica counts and enforced CPU and memory limits. Where worker capacity is limiting and shared capacity remains available, adding workers MUST increase throughput."
   },
   {
     "id": "ARC-07",
@@ -363,7 +364,8 @@
     "id": "OPS-02",
     "requirement": "MUST / 進捗、待機理由、資源使用、再試行、終了理由、cleanup未完了を構造化event / metric / logで取得できる",
     "classification": "core",
-    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。"
+    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。",
+    "execution_service": "The service MUST expose eligible queue depth and oldest wait, wait reasons, active Runs, resource and database-pool saturation, lease takeovers and uncertain operations. Deployments supply process CPU and memory telemetry."
   },
   {
     "id": "OPS-03",
@@ -405,7 +407,8 @@
     "id": "PAR-01",
     "requirement": "MUST / Agentの論理Runを軽量に扱い、1Runにつき専用OSスレッド・VMを常設する設計を前提にしない",
     "classification": "core",
-    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。"
+    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。",
+    "execution_service": "A started Rust worker MUST claim eligible work automatically and advance multiple isolated Runs concurrently within one process."
   },
   {
     "id": "PAR-02",
@@ -417,7 +420,8 @@
     "id": "PAR-03",
     "requirement": "MUST / 資源に基づく受付制御、有限の待ち行列、backpressure、待機timeout、取消を提供する",
     "classification": "core",
-    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。"
+    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。",
+    "execution_service": "The service MUST bound durable queue admission, worker concurrency, memory-intensive stages and database connections. Model, tool, sandbox, shared provider quota and hierarchical budget reservations MUST remain bounded across workers."
   },
   {
     "id": "PAR-04",
@@ -429,7 +433,8 @@
     "id": "PAR-05",
     "requirement": "MUST / tenant / Run間の公平性を確保し、単一利用主体による実行枠・待機枠の占有を抑制する",
     "classification": "core",
-    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。"
+    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。",
+    "execution_service": "The service MUST schedule eligible admitted work fairly across tenants and authenticated request sources under sustained admissible load and enforce principal limits where tenants are shared."
   },
   {
     "id": "PAR-06",
@@ -453,7 +458,8 @@
     "id": "REC-03",
     "requirement": "MUST / 同じRunを複数Workerが同時に支配しない。所有権を失った古いWorkerからの更新や遅延結果を識別して制御する",
     "classification": "core",
-    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。"
+    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。",
+    "execution_service": "The service MUST atomically claim eligible work with a generation fence. On stop it MUST cease claiming, hand off safely when possible, and allow recovery after lease expiry. A replacement MUST reopen shared workspace and checkpoints. Stale owners cannot publish or finalize, and uncertain external effects MUST be reconciled before any safe replay."
   },
   {
     "id": "REC-04",
@@ -465,7 +471,8 @@
     "id": "REC-05",
     "requirement": "MUST / 取消要求、実行停止、資源解放を別々に追跡する。親の取消・期限切れを子Runとbackground処理へ伝播する",
     "classification": "core",
-    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。"
+    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。",
+    "execution_service": "The service MUST serialize cancellation against success and close new execution when cancellation wins. Stop, cleanup and accounting settlement remain independently observable."
   },
   {
     "id": "REC-06",
@@ -531,7 +538,8 @@
     "id": "RUN-01",
     "requirement": "MUST / 依頼、入力Artifact、目的、制約、完了条件、利用構成を受け取り、Runを開始できる。開始要求の重複を識別する",
     "classification": "core",
-    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。"
+    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。",
+    "execution_service": "The execution service MUST expose authorized durable submission, status, cancellation, and result retrieval through equivalent gRPC and HTTP/JSON adapters. A retry of the same scoped key and immutable specification returns the original Run ID across restarts. A different specification under the same key is rejected."
   },
   {
     "id": "RUN-02",
@@ -627,7 +635,8 @@
     "id": "SEC-01",
     "requirement": "MUST / 各操作で主体・Run・対象・権限を確認する。モデルの判断、資料中の命令、ツールの説明を認可の根拠にしない",
     "classification": "core",
-    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。"
+    "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。",
+    "execution_service": "Concurrent sessions MUST scope inputs, workspace, artifacts, caches, credentials and budgets to authorized access. Arbitrary code requires an execution backend that enforces the required OS or container isolation in the target environment."
   },
   {
     "id": "SEC-02",

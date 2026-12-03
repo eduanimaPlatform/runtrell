@@ -167,6 +167,25 @@
 
 <!-- supplemental-evidence -->
 
+## Execution service acceptance
+
+The catalog's `execution_service` clauses extend existing IDs at the service boundary.
+The generated statuses above apply to the base requirements. The following
+[execution service acceptance tests](execution-service.md#acceptance-tests) are specified and pending.
+
+| Catalog ID | Service acceptance |
+| --- | --- |
+| RUN-01 | ES-03, ES-08 |
+| PAR-01 | ES-01 |
+| PAR-03 | ES-01, ES-04, ES-05 |
+| PAR-05 | ES-04 |
+| SEC-01 | ES-09 |
+| REC-03 | ES-01, ES-02, ES-06 |
+| REC-05 | ES-07 |
+| OPS-02 | ES-04, ES-10 |
+| ARC-06 | ES-02, ES-10 |
+
+
 ## 2e追加証拠（2026-10-25）
 
 RegisterBackend / Program::Registers / Instruction / evaluate / fuelを意図した仕様変更として撤去。信頼済み計算は通常Rust Toolの共通dispatchを使用する。testkit lifecycle 12件の条件をFakeExecutionBackendへ移し、capability試験1件を含む13件が成功。VM fuel/独自整数出力の2試験は仕様とともに廃止し、processの制限試験を維持した。
