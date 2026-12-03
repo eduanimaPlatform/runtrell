@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+syntax = "proto3";
+package runtrell.execution.v1;
+import "google/protobuf/duration.proto";
+
+service ExecutionService {
+  rpc Submit(SubmitRequest) returns (RunRef);
+  rpc GetStatus(RunRef) returns (RunStatus);
+  rpc Cancel(RunRef) returns (RunStatus);
+  rpc GetResult(RunRef) returns (RunResult);
+  rpc Watch(WatchRequest) returns (stream RunEvent);
+}
+
+message SubmitRequest {
+  string idempotency_key = 1;
+  string specification_ref = 2;
+  string specification_digest = 3;
+}
+message RunRef { string run_id = 1; }
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  QUEUED = 1;
+  RUNNING = 2;
+  WAITING = 3;
+  SUCCEEDED = 4;
+  FAILED = 5;
+  CANCELED = 6;
+}
+enum ProcessState {
+  PROCESS_STATE_UNSPECIFIED = 0;
+  NOT_REQUIRED = 1;
+  PENDING = 2;
+  COMPLETE = 3;
+  UNKNOWN = 4;
+}
+message RunStatus {
+  string run_id = 1;
+  Phase phase = 2;
+  string reason = 3;
+  google.protobuf.Duration retry_after = 4;
+  bool cancellation_requested = 5;
+  ProcessState stop = 6;
+  ProcessState cleanup = 7;
+  ProcessState settlement = 8;
+  uint64 latest_sequence = 9;
+}
+message ArtifactRef {
+  string artifact_id = 1;
+  string revision = 2;
+  string digest = 3;
+}
+message RunResult {
+  string completion_id = 1;
+  string specification_digest = 2;
+  string input_revision = 3;
+  string configuration_revision = 4;
+  repeated ArtifactRef artifacts = 5;
+  RunStatus terminal_status = 6;
+}
+message WatchRequest {
+  string run_id = 1;
+  uint64 after_sequence = 2;
+}
+message RunEvent {
+  uint64 sequence = 1;
+  RunStatus status = 2;
+}
+
+message ErrorDetail {
+  string reason = 1;
+  google.protobuf.Duration retry_after = 2;
+}

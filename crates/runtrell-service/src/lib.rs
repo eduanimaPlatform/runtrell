@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: Apache-2.0
+#![forbid(unsafe_code)]
+//! Internal execution admission. Hosts supply identity, policy and immutable references.
+
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use futures_core::Stream;
+use http::HeaderMap;
+use runtrell::{Progress, RunRecord, RunSpec, RunState};
+use serde::Deserialize;
+use wire::*;
+
+mod store;
+mod transport;
+pub use store::Store;
+
+pub mod wire {
+    tonic::include_proto!("runtrell.execution.v1");
+    // pbjson 0.9 borrows the static field list in generated diagnostic formatting.
+    #[allow(clippy::useless_borrows_in_formatting)]
+    mod protojson {
+        use super::*;
+        include!(concat!(env!("OUT_DIR"), "/runtrell.execution.v1.serde.rs"));
+    }
+}
+
+#[derive(Clone)]
+pub struct Caller {
+    pub tenant: String,
+    pub principal: String,
+    pub request_source: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum Action {
+    Status,
+    Cancel,
+    Result,
+    Watch,
+}
+
+pub struct Resolved {
+    /// Canonical digest, computed or verified by the trusted host from immutable input.
+    pub digest: String,
+    /// Immutable input revision included in the canonical specification digest.
+    pub input_revision: String,
+    pub spec: RunSpec,
+}
+
+/// Identity comes from authenticated transport credentials. Policies must permit
+/// access to referenced resources, including credentials, accounts and artifacts.
+pub trait Policy: Send + Sync + 'static {
+    fn authenticate(
+        &self,
+        headers: &HeaderMap,
+    ) -> impl Future<Output = Result<Caller, Failure>> + Send;
+    /// Validate access to the immutable specification and all its input references.
+    fn resolve(
+        &self,
+        caller: &Caller,
+        reference: &str,
+    ) -> impl Future<Output = Result<Resolved, Failure>> + Send;
+    fn authorize(
+        &self,
+        caller: &Caller,
+        action: Action,
+        run_id: &str,
+    ) -> impl Future<Output = Result<(), Failure>> + Send;
+    /// Project and authorize the fixed artifact references from the committed record.
+    fn artifacts(
+        &self,
+        caller: &Caller,
+        record: &RunRecord,
+    ) -> impl Future<Output = Result<Vec<ArtifactRef>, Failure>> + Send;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Kind {
+    Invalid,
+    Unauthenticated,
+    Denied,
+    NotFound,
+    Conflict,
+    Pending,
+    Cursor,
+    Full,
+    Unavailable,
+}
+
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub kind: Kind,
+}
+
+impl From<Kind> for Failure {
+    fn from(kind: Kind) -> Self {
+        Self { kind }
+    }
+}
+
+impl From<sqlx::Error> for Failure {
+    fn from(_: sqlx::Error) -> Self {
+        Kind::Unavailable.into()
+    }
+}
+
+impl From<runtrell::Error> for Failure {
+    fn from(error: runtrell::Error) -> Self {
+        use runtrell::Error;
+        match error {
+            Error::Invalid(_) | Error::RequestByteLimit => Kind::Invalid,
+            Error::PermissionDenied => Kind::Denied,
+            Error::NotFound => Kind::NotFound,
+            Error::Conflict => Kind::Conflict,
+            Error::Backpressure => Kind::Full,
+            Error::Closed | Error::Pending(_) => Kind::Pending,
+            _ => Kind::Unavailable,
+        }
+        .into()
+    }
+}
+
+impl Failure {
+    pub fn detail(&self) -> ErrorDetail {
+        let (reason, retry) = match self.kind {
+            Kind::Invalid => ("invalid_request", false),
+            Kind::Unauthenticated => ("authentication_required", false),
+            Kind::Denied => ("access_denied", false),
+            Kind::NotFound => ("run_not_found", false),
+            Kind::Conflict => ("specification_conflict", false),
+            Kind::Pending => ("result_pending", true),
+            Kind::Cursor => ("cursor_out_of_range", false),
+            Kind::Full => ("queue_full", true),
+            Kind::Unavailable => ("store_unavailable", true),
+        };
+        ErrorDetail {
+            reason: reason.into(),
+            retry_after: retry.then_some(pbjson_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StatusState {
+    Queued,
+    Running,
+    Finalizing,
+    Waiting,
+    Succeeded,
+    Canceled,
+    ExecutionFailed,
+    DeadlineReached,
+    BudgetReached,
+    #[serde(rename = "outcome_unknown")]
+    UncertainOutcome,
+    Stalled,
+}
+
+#[derive(Deserialize)]
+struct Snapshot {
+    state: StatusState,
+    canceled: bool,
+    stop: Progress,
+    cleanup: Progress,
+    settlement: Progress,
+}
+
+impl Snapshot {
+    fn status(self, id: &str) -> RunStatus {
+        let (phase, reason) = match self.state {
+            StatusState::Queued => (Phase::Queued, ""),
+            StatusState::Running => (Phase::Running, ""),
+            StatusState::Finalizing => (Phase::Running, "finalizing"),
+            StatusState::Waiting => (Phase::Waiting, "waiting"),
+            StatusState::Succeeded => (Phase::Succeeded, ""),
+            StatusState::Canceled => (Phase::Canceled, "canceled"),
+            StatusState::ExecutionFailed => (Phase::Failed, "execution_failed"),
+            StatusState::DeadlineReached => (Phase::Failed, "deadline_reached"),
+            StatusState::BudgetReached => (Phase::Failed, "budget_reached"),
+            StatusState::UncertainOutcome => (Phase::Failed, "outcome_unknown"),
+            StatusState::Stalled => (Phase::Failed, "stalled"),
+        };
+        let progress = |value| match value {
+            Progress::NotRequired => ProcessState::NotRequired,
+            Progress::Pending => ProcessState::Pending,
+            Progress::Unknown => ProcessState::Unknown,
+            Progress::Confirmed => ProcessState::Complete,
+        } as i32;
+        RunStatus {
+            run_id: id.into(),
+            phase: phase as i32,
+            reason: reason.into(),
+            cancellation_requested: self.canceled,
+            retry_after: None,
+            stop: progress(self.stop),
+            cleanup: progress(self.cleanup),
+            settlement: progress(self.settlement),
+            latest_sequence: 0,
+        }
+    }
+}
+
+type EventStream = Pin<Box<dyn Stream<Item = Result<RunEvent, Failure>> + Send>>;
+
+pub struct Service<P> {
+    store: Store,
+    policy: Arc<P>,
+}
+
+impl<P> Clone for Service<P> {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            policy: self.policy.clone(),
+        }
+    }
+}
+
+impl<P: Policy> Service<P> {
+    pub fn new(store: Store, policy: P) -> Self {
+        Self {
+            store,
+            policy: Arc::new(policy),
+        }
+    }
+
+    async fn caller(&self, headers: &HeaderMap) -> Result<Caller, Failure> {
+        let caller = self.policy.authenticate(headers).await?;
+        if [&caller.tenant, &caller.principal, &caller.request_source]
+            .into_iter()
+            .any(|part| !valid(part))
+        {
+            return Err(Kind::Unauthenticated.into());
+        }
+        Ok(caller)
+    }
+
+    async fn submit(&self, headers: &HeaderMap, request: SubmitRequest) -> Result<RunRef, Failure> {
+        let caller = self.caller(headers).await?;
+        if ![
+            &request.idempotency_key,
+            &request.specification_ref,
+            &request.specification_digest,
+        ]
+        .into_iter()
+        .all(|part| valid(part))
+        {
+            return Err(Kind::Invalid.into());
+        }
+        let resolved = self
+            .policy
+            .resolve(&caller, &request.specification_ref)
+            .await?;
+        if resolved.digest != request.specification_digest
+            || !valid(&resolved.input_revision)
+            || resolved.spec.parent.is_some()
+            || resolved.spec.tenant != caller.tenant
+            || resolved.spec.principal != caller.principal
+        {
+            return Err(Kind::Invalid.into());
+        }
+        self.store.submit(&caller, &request, resolved).await
+    }
+
+    async fn owned(
+        &self,
+        headers: &HeaderMap,
+        action: Action,
+        id: &str,
+    ) -> Result<(Caller, runtrell::RunHandle, store::Admission), Failure> {
+        let caller = self.caller(headers).await?;
+        if !valid(id) {
+            return Err(Kind::Invalid.into());
+        }
+        self.policy.authorize(&caller, action, id).await?;
+        let admission = self.store.owned(&caller, id).await?;
+        let handle = runtrell::RunHandle {
+            tenant: caller.tenant.clone(),
+            id: id.into(),
+        };
+        Ok((caller, handle, admission))
+    }
+
+    async fn status(&self, headers: &HeaderMap, reference: RunRef) -> Result<RunStatus, Failure> {
+        let (_, handle, _) = self
+            .owned(headers, Action::Status, &reference.run_id)
+            .await?;
+        self.store.status(&handle).await
+    }
+
+    async fn cancel(&self, headers: &HeaderMap, reference: RunRef) -> Result<RunStatus, Failure> {
+        let (_, handle, _) = self
+            .owned(headers, Action::Cancel, &reference.run_id)
+            .await?;
+        self.store.cancel(&handle).await?;
+        self.store.status(&handle).await
+    }
+
+    async fn result(&self, headers: &HeaderMap, reference: RunRef) -> Result<RunResult, Failure> {
+        let (caller, handle, admission) = self
+            .owned(headers, Action::Result, &reference.run_id)
+            .await?;
+        let record = self.store.get(&handle).await?;
+        if !matches!(&record.state, RunState::Terminal(_)) {
+            return Err(Kind::Pending.into());
+        }
+        let artifacts = self.policy.artifacts(&caller, &record).await?;
+        Ok(RunResult {
+            completion_id: record.completion.unwrap_or_else(|| handle.id.clone()),
+            specification_digest: admission.specification_digest,
+            input_revision: admission.input_revision,
+            configuration_revision: record.spec.config_version,
+            artifacts,
+            terminal_status: Some(self.store.status(&handle).await?),
+        })
+    }
+
+    async fn watch(
+        &self,
+        headers: HeaderMap,
+        request: WatchRequest,
+    ) -> Result<EventStream, Failure> {
+        let (_, handle, _) = self.owned(&headers, Action::Watch, &request.run_id).await?;
+        let mut after = request.after_sequence;
+        let mut batch = self.store.events(&handle, after).await?;
+        let service = self.clone();
+        Ok(Box::pin(async_stream::try_stream! {
+            loop {
+                let empty = batch.is_empty();
+                for event in batch {
+                    after = event.sequence;
+                    yield event;
+                }
+                if empty {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                let (_, handle, _) = service.owned(&headers, Action::Watch, &request.run_id).await?;
+                batch = service.store.events(&handle, after).await?;
+            }
+        }))
+    }
+}
+
+fn valid(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+}

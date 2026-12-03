@@ -1,6 +1,6 @@
 # Execution service
 
-Stage 0 contract and acceptance criteria. Implementation and runtime acceptance are pending. See the [requirement catalog](../requirements/catalog.json) for the `execution_service` clauses on existing requirement IDs.
+Execution service contract and acceptance criteria. The admission library supplies the internal API. Worker and deployment acceptance are tracked separately. See the [requirement catalog](../requirements/catalog.json) for the `execution_service` clauses on existing requirement IDs.
 
 ## Service boundary
 
@@ -8,74 +8,9 @@ Hosts decide submission order, freeze the execution specification and supply aut
 
 A2A is the public agent-to-agent interface. Map overlapping task operations to A2A at that boundary. The internal API covers durable admission, lifecycle inspection, cancellation and result retrieval for hosts that need the fixed specification, idempotency scope and settlement contract. ACP serves editor interactions, MCP serves tool and resource integration, and DAP serves development debugging. Use the approved [standard protocol design](standard-protocols.md) and the Codex CLI source as a reference for adapter placement, authorization, sandboxing, sessions, interruption and streaming. Public protocol adapter delivery follows its own rollout.
 
-## Draft Protocol Buffers contract
+## Protocol Buffers contract
 
-```proto
-syntax = "proto3";
-package runtrell.execution.v1;
-import "google/protobuf/duration.proto";
-
-service ExecutionService {
-  rpc Submit(SubmitRequest) returns (RunRef);
-  rpc GetStatus(RunRef) returns (RunStatus);
-  rpc Cancel(RunRef) returns (RunStatus);
-  rpc GetResult(RunRef) returns (RunResult);
-  rpc Watch(WatchRequest) returns (stream RunEvent);
-}
-
-message SubmitRequest {
-  string idempotency_key = 1;
-  string specification_ref = 2;
-  string specification_digest = 3;
-}
-message RunRef { string run_id = 1; }
-enum Phase {
-  PHASE_UNSPECIFIED = 0;
-  QUEUED = 1;
-  RUNNING = 2;
-  WAITING = 3;
-  SUCCEEDED = 4;
-  FAILED = 5;
-  CANCELED = 6;
-}
-enum ProcessState {
-  PROCESS_STATE_UNSPECIFIED = 0;
-  NOT_REQUIRED = 1;
-  PENDING = 2;
-  COMPLETE = 3;
-}
-message RunStatus {
-  string run_id = 1;
-  Phase phase = 2;
-  string reason = 3;
-  google.protobuf.Duration retry_after = 4;
-  bool cancellation_requested = 5;
-  ProcessState stop = 6;
-  ProcessState cleanup = 7;
-  ProcessState settlement = 8;
-}
-message ArtifactRef {
-  string artifact_id = 1;
-  string revision = 2;
-  string digest = 3;
-}
-message RunResult {
-  string completion_id = 1;
-  string specification_digest = 2;
-  string input_revision = 3;
-  string configuration_revision = 4;
-  repeated ArtifactRef artifacts = 5;
-  RunStatus terminal_status = 6;
-}
-message WatchRequest {
-  string run_id = 1;
-  uint64 after_sequence = 2;
-}
-message RunEvent {
-  uint64 sequence = 1;
-  RunStatus status = 2;
-}
-```
+The [execution.proto](../../crates/runtrell-service/proto/execution.proto) file defines both transports. The host mounts the tonic service and axum router from the same `Service` and supplies a trusted `Policy` for authentication, input resolution, per-operation authorization and authorized artifact projection. A submission creates a root Run. The runtime continues to own child admission.
 
 | RPC | HTTP binding |
 | --- | --- |
@@ -102,6 +37,14 @@ Authenticate every call and authorize the particular Run and output references. 
 | Store temporarily unavailable | UNAVAILABLE | 503 |
 
 Use stable reason codes and equivalent retry hints in both transports. Protect identifier existence at the authorization boundary. Terminal results return a stable completion ID, input and configuration versions, a reason where applicable and authorized fixed artifact references. Serialize cancellation and success in storage. When cancellation wins, close new external dispatch and preserve pending reconciliation, stop, cleanup and accounting. If success already committed, return the existing outcome.
+
+### Admission storage and delivery
+
+Initialize the admission schema with `runtrell_service::Store::initialize` before serving traffic. Admission stages the existing `PgStore::start_in` in the same transaction as the scoped key, canonical specification digest, and first status event. The `service_admissions` row records the authenticated request source without changing the principal used by the runtime. In the combined service, the worker selects Runs registered in `service_runs` and uses the existing `queue_entries` permits. Integrate by calling `PgStore::start_service_in` with the authenticated request source and the current time inside the same admission transaction. The admission adapter currently calls `PgStore::start_in`, which stages the embedded runtime's queue entry. Wake delivery and eligibility scanning belong to the host and worker.
+
+Keep an admission receipt for the lifetime of its Run. If the host deletes a Run, its receipt and events are deleted with it. Hosts must keep the Run and its immutable specification resolvable throughout their published retry window. The worker and API database roles must permit updates to the admission event journal through the status trigger. Current status changes and journal events commit together. The journal retains the last 256 changes per Run. A stream reads up to 64 committed changes per batch and polls every 250 ms when there are no changes. After a cursor error the latest sequence in canonical status gives a new baseline. A long-lived stream stays available for cleanup and settlement after terminal execution. The server reauthorizes each batch. An in-stream failure ends gRPC with trailers or ends SSE after an `error` event.
+
+The gRPC binary trailer `runtrell-error-bin` carries the encoded `ErrorDetail` message, and HTTP errors and SSE error event data carry the same message as ProtoJSON. HTTP also emits `Retry-After` when the detail includes a delay. Full queues, pending results and transient storage failures use a one-second retry hint. Requests accept nonblank identifiers and references up to 512 UTF-8 bytes each. The host projects versioned artifact references from the committed record on result lookup. Terminal Runs with no runtime completion ID use their stable Run ID. The result includes current stop, cleanup and settlement progress alongside the fixed completion fields.
 
 ## Worker, storage and deployment
 

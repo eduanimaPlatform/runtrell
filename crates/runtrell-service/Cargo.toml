@@ -1,0 +1,38 @@
+[package]
+name = "runtrell-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+description = "Durable execution admission with gRPC and HTTP adapters"
+include = ["src/**", "proto/**", "build.rs", "Cargo.toml", "LICENSE", "NOTICE"]
+
+[dependencies]
+async-stream = "0.3"
+axum = { version = "0.8", features = ["json"] }
+futures-core = "0.3"
+futures-util = "0.3"
+http = "1"
+pbjson = "0.9"
+pbjson-types = "0.9"
+prost = "0.14"
+runtrell = { path = "../runtrell", version = "0.12.0" }
+runtrell-postgres = { path = "../runtrell-postgres", version = "0.12.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "json"] }
+tokio = { version = "1", features = ["time"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+
+[build-dependencies]
+pbjson-build = "0.9"
+prost-build = "0.14"
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tower = { version = "0.5", features = ["util"] }

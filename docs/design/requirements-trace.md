@@ -170,8 +170,11 @@
 ## Execution service acceptance
 
 The catalog's `execution_service` clauses extend existing IDs at the service boundary.
-The generated statuses above apply to the base requirements. The following
-[execution service acceptance tests](execution-service.md#acceptance-tests) are specified and pending.
+The generated statuses above apply to the base requirements. The
+[execution service acceptance tests](execution-service.md#acceptance-tests) span admission, workers and deployment.
+The [admission conformance suite](../../crates/runtrell-service/tests/conformance.rs)
+exercises ES-03, ES-05 and ES-08 with disposable PostgreSQL, plus the admission
+side of ES-07. Worker and deployment acceptance remain separate.
 
 | Catalog ID | Service acceptance |
 | --- | --- |
