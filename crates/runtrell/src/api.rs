@@ -2320,6 +2320,10 @@ pub struct Capacity {
     pub run: BTreeMap<OperationKind, usize>,
     pub queue: usize,
     pub tenant_queue: usize,
+    /// Concurrent execution-service Runs per tenant and authenticated source.
+    pub service_source_runs: usize,
+    /// Concurrent execution-service Runs per tenant and authenticated principal.
+    pub service_principal_runs: usize,
 }
 impl Default for Capacity {
     fn default() -> Self {
@@ -2338,6 +2342,8 @@ impl Default for Capacity {
             run: limits,
             queue: 64,
             tenant_queue: 16,
+            service_source_runs: 8,
+            service_principal_runs: 8,
         }
     }
 }
