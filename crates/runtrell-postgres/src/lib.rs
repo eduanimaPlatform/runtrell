@@ -18,6 +18,10 @@ mod erasure;
 mod execution;
 mod observation;
 mod owner;
+mod service;
+pub use service::ServiceMetrics;
+mod worker;
+pub use worker::{RunHandler, WorkerLimits, WorkerResources, WorkerYield, run_worker};
 mod persistence;
 pub use erasure::RunErasureState;
 pub use observation::storage_error;
@@ -67,7 +71,7 @@ pub struct LateResult {
 }
 
 /// Tables the schema creates; `connect` requires every one.
-const SCHEMA_TABLES: [&str; 16] = [
+const SCHEMA_TABLES: [&str; 17] = [
     "owner_receipts",
     "schema_config",
     "runs",
@@ -84,8 +88,9 @@ const SCHEMA_TABLES: [&str; 16] = [
     "late_results",
     "queue_policy",
     "executions",
+    "service_runs",
 ];
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 
 impl PgStore {
     fn new(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
@@ -162,6 +167,13 @@ impl PgStore {
                 .replace("{{schema}}", &store.schema)
                 .as_str(),
         )
+        .await
+        .map_err(|e| storage("PgStore::initialize", e))?;
+        sqlx::raw_sql(
+            &include_str!("../migrations/0005_service_runs.sql")
+                .replace("{{schema}}", &store.schema),
+        )
+        .execute(&mut *tx)
         .await
         .map_err(|e| storage("PgStore::initialize", e))?;
         let config = capacity_value(&store.capacity);
@@ -374,7 +386,15 @@ fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
     serde_json::from_value(v).map_err(|e| storage("PgStore::decode", e))
 }
 fn capacity_value(c: &Capacity) -> Value {
-    json!({"global":c.global,"tenant":c.tenant,"run":c.run,"queue":c.queue,"tenant_queue":c.tenant_queue})
+    json!({
+        "global": c.global,
+        "tenant": c.tenant,
+        "run": c.run,
+        "queue": c.queue,
+        "tenant_queue": c.tenant_queue,
+        "service_source_runs": c.service_source_runs,
+        "service_principal_runs": c.service_principal_runs,
+    })
 }
 /// Maps the definite "absent" and "not permitted" SQLSTATEs of the config read.
 fn connect_error(error: sqlx::Error) -> Error {

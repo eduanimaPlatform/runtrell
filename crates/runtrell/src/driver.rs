@@ -887,7 +887,7 @@ impl<
         // The loop owns prepared payloads and adapter futures. Keep its storage
         // off caller stacks, including hosts using small executor threads.
         self.observe_start(&c.run);
-        let result = bx(|| self.drive_gated(c)).await;
+        let result = bx(|| self.drive_gated(c, &|| false)).await;
         // Sealing already releases this slot atomically with revoking the
         // claim. A successor may have reacquired it by the time we return.
         let sealed = result
@@ -896,7 +896,29 @@ impl<
         if !(sealed || phased && result == Err(Error::OwnershipLost)) {
             bx(|| self.store.release_slot(&slot_key)).await?;
         }
-        let result = bx(|| self.finish_drive(c, result)).await?;
+        let result = bx(|| self.finish_drive(c, result, true)).await?;
+        bx(|| self.observe_run(&result)).await;
+        Ok(result)
+    }
+
+    /// Drive an already reserved Run through durable steps. The dispatcher owns
+    /// the Run slot and hands it back with the claim. The stop predicate is
+    /// sampled before starting another step after the previous one is saved.
+    pub async fn drive_claimed(
+        &self,
+        c: &Claim,
+        stopping: &(dyn Fn() -> bool + Sync),
+    ) -> Result<RunRecord> {
+        let run = bx(|| self.store.check(c, self.clock.now(), false)).await?;
+        if stopping() {
+            return Ok(run);
+        }
+        if let Some(reason) = run.cancel {
+            return bx(|| self.cancel(c, &reason)).await;
+        }
+        self.observe_start(&c.run);
+        let result = bx(|| self.drive_gated(c, stopping)).await;
+        let result = bx(|| self.finish_drive(c, result, false)).await?;
         bx(|| self.observe_run(&result)).await;
         Ok(result)
     }
@@ -966,10 +988,14 @@ impl<
 
     /// Operator-hold gate in front of the step loop. Only boxed futures live in this frame, so
     /// the hold check adds almost nothing under the (very large) `drive_inner` frame.
-    async fn drive_gated(&self, c: &Claim) -> Result<RunRecord> {
+    async fn drive_gated(
+        &self,
+        c: &Claim,
+        stopping: &(dyn Fn() -> bool + Sync),
+    ) -> Result<RunRecord> {
         match bx(|| self.parked(c)).await {
             Ok(true) => bx(|| self.store.get(&c.run)).await,
-            Ok(false) => bx(|| self.drive_inner(c)).await,
+            Ok(false) => bx(|| self.drive_inner(c, stopping)).await,
             Err(e) => Err(e),
         }
     }
@@ -991,7 +1017,12 @@ impl<
         Ok(ambiguity.map(|outcome| Terminal::OutcomeUnknown(format!("{:?}", outcome.reason()))))
     }
 
-    async fn finish_drive(&self, c: &Claim, result: Result<RunRecord>) -> Result<RunRecord> {
+    async fn finish_drive(
+        &self,
+        c: &Claim,
+        result: Result<RunRecord>,
+        enqueue_capacity_wait: bool,
+    ) -> Result<RunRecord> {
         if let Err(e) = &result {
             if e == &Error::Closed {
                 return bx(|| self.store.get(&c.run)).await;
@@ -1001,19 +1032,21 @@ impl<
                 return bx(|| self.store.get(&c.run)).await;
             }
             if e == &Error::Backpressure {
-                let r = bx(|| self.store.check(c, self.clock.now(), true)).await?;
-                bx(|| {
-                    self.store.enqueue(QueueEntry {
-                        key: format!("{}:{}", c.run.tenant, c.run.id),
-                        tenant: c.run.tenant.clone(),
-                        scheduling: r.spec.scheduling,
-                        deadline: r
-                            .spec
-                            .deadline
-                            .unwrap_or(self.clock.now().saturating_add(CAPACITY_WAIT_MS)),
+                if enqueue_capacity_wait {
+                    let r = bx(|| self.store.check(c, self.clock.now(), true)).await?;
+                    bx(|| {
+                        self.store.enqueue(QueueEntry {
+                            key: format!("{}:{}", c.run.tenant, c.run.id),
+                            tenant: c.run.tenant.clone(),
+                            scheduling: r.spec.scheduling,
+                            deadline: r
+                                .spec
+                                .deadline
+                                .unwrap_or(self.clock.now().saturating_add(CAPACITY_WAIT_MS)),
+                        })
                     })
-                })
-                .await?;
+                    .await?;
+                }
                 bx(|| self.store.wait(c, "capacity", self.clock.now())).await?;
                 return bx(|| self.store.get(&c.run)).await;
             }
@@ -1056,7 +1089,11 @@ impl<
         }
         result
     }
-    async fn drive_inner(&self, c: &Claim) -> Result<RunRecord> {
+    async fn drive_inner(
+        &self,
+        c: &Claim,
+        stopping: &(dyn Fn() -> bool + Sync),
+    ) -> Result<RunRecord> {
         let mut r = bx(|| self.store.check(c, self.clock.now(), false)).await?;
         if r.pending_phase().is_some() {
             r = bx(|| self.resume_phase(c, r)).await?;
@@ -1198,6 +1235,9 @@ impl<
             });
         let mut cursor = r.checkpoint.as_ref().map_or(0, |cp| cp.cursor);
         loop {
+            if stopping() {
+                return bx(|| self.store.check(c, self.clock.now(), false)).await;
+            }
             let current = bx(|| self.store.check(c, self.clock.now(), true)).await?;
             if let Some(started) = repair_started(&current)
                 && self
