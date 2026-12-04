@@ -19,6 +19,7 @@ pub(crate) enum Mode {
 pub(crate) enum Scope<'a> {
     Run(&'a RunHandle, Mode),
     Start(&'a RunSpec),
+    ServiceStart(&'a RunSpec),
     Child(&'a RunHandle, &'a str, &'a RunSpec),
     Request(&'a RunSpec),
     Account(Option<&'a str>),
@@ -405,7 +406,7 @@ impl PgStore {
                     .rows(
                         conn,
                         "runs",
-                        "tenant=$1 AND principal=$2 AND request_key=$3",
+                        "tenant=$1 AND principal=$2 AND request_key=$3 AND NOT service_root",
                         &[&spec.tenant, &spec.principal, &spec.request_key],
                         false,
                     )
@@ -414,6 +415,11 @@ impl PgStore {
                     let r = load_run(&mut s, v)?;
                     s.runs.insert(key(&r.handle), r);
                 }
+            }
+            Scope::ServiceStart(spec) => {
+                self.session(conn, &mut s, &spec.tenant, spec.session.as_deref(), write)
+                    .await?;
+                self.accounts(conn, &mut s, &spec.account, false).await?;
             }
             Scope::Start(spec) => {
                 // Only duplicate reception of the same identity contends on this lock.
@@ -430,7 +436,7 @@ impl PgStore {
                     .rows(
                         conn,
                         "runs",
-                        "tenant=$1 AND principal=$2 AND request_key=$3",
+                        "tenant=$1 AND principal=$2 AND request_key=$3 AND NOT service_root",
                         &[&spec.tenant, &spec.principal, &spec.request_key],
                         write,
                     )
@@ -682,7 +688,8 @@ impl PgStore {
             if before.runs.get(k) != Some(r) {
                 let mut value = json!(r);
                 value["request_spec"] = json!(s.requests.get(k).ok_or(Error::Storage)?);
-                self.put(conn,"runs","handle,spec,request_spec,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,delivery,output,receipt,completion,phase","tenant,id",value).await?;
+                value["service_root"] = json!(s.service_roots.contains(k));
+                self.put(conn,"runs","handle,spec,request_spec,service_root,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,delivery,output,receipt,completion,phase","tenant,id",value).await?;
                 if r.transcript_purged()
                     && !before.runs.get(k).is_some_and(RunRecord::transcript_purged)
                 {
@@ -777,6 +784,10 @@ impl PgStore {
             self.seed_permits(conn, &format!("g:{kind:?}"), *limit)
                 .await?;
         }
+        for (group, limit) in &self.capacity.provider_quota {
+            self.seed_permits(conn, &provider_quota_scope(group), *limit)
+                .await?;
+        }
         self.seed_permits(conn, "q:global", self.capacity.queue)
             .await
     }
@@ -833,13 +844,14 @@ impl PgStore {
     async fn insert_slot(&self, conn: &mut PgConnection, v: &SlotRequest) -> Result<()> {
         let kind = json!(v.kind);
         let inserted = sqlx::query(&format!(
-            "INSERT INTO {}.slots(key,tenant,run,kind) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+            "INSERT INTO {}.slots(key,tenant,run,kind,provider_quota_group) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
             self.schema
         ))
         .bind(&v.key)
         .bind(&v.tenant)
         .bind(&v.run)
         .bind(kind)
+        .bind(&v.provider_quota_group)
         .execute(&mut *conn)
         .await
         .map_err(|e| storage("PgStore::insert_slot", e))?
@@ -856,25 +868,28 @@ impl PgStore {
                 Err(Error::Conflict)
             };
         }
-        self.permits(
-            conn,
-            &format!("slot:{}", v.key),
-            vec![
-                (
-                    format!("g:{:?}", v.kind),
-                    *self.capacity.global.get(&v.kind).unwrap_or(&0),
-                ),
-                (
-                    format!("t:{}:{:?}", json!(v.tenant), v.kind),
-                    *self.capacity.tenant.get(&v.kind).unwrap_or(&0),
-                ),
-                (
-                    format!("r:{}:{:?}", json!([v.tenant, v.run]), v.kind),
-                    *self.capacity.run.get(&v.kind).unwrap_or(&0),
-                ),
-            ],
-        )
-        .await
+        let mut scopes = vec![
+            (
+                format!("g:{:?}", v.kind),
+                *self.capacity.global.get(&v.kind).unwrap_or(&0),
+            ),
+            (
+                format!("t:{}:{:?}", json!(v.tenant), v.kind),
+                *self.capacity.tenant.get(&v.kind).unwrap_or(&0),
+            ),
+            (
+                format!("r:{}:{:?}", json!([v.tenant, v.run]), v.kind),
+                *self.capacity.run.get(&v.kind).unwrap_or(&0),
+            ),
+        ];
+        if let Some(group) = &v.provider_quota_group {
+            let limit = *self.capacity.provider_quota.get(group).unwrap_or(&0);
+            if limit == 0 {
+                return Err(Error::Backpressure);
+            }
+            scopes.push((provider_quota_scope(group), limit));
+        }
+        self.permits(conn, &format!("slot:{}", v.key), scopes).await
     }
     async fn insert_queue(&self, conn: &mut PgConnection, e: &QueueEntry) -> Result<()> {
         sqlx::query(&format!(
@@ -1076,6 +1091,10 @@ impl PgStore {
         .await
     }
 }
+fn provider_quota_scope(group: &str) -> String {
+    format!("provider:{}", json!(group))
+}
+
 fn add_slot(s: &mut Ledger, v: Value) -> Result<()> {
     let w: SlotWire = decode(v)?;
     s.slots.insert(
@@ -1085,6 +1104,7 @@ fn add_slot(s: &mut Ledger, v: Value) -> Result<()> {
             tenant: w.tenant,
             run: w.run,
             kind: w.kind,
+            provider_quota_group: w.provider_quota_group,
         },
     );
     Ok(())
@@ -1105,7 +1125,12 @@ fn load_run(s: &mut Ledger, value: Value) -> Result<RunRecord> {
         return Err(Error::Closed);
     }
     let request = decode(value["request_spec"].clone())?;
+    let service_root: bool = decode(value["service_root"].clone())?;
     let run: RunRecord = decode(value)?;
-    s.requests.insert(key(&run.handle), request);
+    let run_key = key(&run.handle);
+    if service_root {
+        s.service_roots.insert(run_key.clone());
+    }
+    s.requests.insert(run_key, request);
     Ok(run)
 }

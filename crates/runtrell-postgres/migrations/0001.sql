@@ -1,7 +1,7 @@
--- Schema 8 is a fresh schema; no upgrade of prior schemas.
+-- Schema 9 is a fresh schema; no upgrade of prior schemas.
 CREATE TABLE IF NOT EXISTS {{schema}}.schema_config (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    version integer NOT NULL CHECK (version = 8), capacity jsonb NOT NULL
+    version integer NOT NULL CHECK (version = 9), capacity jsonb NOT NULL
 );
 CREATE TABLE IF NOT EXISTS {{schema}}.runs (
     handle jsonb NOT NULL,
@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS {{schema}}.runs (
     id text GENERATED ALWAYS AS (handle->>'id') STORED NOT NULL,
     spec jsonb NOT NULL,
     request_spec jsonb NOT NULL,
+    service_root boolean NOT NULL,
     principal text GENERATED ALWAYS AS (spec->>'principal') STORED NOT NULL,
     request_key text GENERATED ALWAYS AS (spec->>'request_key') STORED NOT NULL,
     account text GENERATED ALWAYS AS (spec->>'account') STORED NOT NULL,
@@ -24,8 +25,10 @@ CREATE TABLE IF NOT EXISTS {{schema}}.runs (
     state jsonb NOT NULL, checkpoint jsonb, phase jsonb, cancel text,
     stop jsonb NOT NULL, cleanup jsonb NOT NULL, settlement jsonb NOT NULL,
     delivery jsonb NOT NULL, output jsonb, receipt jsonb, completion text,
-    PRIMARY KEY(tenant,id), UNIQUE(tenant,principal,request_key)
+    PRIMARY KEY(tenant,id)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS embedded_request_key
+    ON {{schema}}.runs(tenant,principal,request_key) WHERE NOT service_root;
 CREATE INDEX IF NOT EXISTS run_parent ON {{schema}}.runs(parent_tenant,parent_id);
 CREATE INDEX IF NOT EXISTS session_pending ON {{schema}}.runs(tenant,session_id,sequence)
     WHERE NOT (state ? 'Terminal');
@@ -75,7 +78,8 @@ SELECT a.id AS attempt_id, p.account_id, a.request->'reserve' AS reservation,
 FROM {{schema}}.attempts a
 JOIN {{schema}}.attempt_accounts p ON p.attempt_id=a.id;
 CREATE TABLE IF NOT EXISTS {{schema}}.slots (
-    key text PRIMARY KEY, tenant text NOT NULL, run text NOT NULL, kind jsonb NOT NULL
+    key text PRIMARY KEY, tenant text NOT NULL, run text NOT NULL, kind jsonb NOT NULL,
+    provider_quota_group text
 );
 CREATE INDEX IF NOT EXISTS slot_run ON {{schema}}.slots(tenant,run,kind);
 CREATE TABLE IF NOT EXISTS {{schema}}.queue_tenants (

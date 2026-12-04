@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -38,6 +38,7 @@ pub struct PgStore {
 struct Ledger {
     runs: BTreeMap<String, RunRecord>,
     requests: BTreeMap<String, RunSpec>,
+    service_roots: BTreeSet<String>,
     accounts: BTreeMap<String, Account>,
     operations: BTreeMap<String, Operation>,
     owner_receipts: BTreeMap<String, OwnerReceipt>,
@@ -52,6 +53,7 @@ struct SlotWire {
     tenant: String,
     run: String,
     kind: OperationKind,
+    provider_quota_group: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct QueueWire {
@@ -90,7 +92,7 @@ const SCHEMA_TABLES: [&str; 17] = [
     "executions",
     "service_runs",
 ];
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 impl PgStore {
     fn new(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
@@ -131,6 +133,23 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
+        let has_config: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(format!("{}.schema_config", store.schema))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| storage("PgStore::initialize", e))?;
+        if has_config {
+            let version: Option<i32> = sqlx::query_scalar(&format!(
+                "SELECT version FROM {}.schema_config WHERE singleton",
+                store.schema,
+            ))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| storage("PgStore::initialize", e))?;
+            if version.is_some_and(|version| version != SCHEMA_VERSION) {
+                return Err(Error::Unsupported("postgres schema".into()));
+            }
+        }
         sqlx::Executor::execute(
             &mut *tx,
             format!("CREATE SCHEMA IF NOT EXISTS {}", store.schema).as_str(),
@@ -390,6 +409,7 @@ fn capacity_value(c: &Capacity) -> Value {
         "global": c.global,
         "tenant": c.tenant,
         "run": c.run,
+        "provider_quota": c.provider_quota,
         "queue": c.queue,
         "tenant_queue": c.tenant_queue,
         "service_source_runs": c.service_source_runs,

@@ -64,6 +64,7 @@ pub(crate) fn claim_run(
             tenant: h.tenant.clone(),
             run: h.id.clone(),
             kind: OperationKind::Run,
+            provider_quota_group: None,
         },
     )?;
     let r = get_mut(s, h)?;
@@ -202,10 +203,12 @@ fn start(s: &mut Ledger, mut spec: RunSpec, admitted_child: bool) -> Result<RunH
     if spec.tenant.is_empty() || spec.request_key.is_empty() {
         return Err(Error::Invalid("tenant/request key".into()));
     }
-    if let Some(old) = s.runs.values().find(|r| {
-        r.spec.tenant == spec.tenant
+    if let Some(old) = s.runs.iter().find_map(|(k, r)| {
+        (!s.service_roots.contains(k)
+            && r.spec.tenant == spec.tenant
             && r.spec.principal == spec.principal
-            && r.spec.request_key == spec.request_key
+            && r.spec.request_key == spec.request_key)
+            .then_some(r)
     }) {
         return if old.matches_purged_request(&spec)
             || (old.phase.is_none()
@@ -358,6 +361,7 @@ fn admit_child(
             tenant: c.run.tenant.clone(),
             run: c.run.id.clone(),
             kind: OperationKind::ChildRun,
+            provider_quota_group: None,
         },
     )?;
     let child = start(
@@ -571,6 +575,15 @@ impl RunStore for PgStore {
     async fn get(&self, h: &RunHandle) -> Result<RunRecord> {
         self.read(Scope::Run(h, Mode::Bare), |s| Ok(get(s, h)?.clone()))
             .await
+    }
+    async fn get_embedded(&self, h: &RunHandle) -> Result<RunRecord> {
+        self.read(Scope::Run(h, Mode::Bare), |state| {
+            if state.service_roots.contains(&key(h)) {
+                return Err(Error::NotFound);
+            }
+            Ok(get(state, h)?.clone())
+        })
+        .await
     }
     async fn claim(&self, h: &RunHandle, worker: &str, now: u64, lease: u64) -> Result<Claim> {
         self.tx(Scope::Run(h, Mode::Claim), |s| {
@@ -1056,6 +1069,7 @@ impl OperationStore for PgStore {
                     ) || previous.request.target != request.target
                         || previous.request.version != request.version
                         || previous.request.account_binding != request.account_binding
+                        || previous.request.provider_quota_group != request.provider_quota_group
                     {
                         return Err(Error::Conflict);
                     }
@@ -1073,6 +1087,7 @@ impl OperationStore for PgStore {
                         tenant: c.run.tenant.clone(),
                         run: c.run.id.clone(),
                         kind: request.kind,
+                        provider_quota_group: request.provider_quota_group.clone(),
                     },
                 )?;
                 for id in accounts {
@@ -1360,6 +1375,24 @@ impl PgStore {
         self.tx_in(tx, Scope::Start(&spec.clone()), |s| start(s, spec, false))
             .await
     }
+    pub(crate) async fn start_service_root_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        spec: RunSpec,
+    ) -> Result<RunHandle> {
+        if spec.parent.is_some() {
+            return Err(Error::Invalid(
+                "service admission requires a root run".into(),
+            ));
+        }
+        self.tx_in(tx, Scope::ServiceStart(&spec.clone()), |state| {
+            let handle = start(state, spec, false)?;
+            state.service_roots.insert(key(&handle));
+            Ok(handle)
+        })
+        .await
+    }
+
     /// Stages atomic child admission in the host transaction. Commit belongs to the host.
     pub async fn admit_child_in(
         &self,

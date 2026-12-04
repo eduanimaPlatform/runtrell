@@ -176,8 +176,14 @@ The [admission conformance suite](../../crates/runtrell-service/tests/conformanc
 exercises ES-03, ES-05 and ES-08 with disposable PostgreSQL, plus the admission
 side of ES-07. The same suite drives an admitted Run through the worker and a
 scripted model, then compares status, result and ordered notifications across
-both transports. The [worker queue suite](../../crates/runtrell-postgres/tests/service_queue.rs)
-covers claims, fairness, concurrency, resource limits, cancellation, shutdown and recovery. The
+both transports. A scoped admission test checks that each transport supplies the
+validated wire idempotency key to host policy and preserves the runtime request
+key across claims and retries, while keeping service roots outside the A2A task boundary. The [worker queue suite](../../crates/runtrell-postgres/tests/service_queue.rs)
+covers claims, fairness, concurrency, resource limits, cancellation, shutdown and recovery.
+The worker model fixture and the [PostgreSQL slot tests](../../crates/runtrell-postgres/tests/postgres.rs)
+check shared provider saturation across operation kinds and independent stores.
+The [embedded runtime fixture](../../crates/runtrell-testkit/tests/runtime.rs) verifies
+model and image-tool dispatch wait and recovery using the same quota group. The
 [OCI recovery test](../../crates/runtrell-postgres/tests/service_oci.rs)
 covers checkpoint takeover after a process dies. Deployment wake, scaling
 and host-specific isolation require deployment and host acceptance.

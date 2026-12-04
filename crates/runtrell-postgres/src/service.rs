@@ -18,8 +18,9 @@ const READY: &str = "(s.ready_at <= $1::text::numeric
 
 impl PgStore {
     /// Register a service Run in the host admission transaction, alongside its
-    /// immutable specification and scoped idempotency receipt. The host must
-    /// namespace the RunSpec request key by authenticated source.
+    /// immutable specification and scoped idempotency receipt. Each call stages
+    /// a new root Run; the host must resolve receipt replays before calling this.
+    /// The runtime request key remains part of the immutable specification.
     pub async fn start_service_in(
         &self,
         outer: &mut Transaction<'_, Postgres>,
@@ -39,49 +40,32 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| storage("service admission lock", e))?;
-        let run = self.start_in(&mut tx, spec).await?;
-        let saved: Option<String> = sqlx::query_scalar(&format!(
-            "SELECT source FROM {}.service_runs WHERE tenant=$1 AND run_id=$2",
+        let run = self.start_service_root_in(&mut tx, spec).await?;
+        let (total, tenant): (i64, i64) = sqlx::query_as(&format!(
+            "SELECT count(*), count(*) FILTER (WHERE s.tenant=$1)
+             FROM {0}.service_runs s JOIN {0}.runs r ON (r.tenant,r.id)=(s.tenant,s.run_id)
+             WHERE {UNFINISHED}",
+            self.schema,
+        ))
+        .bind(&run.tenant)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| storage("service occupancy", e))?;
+        if total as usize >= self.capacity.queue || tenant as usize >= self.capacity.tenant_queue {
+            return Err(Error::Backpressure);
+        }
+        sqlx::query(&format!(
+            "INSERT INTO {}.service_runs (tenant,run_id,source,ready_at)
+             VALUES ($1,$2,$3,$4::text::numeric)",
             self.schema,
         ))
         .bind(&run.tenant)
         .bind(&run.id)
-        .fetch_optional(&mut *tx)
+        .bind(source)
+        .bind(now.to_string())
+        .execute(&mut *tx)
         .await
         .map_err(|e| storage("service admission", e))?;
-        if let Some(saved) = saved {
-            if saved != source {
-                return Err(Error::Conflict);
-            }
-        } else {
-            let (total, tenant): (i64, i64) = sqlx::query_as(&format!(
-                "SELECT count(*), count(*) FILTER (WHERE s.tenant=$1)
-                 FROM {0}.service_runs s JOIN {0}.runs r ON (r.tenant,r.id)=(s.tenant,s.run_id)
-                 WHERE {UNFINISHED}",
-                self.schema,
-            ))
-            .bind(&run.tenant)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| storage("service occupancy", e))?;
-            if total as usize >= self.capacity.queue
-                || tenant as usize >= self.capacity.tenant_queue
-            {
-                return Err(Error::Backpressure);
-            }
-            sqlx::query(&format!(
-                "INSERT INTO {}.service_runs (tenant,run_id,source,ready_at)
-                 VALUES ($1,$2,$3,$4::text::numeric)",
-                self.schema,
-            ))
-            .bind(&run.tenant)
-            .bind(&run.id)
-            .bind(source)
-            .bind(now.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| storage("service admission", e))?;
-        }
         tx.commit()
             .await
             .map_err(|e| storage("service admission", e))?;

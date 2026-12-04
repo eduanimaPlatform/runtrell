@@ -392,6 +392,7 @@ pub async fn driver_policies<S: ControlStore>(s: std::sync::Arc<S>) {
                 for index in 0..Capacity::default().run[&OperationKind::Run] {
                     let key = format!("probe:{}:{}:{index}", c.run.tenant, c.run.id);
                     s.acquire(SlotRequest {
+                        provider_quota_group: None,
                         key: key.clone(),
                         tenant: c.run.tenant.clone(),
                         run: c.run.id.clone(),

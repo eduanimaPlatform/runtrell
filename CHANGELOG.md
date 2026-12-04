@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0-rc.2
+
+- Preserve the host-provided `RunSpec.request_key` through service admission and
+  execution. Pass the wire idempotency key to the host policy and retain scoped
+  admission receipts for retries.
+- Add shared concurrency limits for host-assigned provider quota groups. Model
+  and image-tool calls can consume the same group across tenants and workers.
+- Provision a fresh PostgreSQL schema version 9. Update explicit `Capacity` and
+  `SlotRequest` literals and service policy implementations for the new API.
+
 ## 0.13.0-rc.1
 
 - Add durable execution admission over gRPC and HTTP/JSON. Both endpoints use

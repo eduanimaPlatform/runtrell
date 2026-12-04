@@ -648,6 +648,7 @@ fn shared_slots_enforce_kind_tenant_and_run_independently() {
         cap.tenant.insert(OperationKind::Tool, 1);
         let s = MemoryStore::new(cap);
         let slot = |key: &str, tenant: &str, kind| SlotRequest {
+            provider_quota_group: None,
             key: key.into(),
             tenant: tenant.into(),
             run: "r".into(),
@@ -676,6 +677,148 @@ fn shared_slots_enforce_kind_tenant_and_run_independently() {
             .unwrap();
     });
 }
+#[test]
+fn provider_quota_blocks_cross_tenant_dispatch_and_releases_after_settlement() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    struct QuotaPolicy;
+    impl Policy for QuotaPolicy {
+        fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn provider_quota_group(
+            &self,
+            _: &RunRecord,
+            request: &DispatchRequest,
+        ) -> Result<Option<String>> {
+            Ok(Some(
+                if request.target == "unconfigured" {
+                    "missing"
+                } else {
+                    "shared"
+                }
+                .into(),
+            ))
+        }
+    }
+    block_on(async {
+        let mut capacity = Capacity::default();
+        capacity.provider_quota.insert("shared".into(), 1);
+        let store = Arc::new(MemoryStore::new(capacity));
+        let (_, model_claim, _) = started(&store, "model", 100).await;
+        let account = store
+            .create_account("other", Amount::new(100, 100), None)
+            .await
+            .unwrap();
+        let image_run = store
+            .start(RunSpec::new("other", "image", account.clone(), "image"))
+            .await
+            .unwrap();
+        let image_claim = store
+            .claim(&image_run, "image-worker", 0, 100)
+            .await
+            .unwrap();
+        let rt = Runtime {
+            store: store.clone(),
+            model: FakeModel::default(),
+            tools: Vec::<BusinessTool>::new(),
+            policy: QuotaPolicy,
+            clock: TestClock::default(),
+            validator: Arc::new(DecisionValidator::default()),
+            finalizer: Arc::new(DecisionFinalizer),
+        };
+        let model = DispatchRequest::new(
+            "model",
+            OperationKind::Model,
+            "fixture-model",
+            json!({}),
+            Amount::new(5, 5),
+        );
+        let image = DispatchRequest::new(
+            "image",
+            OperationKind::Tool,
+            "image_generate",
+            json!({}),
+            Amount::new(5, 5),
+        );
+        rt.dispatch(
+            &model_claim,
+            model.clone(),
+            "allowed",
+            |_| async {
+                assert_eq!(
+                    rt.dispatch(
+                        &image_claim,
+                        image.clone(),
+                        "allowed",
+                        |_| async { panic!("saturated image must not send") },
+                        |_| async { Ok(Lookup::Unknown) }
+                    )
+                    .await,
+                    Err(Error::Backpressure)
+                );
+                assert!(store.list_operations(&image_run).await.unwrap().is_empty());
+                assert_eq!(
+                    store.account(&account).await.unwrap().reserved,
+                    Amount::new(0, 0)
+                );
+                Ok(applied(3, 2))
+            },
+            |_| async { Ok(Lookup::Unknown) },
+        )
+        .await
+        .unwrap();
+        rt.dispatch(
+            &model_claim,
+            model,
+            "allowed",
+            |_| async { panic!("settled model must not resend") },
+            |_| async { Ok(Lookup::Unknown) },
+        )
+        .await
+        .unwrap();
+        rt.dispatch(
+            &image_claim,
+            image,
+            "allowed",
+            |_| async { Ok(applied(3, 2)) },
+            |_| async { Ok(Lookup::Unknown) },
+        )
+        .await
+        .unwrap();
+        let saved = store.operation(&image_run, "image").await.unwrap().unwrap();
+        assert_eq!(
+            saved.request.provider_quota_group.as_deref(),
+            Some("shared")
+        );
+
+        let unknown = DispatchRequest::new(
+            "unknown",
+            OperationKind::Tool,
+            "unconfigured",
+            json!({}),
+            Amount::new(5, 5),
+        );
+        assert_eq!(
+            rt.dispatch(
+                &image_claim,
+                unknown,
+                "allowed",
+                |_| async { panic!("unconfigured quota must not send") },
+                |_| async { Ok(Lookup::Unknown) }
+            )
+            .await,
+            Err(Error::Backpressure)
+        );
+        assert!(
+            store
+                .operation(&image_run, "unknown")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
 #[test]
 fn all_paid_paths_use_dispatch_and_cannot_reset_parent_budget_or_deadline() {
     let _outcomes = runtrell::test_outcomes::guard();

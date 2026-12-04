@@ -40,10 +40,12 @@ pub enum Action {
 }
 
 pub struct Resolved {
-    /// Canonical digest, computed or verified by the trusted host from immutable input.
+    /// Canonical digest of the immutable specification, including its runtime request key,
+    /// computed or verified by the trusted host.
     pub digest: String,
     /// Immutable input revision included in the canonical specification digest.
     pub input_revision: String,
+    /// Host-selected runtime specification, including its business request key.
     pub spec: RunSpec,
 }
 
@@ -55,10 +57,13 @@ pub trait Policy: Send + Sync + 'static {
         headers: &HeaderMap,
     ) -> impl Future<Output = Result<Caller, Failure>> + Send;
     /// Validate access to the immutable specification and all its input references.
+    /// The validated wire idempotency key is available for host-side binding checks,
+    /// including on replays.
     fn resolve(
         &self,
         caller: &Caller,
         reference: &str,
+        idempotency_key: &str,
     ) -> impl Future<Output = Result<Resolved, Failure>> + Send;
     fn authorize(
         &self,
@@ -253,10 +258,15 @@ impl<P: Policy> Service<P> {
         }
         let resolved = self
             .policy
-            .resolve(&caller, &request.specification_ref)
+            .resolve(
+                &caller,
+                &request.specification_ref,
+                &request.idempotency_key,
+            )
             .await?;
         if resolved.digest != request.specification_digest
             || !valid(&resolved.input_revision)
+            || resolved.spec.request_key.is_empty()
             || resolved.spec.parent.is_some()
             || resolved.spec.tenant != caller.tenant
             || resolved.spec.principal != caller.principal

@@ -152,7 +152,7 @@ async fn rpc<S: RunStore + 'static, H: Host>(
 
 impl<S: RunStore + 'static, H: Host> Server<S, H> {
     async fn task(&self, identity: &Identity, handle: &RunHandle) -> Result<RunRecord, Fault> {
-        let run = match self.store.get(handle).await {
+        let run = match self.store.get_embedded(handle).await {
             Err(Error::Closed) => return Err(Error::NotFound.into()),
             result => result?,
         };

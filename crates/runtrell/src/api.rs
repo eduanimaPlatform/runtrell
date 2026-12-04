@@ -948,6 +948,9 @@ pub struct ResourceExtension {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DispatchRequest {
+    /// Host-assigned, non-secret identifier for shared provider concurrency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_quota_group: Option<String>,
     pub recovery_proof: Option<RecoveryProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<ResourceExtension>,
@@ -987,6 +990,7 @@ impl DispatchRequest {
         reserve: Amount,
     ) -> Self {
         Self {
+            provider_quota_group: None,
             recovery_proof: None,
             extension: None,
             key: key.into(),
@@ -1737,6 +1741,16 @@ pub trait Clock: Send + Sync {
 }
 pub trait Policy: Send + Sync {
     fn authorize(&self, run: &RunRecord, target: &str, permission: &str) -> Result<()>;
+    /// Selects the quota group for an authorized new operation, including an
+    /// image tool or model compaction. Hosts must route the actual provider
+    /// call within that group. Recovery and retries keep the stored group.
+    fn provider_quota_group(
+        &self,
+        _run: &RunRecord,
+        _request: &DispatchRequest,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn observations(&self) -> Option<&crate::ObservationStream> {
         None
     }
@@ -2065,6 +2079,14 @@ pub trait RunStore: Send + Sync {
         now: u64,
     ) -> impl std::future::Future<Output = Result<RunHandle>> + Send;
     fn get(&self, run: &RunHandle) -> impl std::future::Future<Output = Result<RunRecord>> + Send;
+    /// Look up a Run for an embedded protocol adapter. Stores that also admit
+    /// execution-service roots must return NotFound for those roots.
+    fn get_embedded(
+        &self,
+        handle: &RunHandle,
+    ) -> impl std::future::Future<Output = Result<RunRecord>> + Send {
+        self.get(handle)
+    }
     /// `now` is Unix milliseconds and `lease` is a nonzero duration in
     /// milliseconds; the owner is valid while `now < lease_until`.
     fn claim(
@@ -2299,6 +2321,8 @@ pub trait OperationStore: Send + Sync {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotRequest {
+    /// Quota group shared across operation kinds, tenants and Runs.
+    pub provider_quota_group: Option<String>,
     pub key: String,
     pub tenant: String,
     pub run: String,
@@ -2315,6 +2339,9 @@ pub struct QueueEntry {
 }
 #[derive(Clone, Debug)]
 pub struct Capacity {
+    /// Store-wide concurrency for host-assigned provider quota groups.
+    /// An unconfigured group has zero capacity.
+    pub provider_quota: BTreeMap<String, usize>,
     pub global: BTreeMap<OperationKind, usize>,
     pub tenant: BTreeMap<OperationKind, usize>,
     pub run: BTreeMap<OperationKind, usize>,
@@ -2337,6 +2364,7 @@ impl Default for Capacity {
             (OperationKind::Compaction, 2),
         ]);
         Self {
+            provider_quota: BTreeMap::new(),
             global: limits.clone(),
             tenant: limits.clone(),
             run: limits,

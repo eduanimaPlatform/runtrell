@@ -901,6 +901,7 @@ async fn every_slot_kind_enforces_global_tenant_and_run_limits() {
             tenant: tenant.into(),
             run: run.into(),
             kind,
+            provider_quota_group: None,
         };
         s.acquire(slot("one", "a", "one")).await.unwrap();
         assert_eq!(
@@ -922,6 +923,53 @@ async fn every_slot_kind_enforces_global_tenant_and_run_limits() {
 }
 
 #[tokio::test]
+async fn shared_provider_quota_spans_kinds_and_independent_stores() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let (pool, _, _, _, _) = setup().await;
+    let mut capacity = Capacity::default();
+    capacity.provider_quota.insert("shared".into(), 1);
+    capacity.provider_quota.insert("independent".into(), 1);
+    let schema = format!("provider_quota_{}", uuid::Uuid::new_v4().simple());
+    let first = PgStore::initialize(pool, &schema, capacity.clone())
+        .await
+        .unwrap();
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
+    let other_pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let second = PgStore::connect(other_pool, &schema, capacity)
+        .await
+        .unwrap();
+    let slot = |key: &str, tenant: &str, kind, group: &str| SlotRequest {
+        key: key.into(),
+        tenant: tenant.into(),
+        run: "run".into(),
+        kind,
+        provider_quota_group: Some(group.into()),
+    };
+    let model = slot("model", "a", OperationKind::Model, "shared");
+    let image = slot("image", "b", OperationKind::Tool, "shared");
+    let (model_result, image_result) =
+        tokio::join!(first.acquire(model.clone()), second.acquire(image.clone()));
+    let (held, blocked) = match (model_result, image_result) {
+        (Ok(()), Err(Error::Backpressure)) => (model, image),
+        (Err(Error::Backpressure), Ok(())) => (image, model),
+        results => panic!("unexpected admission results: {results:?}"),
+    };
+    second.acquire(held.clone()).await.unwrap();
+    assert_eq!(
+        second
+            .acquire(slot("unknown", "b", OperationKind::Tool, "unknown"))
+            .await,
+        Err(Error::Backpressure)
+    );
+    second
+        .acquire(slot("other", "b", OperationKind::Tool, "independent"))
+        .await
+        .unwrap();
+    first.release_slot(&held.key).await.unwrap();
+    second.acquire(blocked).await.unwrap();
+}
+
+#[tokio::test]
 async fn locked_free_permits_wait_instead_of_reporting_backpressure() {
     let _outcomes = runtrell::test_outcomes::guard();
     let (pool, _, _, _, _) = setup().await;
@@ -938,6 +986,7 @@ async fn locked_free_permits_wait_instead_of_reporting_backpressure() {
         tenant: "t".into(),
         run: "r".into(),
         kind: OperationKind::Tool,
+        provider_quota_group: None,
     };
     // Initialize tenant/Run scopes, then leave every permit free.
     s.acquire(slot.clone()).await.unwrap();
@@ -1000,6 +1049,7 @@ async fn permit_lock_timeout_is_storage_and_rolls_back_partial_allocation() {
         tenant: "t".into(),
         run: "r".into(),
         kind: OperationKind::Tool,
+        provider_quota_group: None,
     };
     s.acquire(slot.clone()).await.unwrap();
     s.release_slot(&slot.key).await.unwrap();
@@ -1053,6 +1103,7 @@ async fn concurrent_slot_acquisitions_never_exceed_any_scope_limit() {
                         tenant: "t".into(),
                         run: "r".into(),
                         kind: OperationKind::Tool,
+                        provider_quota_group: None,
                     })
                     .await
             }));

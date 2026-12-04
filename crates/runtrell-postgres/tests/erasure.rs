@@ -607,6 +607,7 @@ async fn independent_scheduler_reservation_blocks_erasure() {
             tenant: h.tenant.clone(),
             run: h.id.clone(),
             kind: OperationKind::Sandbox,
+            provider_quota_group: None,
         })
         .await
         .unwrap();
@@ -623,7 +624,8 @@ async fn independent_scheduler_reservation_blocks_erasure() {
                 key: "resurrection".into(),
                 tenant: h.tenant,
                 run: h.id,
-                kind: OperationKind::Sandbox
+                kind: OperationKind::Sandbox,
+                provider_quota_group: None,
             })
             .await,
         Err(Error::Closed)
