@@ -27,7 +27,7 @@ impl PgStore {
         }
         Ok(())
     }
-    async fn execution_write(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    pub(crate) async fn execution_write(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
         let mut tx = self
             .pool
             .begin()

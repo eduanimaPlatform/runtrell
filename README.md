@@ -1,9 +1,7 @@
 # Runtrell
 
-Runtrell — An embeddable Rust runtime for autonomous agents.
-（自律Agentを製品に組み込むためのRust実行基盤）
+Runtrell is an embeddable Rust runtime and durable execution service for autonomous agents.
 
-Runtrell is developed and maintained by Eduanima as a product- and domain-independent library.
 **Pre-release:** the API and storage schemas may change. There is no stable-release
 or compatibility promise yet.
 
@@ -15,6 +13,8 @@ or compatibility promise yet.
   The `runtrell-exec-limit` binary applies process limits before launching isolation.
 - `runtrell-postgres`: PostgreSQL control store, scheduler, budgets and execution
   ledger, with transactions, generation/lease fencing and recovery queries.
+- `runtrell-service`: durable admission, status, cancellation, results and events
+  over gRPC and HTTP/JSON with SSE.
 - `runtrell-protocol`: internal decision machine, message pairing and stream assembly.
   Its types are not the host-facing SDK contract.
 - `runtrell-testkit`: fake adapters, failure scenarios and independent host examples.
@@ -94,6 +94,22 @@ runtime and changes nothing: one read-only transaction, no DDL, no write to
 `PermissionDenied`, `Unsupported` (other schema version) or `Conflict` (different
 capacity). Operations on the returned store need the privileges of the tables
 they touch; see [docs/design/postgres.md](docs/design/postgres.md).
+
+## Execution service
+
+Provision a fresh PostgreSQL schema version 8 with
+`runtrell_service::Store::initialize`. Mount both transports from a single
+`runtrell_service::Service` with a host policy that authenticates callers,
+resolves immutable specifications and authorizes artifact references.
+
+Run `runtrell_postgres::run_worker` against the same schema with a dedicated
+bounded control pool and a separate bounded handler pool. Supply a host
+`RunHandler` to drive claimed Runs, and use Unix milliseconds for worker clocks.
+Workers poll the durable queue even without a wake signal. The deployment owns
+worker startup, replica counts and enforced CPU and memory limits.
+
+See the [execution service design](docs/design/execution-service.md) for the
+wire contract, worker recovery and acceptance cases.
 
 ## Run erasure
 

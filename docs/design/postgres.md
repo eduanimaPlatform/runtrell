@@ -1,4 +1,4 @@
-# PostgreSQL adapter（schema 7）
+# PostgreSQL adapter（schema 8）
 
 Phase seals are stored on the Run row. The seal transaction retires previous
 attempt payloads under the Run lock, releases the old claim and slot, and queues
@@ -72,13 +72,13 @@ The host owns the `PgPool` and tracing subscriber. It must disable sqlx statemen
 
 For example, a `tracing_subscriber::filter::Targets` filter can set `sqlx` to `LevelFilter::OFF` while enabling `runtrell_postgres::storage` at `LevelFilter::ERROR`. The `sqlx` target prefix covers query and `sqlx::postgres::notice` events. `storage_canary_host_filter_suppresses_sqlx_query_and_notice` exercises this at a TRACE default level with both canary SQL and a PostgreSQL warning.
 
-RunStore / OperationStore / BudgetAuthority / Schedulerのtraitを維持し、空DBから最新schemaを作るmigrationに置き換える。リリース前のため旧schemaの検出・移行は持たない（空DBから作る）。DB schema version=7と、既存のRun/checkpoint wire schema=1は別の版である。
+RunStore / OperationStore / BudgetAuthority / Schedulerのtraitを維持し、空DBから最新schemaを作るmigrationに置き換える。リリース前のため旧schemaの検出・移行は持たない（空DBから作る）。DB schema version=8と、既存のRun/checkpoint wire schema=1は別の版である。
 
 `PgStore::initialize`は明示的な初期構築で、hostのPgPool・schema名・Capacityを受け、schema作成・migration SQL・`schema_config`とglobal permitの初期化をCOMMITしてから返る（冪等。再実行時のCapacity不一致はConflict）。デプロイ時に1回、schemaを作成・変更できるroleで呼ぶ。`PgStore::connect`は既存runtimeへ接続するだけの入口で、`READ ONLY` transaction1回でversionとCapacityを検証して返し、DDL・`schema_config`/capacityへの書込みをしない（下記）。旧`PgStore::open`は廃止した。schema名はASCII英数字/underscore、先頭は英字/underscore、最大63 bytes、`pg_` prefix不可。識別子を検証・引用し、値はbindする。adapterはDocker操作や接続情報の自動読込みをしない。
 
 ## 接続専用入口（connect）と必要権限
 
-`connect(pool, schema, capacity)`が行うのは、(1) `schema_config`のversion=7とCapacityの照合、(2) 規定の16 tableと`attempts.recovery`・`attempts.approvals`・`runs.erasure`列の存在確認（catalogの`to_regclass`・`pg_attribute`）だけである。必要な列を欠く場合はNotFound。schema 7は空のschemaに作成する。結果は次のとおり。
+`connect(pool, schema, capacity)`が行うのは、(1) `schema_config`のversion=8とCapacityの照合、(2) 規定の17 tableと`attempts.recovery`・`attempts.approvals`・`runs.erasure`列の存在確認（catalogの`to_regclass`・`pg_attribute`）だけである。必要な列を欠く場合はNotFound。schema 8は空のschemaに作成する。結果は次のとおり。
 
 | 状況 | 結果 |
 |---|---|
@@ -192,7 +192,7 @@ Memory/Pgに同一6件の契約suiteを適用する（固定入力/identity、CA
 
 ## 予算・受付方針
 
-AccountPolicyと追加数量の予約/使用/配送済み警告はbudget_accountsのJSONB列へ保存し、既存の全祖先lock順と同じtransactionで更新する。Run方針はspec、優先度/公平性の重みはqueue_entries.schedulingへ保存する。queue内の選択はMemoryと同じbudget::queue_indexを使う。schema 7は空namespace用であり、過去schemaの移行・互換読込みは追加しない。
+AccountPolicyと追加数量の予約/使用/配送済み警告はbudget_accountsのJSONB列へ保存し、既存の全祖先lock順と同じtransactionで更新する。Run方針はspec、優先度/公平性の重みはqueue_entries.schedulingへ保存する。queue内の選択はMemoryと同じbudget::queue_indexを使う。schema 8は空namespace用であり、過去schemaの移行・互換読込みは追加しない。
 
 ## Host-owned transaction
 
@@ -306,3 +306,22 @@ row and commits the balance and receipt together. For certified provider
 settlement, the transaction locks the Run and budget accounts before debiting
 the allowance, then commits the new receipt with the attempt and account
 settlement. The runtime role needs SELECT and INSERT on both tables and UPDATE on `allowance_periods`.
+
+## Execution-service dispatch
+
+`PgStore::start_service_in` registers service work in the host's admission
+transaction. Pass the authenticated request source and namespace the existing
+request key by source. A worker can claim registered Runs, including automatically
+registered children. Use `PgStore::start_in` for applications that drive their
+own Runs through the embedded runtime.
+
+Start `run_worker` with a bounded control pool and give its handlers a separate
+bounded pool. Use the same Unix-millisecond clock as the runtime. A wake
+notification prompts a scan. Periodic scans also recover work when a notification
+is missed or an owner expires. Grant the dispatch role sequence usage on
+`service_runs_position_seq` for updating the rotation order. A handler should
+reopen the shared state, apply its
+authorization policy and use `Runtime::drive_claimed` for runtime steps. Return a
+`WorkerYield` only after checkpoint and workspace changes are durable and any
+outstanding external effects are recoverable. Acquire a `WorkerResources` permit
+for each memory-intensive stage and retain it until the stage actually ends.

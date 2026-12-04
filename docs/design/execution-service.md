@@ -1,6 +1,6 @@
 # Execution service
 
-Stage 0 contract and acceptance criteria. Implementation and runtime acceptance are pending. See the [requirement catalog](../requirements/catalog.json) for the `execution_service` clauses on existing requirement IDs.
+The execution service combines durable admission with a PostgreSQL-backed worker. The host supplies policy and execution adapters. The deployment manages worker processes. See the [requirement catalog](../requirements/catalog.json) for the `execution_service` clauses on existing requirement IDs.
 
 ## Service boundary
 
@@ -8,74 +8,9 @@ Hosts decide submission order, freeze the execution specification and supply aut
 
 A2A is the public agent-to-agent interface. Map overlapping task operations to A2A at that boundary. The internal API covers durable admission, lifecycle inspection, cancellation and result retrieval for hosts that need the fixed specification, idempotency scope and settlement contract. ACP serves editor interactions, MCP serves tool and resource integration, and DAP serves development debugging. Use the approved [standard protocol design](standard-protocols.md) and the Codex CLI source as a reference for adapter placement, authorization, sandboxing, sessions, interruption and streaming. Public protocol adapter delivery follows its own rollout.
 
-## Draft Protocol Buffers contract
+## Protocol Buffers contract
 
-```proto
-syntax = "proto3";
-package runtrell.execution.v1;
-import "google/protobuf/duration.proto";
-
-service ExecutionService {
-  rpc Submit(SubmitRequest) returns (RunRef);
-  rpc GetStatus(RunRef) returns (RunStatus);
-  rpc Cancel(RunRef) returns (RunStatus);
-  rpc GetResult(RunRef) returns (RunResult);
-  rpc Watch(WatchRequest) returns (stream RunEvent);
-}
-
-message SubmitRequest {
-  string idempotency_key = 1;
-  string specification_ref = 2;
-  string specification_digest = 3;
-}
-message RunRef { string run_id = 1; }
-enum Phase {
-  PHASE_UNSPECIFIED = 0;
-  QUEUED = 1;
-  RUNNING = 2;
-  WAITING = 3;
-  SUCCEEDED = 4;
-  FAILED = 5;
-  CANCELED = 6;
-}
-enum ProcessState {
-  PROCESS_STATE_UNSPECIFIED = 0;
-  NOT_REQUIRED = 1;
-  PENDING = 2;
-  COMPLETE = 3;
-}
-message RunStatus {
-  string run_id = 1;
-  Phase phase = 2;
-  string reason = 3;
-  google.protobuf.Duration retry_after = 4;
-  bool cancellation_requested = 5;
-  ProcessState stop = 6;
-  ProcessState cleanup = 7;
-  ProcessState settlement = 8;
-}
-message ArtifactRef {
-  string artifact_id = 1;
-  string revision = 2;
-  string digest = 3;
-}
-message RunResult {
-  string completion_id = 1;
-  string specification_digest = 2;
-  string input_revision = 3;
-  string configuration_revision = 4;
-  repeated ArtifactRef artifacts = 5;
-  RunStatus terminal_status = 6;
-}
-message WatchRequest {
-  string run_id = 1;
-  uint64 after_sequence = 2;
-}
-message RunEvent {
-  uint64 sequence = 1;
-  RunStatus status = 2;
-}
-```
+The [execution.proto](../../crates/runtrell-service/proto/execution.proto) file defines both transports. The host mounts the tonic service and axum router from the same `Service` and supplies a trusted `Policy` for authentication, input resolution, per-operation authorization and authorized artifact projection. A submission creates a root Run. The runtime continues to own child admission.
 
 | RPC | HTTP binding |
 | --- | --- |
@@ -103,6 +38,14 @@ Authenticate every call and authorize the particular Run and output references. 
 
 Use stable reason codes and equivalent retry hints in both transports. Protect identifier existence at the authorization boundary. Terminal results return a stable completion ID, input and configuration versions, a reason where applicable and authorized fixed artifact references. Serialize cancellation and success in storage. When cancellation wins, close new external dispatch and preserve pending reconciliation, stop, cleanup and accounting. If success already committed, return the existing outcome.
 
+### Admission storage and delivery
+
+Provision a fresh PostgreSQL schema version 8 with `runtrell_service::Store::initialize` before serving traffic. The adapter calls `PgStore::start_service_in` with the authenticated request source and current Unix milliseconds. The Run, its queue permit and service registration, the scoped admission receipt and the first event commit together. The runtime principal is preserved for authorization and capacity. Workers select registered Runs from `service_runs` and release the existing `queue_entries` permit when claiming work. The service admission limit counts unfinished Runs, including active Runs and terminal Runs with pending recovery. Schema version 7 requires a fresh schema to switch to version 8.
+
+Keep an admission receipt for the lifetime of its Run. If the host deletes a Run, its receipt and events are deleted with it. Hosts must keep the Run and its immutable specification resolvable throughout their published retry window. The worker and API database roles must permit updates to the admission event journal through the status trigger. Current status changes and journal events commit together. The journal retains the last 256 changes per Run. A stream reads up to 64 committed changes per batch and polls every 250 ms when there are no changes. After a cursor error the latest sequence in canonical status gives a new baseline. A long-lived stream stays available for cleanup and settlement after terminal execution. The server reauthorizes each batch. An in-stream failure ends gRPC with trailers or ends SSE after an `error` event.
+
+The gRPC binary trailer `runtrell-error-bin` carries the encoded `ErrorDetail` message, and HTTP errors and SSE error event data carry the same message as ProtoJSON. HTTP also emits `Retry-After` when the detail includes a delay. Full queues, pending results and transient storage failures use a one-second retry hint. Requests accept nonblank identifiers and references up to 512 UTF-8 bytes each. The host projects versioned artifact references from the committed record on result lookup. Terminal Runs with no runtime completion ID use their stable Run ID. The result includes current stop, cleanup and settlement progress alongside the fixed completion fields.
+
 ## Worker, storage and deployment
 
 Reserve a local execution slot before selecting eligible work. Use shared PostgreSQL to atomically select, update the durable queue, reserve shared Run capacity and grant a generation-bearing lease. Worker processes coordinate through storage. Any later direct worker communication uses gRPC if the need is established. Save waiting reason and next eligibility time together with release of returnable capacity. Service tenant and authenticated request-source queues in rotation, use FIFO within equal priority, and cap occupancy per source and principal as applicable. Skip temporarily ineligible work. Preserve parent budget, deadline and child-wait slot release.
@@ -111,11 +54,11 @@ Bound Run, model, tool, Sandbox, blocking and memory-intensive stages and databa
 
 Bind access to authenticated session context and immutable revisions. Scope credentials and caches to authorized use and resolve secrets at execution time. Trusted agents and tools use logical isolation. Arbitrary code requires an enforced Sandbox and target-environment acceptance. Select a dedicated execution environment only for a workload that requires a dedicated session boundary.
 
-Consume wake as a signal to scan storage. Persist wake demand with admission and when eligible work remains, including future eligibility. The deployment delivers wake, periodically rescans for missed wake or expired ownership, supplies stop signals and controls replicas and enforced CPU/memory limits. Support a bounded drain and ordinary process shutdown. Stop claiming on notification, persist checkpoint and shared workspace revision at a safe boundary, then release ownership and available capacity. If the process dies before handoff, recover after lease expiry. Include pending reconciliation or cleanup in recoverable work.
+The worker treats its local wake notification as a prompt to scan storage and also scans on a timer. Deployment integration owns durable wake delivery, startup from zero, replica counts and enforced CPU and memory limits. Support a bounded drain and ordinary process shutdown. Stop claiming on notification, persist checkpoint and shared workspace revision at a safe boundary, then release ownership and available capacity. If the process dies before handoff, recover after lease expiry. Include pending reconciliation or cleanup in recoverable work.
 
 On takeover reload the durable state, reauthorize, and reconcile any operation with an uncertain effect. Retry only when safe under the external idempotency contract or when evidence proves it was unapplied. Reject old generations on checkpoint, publication and completion. If blob storage is separate, stage by generation and expose only the revision referenced by a fenced manifest commit. Keep final results immutable and settle usage at most once.
 
-Expose eligible depth and oldest wait, reason-specific waiting, admission rejection, active Runs, local/shared saturation, DB pool use and wait, quota wait, takeovers, uncertain operations and pending cleanup or settlement. Deployments supply CPU, memory and wake metrics. Use bounded metric labels and correlate individual Runs in logs. Compare one and two workers under the same load when worker slots are saturated and shared DB and provider capacity remain available.
+The observability contract calls for eligible depth and oldest wait, reason-specific waiting, admission rejection, active Runs, local/shared saturation, DB pool use and wait, quota wait, takeovers, uncertain operations and pending cleanup or settlement. The store currently reports eligible depth and oldest wait, delayed and operator waiting, active leases, Run slots, pool size and idle connections, takeovers, uncertain operations and pending recovery. Deployments supply CPU, memory and wake metrics. Use bounded metric labels and correlate individual Runs in logs. Compare one and two workers under the same load when worker slots are saturated and shared DB and provider capacity remain available.
 
 ## Acceptance tests
 

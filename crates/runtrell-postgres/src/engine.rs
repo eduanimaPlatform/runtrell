@@ -47,7 +47,51 @@ pub(crate) fn get_mut<'a>(s: &'a mut Ledger, h: &RunHandle) -> Result<&'a mut Ru
         .filter(|r| r.handle == *h)
         .ok_or(Error::NotFound)
 }
-fn fence(s: &Ledger, c: &Claim, now: u64, new_work: bool) -> Result<RunRecord> {
+pub(crate) fn claim_run(
+    s: &mut Ledger,
+    h: &RunHandle,
+    worker: &str,
+    now: u64,
+    lease: u64,
+) -> Result<Claim> {
+    if let Some(i) = s.queue.iter().position(|e| e.key == key(h)) {
+        s.queue.remove(i);
+    }
+    acquire(
+        s,
+        SlotRequest {
+            key: format!("active:{}:{}", h.tenant, h.id),
+            tenant: h.tenant.clone(),
+            run: h.id.clone(),
+            kind: OperationKind::Run,
+        },
+    )?;
+    let r = get_mut(s, h)?;
+    if lease == 0 {
+        return Err(Error::Invalid("zero lease".into()));
+    }
+    if r.owner.as_ref().is_some_and(|c| now < c.lease_until) {
+        return Err(Error::OwnershipLost);
+    }
+    r.generation = r.generation.checked_add(1).ok_or(Error::Conflict)?;
+    let c = Claim {
+        run: h.clone(),
+        worker: worker.into(),
+        generation: r.generation,
+        lease_until: now.checked_add(lease).ok_or(Error::Conflict)?,
+    };
+    r.owner = Some(c.clone());
+    if r.pending_phase().is_none()
+        && !matches!(r.state, RunState::Terminal(_))
+        && !matches!(&r.state, RunState::Waiting(w) if w == OPERATOR_ACTION_WAIT)
+    {
+        r.state = RunState::Running;
+    }
+    r.revision += 1;
+    Ok(c)
+}
+
+pub(crate) fn fence(s: &Ledger, c: &Claim, now: u64, new_work: bool) -> Result<RunRecord> {
     let r = get(s, &c.run)?;
     if !r.owner.as_ref().is_some_and(|owner| {
         owner.worker == c.worker && owner.generation == c.generation && now < owner.lease_until
@@ -530,41 +574,7 @@ impl RunStore for PgStore {
     }
     async fn claim(&self, h: &RunHandle, worker: &str, now: u64, lease: u64) -> Result<Claim> {
         self.tx(Scope::Run(h, Mode::Claim), |s| {
-            if let Some(i) = s.queue.iter().position(|e| e.key == key(h)) {
-                s.queue.remove(i);
-            }
-            acquire(
-                s,
-                SlotRequest {
-                    key: format!("active:{}:{}", h.tenant, h.id),
-                    tenant: h.tenant.clone(),
-                    run: h.id.clone(),
-                    kind: OperationKind::Run,
-                },
-            )?;
-            let r = get_mut(s, h)?;
-            if lease == 0 {
-                return Err(Error::Invalid("zero lease".into()));
-            }
-            if r.owner.as_ref().is_some_and(|c| now < c.lease_until) {
-                return Err(Error::OwnershipLost);
-            }
-            r.generation = r.generation.checked_add(1).ok_or(Error::Conflict)?;
-            let c = Claim {
-                run: h.clone(),
-                worker: worker.into(),
-                generation: r.generation,
-                lease_until: now.checked_add(lease).ok_or(Error::Conflict)?,
-            };
-            r.owner = Some(c.clone());
-            if r.pending_phase().is_none()
-                && !matches!(r.state, RunState::Terminal(_))
-                && !matches!(&r.state, RunState::Waiting(w) if w == OPERATOR_ACTION_WAIT)
-            {
-                r.state = RunState::Running;
-            }
-            r.revision += 1;
-            Ok(c)
+            claim_run(s, h, worker, now, lease)
         })
         .await
     }
@@ -1359,15 +1369,25 @@ impl PgStore {
         spec: RunSpec,
         now: u64,
     ) -> Result<RunHandle> {
-        self.tx_in(
-            tx,
-            Scope::Child(&c.run, operation_key, &spec.clone()),
-            |s| {
-                let parent = fence(s, c, now, false)?;
-                admit_child(s, c, operation_key, spec, &parent, now)
-            },
-        )
-        .await
+        let mut tx = sqlx::Acquire::begin(&mut *tx)
+            .await
+            .map_err(|e| storage("child admission", e))?;
+        let child = self
+            .tx_in(
+                &mut tx,
+                Scope::Child(&c.run, operation_key, &spec.clone()),
+                |s| {
+                    let parent = fence(s, c, now, false)?;
+                    admit_child(s, c, operation_key, spec, &parent, now)
+                },
+            )
+            .await?;
+        self.register_service_child(&mut tx, &c.run, &child, now)
+            .await?;
+        tx.commit()
+            .await
+            .map_err(|e| storage("child admission", e))?;
+        Ok(child)
     }
     /// Stages a fenced non-success terminal transition, preserving unsettled work.
     /// The host owns the outer commit; an error rolls this call back to its savepoint.

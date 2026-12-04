@@ -1,0 +1,923 @@
+// SPDX-License-Identifier: Apache-2.0
+use runtrell_service::wire::{Phase, RunEvent, RunStatus, WatchRequest};
+
+#[test]
+fn canonical_proto_json() {
+    let message = RunEvent {
+        sequence: 9_007_199_254_740_993,
+        status: Some(RunStatus {
+            run_id: "test-run".into(),
+            phase: Phase::Queued as i32,
+            ..Default::default()
+        }),
+    };
+    let json = serde_json::to_value(&message).unwrap();
+    assert_eq!(json["sequence"], "9007199254740993");
+    assert_eq!(json["status"]["runId"], "test-run");
+    assert_eq!(json["status"]["phase"], "QUEUED");
+    assert_eq!(serde_json::from_value::<RunEvent>(json).unwrap(), message);
+    let request: WatchRequest =
+        serde_json::from_str(r#"{"run_id":"test-run","after_sequence":"99"}"#).unwrap();
+    assert_eq!(request.after_sequence, 99);
+}
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    response::Response,
+};
+use futures_util::StreamExt;
+use http::{Method, StatusCode};
+use prost::Message;
+use runtrell::{Amount, BudgetAuthority, Capacity, RunHandle, RunRecord, RunSpec, RunStore};
+use runtrell_postgres::PgStore;
+use runtrell_service::{
+    Action, Caller, Failure, Kind, Policy, Resolved, Service, Store,
+    wire::{
+        ArtifactRef, ErrorDetail, RunRef, RunResult, SubmitRequest,
+        execution_service_client::ExecutionServiceClient,
+    },
+};
+use tokio::{
+    net::TcpListener,
+    task::JoinHandle,
+    time::{Duration, timeout},
+};
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{
+    Code, Request,
+    transport::{Channel, Server},
+};
+use tower::ServiceExt;
+
+#[derive(Clone)]
+struct FixturePolicy {
+    account: String,
+}
+
+impl Policy for FixturePolicy {
+    async fn authenticate(&self, headers: &http::HeaderMap) -> Result<Caller, Failure> {
+        let (tenant, principal, request_source) = match headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+        {
+            Some("Bearer primary") => ("tenant", "principal", "source"),
+            Some("Bearer other-source") => ("tenant", "principal", "other"),
+            Some("Bearer other-principal") => ("tenant", "other", "source"),
+            Some("Bearer other-tenant") => ("other", "principal", "source"),
+            Some("Bearer denied") => ("tenant", "denied", "source"),
+            _ => return Err(Kind::Unauthenticated.into()),
+        };
+        Ok(Caller {
+            tenant: tenant.into(),
+            principal: principal.into(),
+            request_source: request_source.into(),
+        })
+    }
+
+    async fn resolve(&self, caller: &Caller, reference: &str) -> Result<Resolved, Failure> {
+        if caller.tenant != "tenant" || !matches!(reference, "first" | "changed") {
+            return Err(Kind::Denied.into());
+        }
+        let mut spec = RunSpec::new(&caller.tenant, "", self.account.clone(), reference);
+        spec.principal.clone_from(&caller.principal);
+        Ok(Resolved {
+            digest: format!("digest-{reference}"),
+            input_revision: "input-r1".into(),
+            spec,
+        })
+    }
+
+    async fn authorize(&self, caller: &Caller, _: Action, _: &str) -> Result<(), Failure> {
+        if caller.principal == "denied" {
+            return Err(Kind::Denied.into());
+        }
+        Ok(())
+    }
+
+    async fn artifacts(&self, _: &Caller, record: &RunRecord) -> Result<Vec<ArtifactRef>, Failure> {
+        Ok(record
+            .output
+            .as_ref()
+            .map(|_| ArtifactRef {
+                artifact_id: "fixture".into(),
+                revision: "r1".into(),
+                digest: "content".into(),
+            })
+            .into_iter()
+            .collect())
+    }
+}
+
+fn submission(key: &str, reference: &str) -> SubmitRequest {
+    SubmitRequest {
+        idempotency_key: key.into(),
+        specification_ref: reference.into(),
+        specification_digest: format!("digest-{reference}"),
+    }
+}
+
+fn completion(spec: &RunSpec) -> runtrell::Completion {
+    let output = serde_json::json!({"artifact": "fixture"});
+    runtrell::Completion {
+        id: "completed".into(),
+        receipt: runtrell::ValidationReceipt {
+            hash: runtrell::digest(&output),
+            basis_revision: spec.basis_revision,
+            config_version: spec.config_version.clone(),
+            validator: spec.validator.clone(),
+            validator_version: spec.validator_version.clone(),
+            passed: true,
+            repairable: false,
+            diagnostics: vec![],
+        },
+        output,
+    }
+}
+
+fn grpc<T>(value: T, token: &str) -> Request<T> {
+    let mut request = Request::new(value);
+    if !token.is_empty() {
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    }
+    request
+}
+
+async fn http_request(
+    app: &Router,
+    method: Method,
+    path: &str,
+    token: &str,
+    cursor: Option<u64>,
+    body: Body,
+) -> Response {
+    let mut request = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    if !token.is_empty() {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(cursor) = cursor {
+        request = request.header("last-event-id", cursor);
+    }
+    app.clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn http_submit(app: &Router, request: &SubmitRequest) -> Response {
+    http_request(
+        app,
+        Method::POST,
+        "/v1/runs",
+        "primary",
+        None,
+        Body::from(serde_json::to_vec(request).unwrap()),
+    )
+    .await
+}
+
+async fn json<T: serde::de::DeserializeOwned>(response: Response) -> T {
+    serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
+}
+
+async fn start_grpc(
+    service: Service<FixturePolicy>,
+) -> (ExecutionServiceClient<Channel>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(service.grpc())
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let client = ExecutionServiceClient::connect(format!("http://{address}"))
+        .await
+        .unwrap();
+    (client, server)
+}
+
+async fn assert_error(
+    grpc: tonic::Status,
+    http: Response,
+    code: Code,
+    status: StatusCode,
+    reason: &str,
+) {
+    assert_eq!(grpc.code(), code);
+    assert_eq!(http.status(), status);
+    let retry = http.headers().get("retry-after").cloned();
+    let detail = ErrorDetail::decode(
+        grpc.metadata()
+            .get_bin("runtrell-error-bin")
+            .unwrap()
+            .to_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(detail, json::<ErrorDetail>(http).await);
+    assert_eq!(detail.reason, reason);
+    assert_eq!(retry.is_some(), detail.retry_after.is_some());
+}
+
+#[tokio::test]
+#[ignore = "subprocess fixture launched by durable_dual_transport_conformance"]
+async fn admission_response_loss_child() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let capacity = Capacity {
+        queue: 1,
+        tenant_queue: 1,
+        ..Capacity::default()
+    };
+    let store = Store::connect(pool, "execution_service_conformance", capacity)
+        .await
+        .unwrap();
+    let policy = FixturePolicy {
+        account: std::env::var("RUNTRELL_TEST_ADMISSION_ACCOUNT").unwrap(),
+    };
+    let app = Service::new(store, policy).http();
+    let response = http_submit(&app, &submission("key", "first")).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    std::process::exit(23);
+}
+
+#[tokio::test]
+async fn durable_dual_transport_conformance() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
+        .expect("use the disposable PostgreSQL test runner");
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let schema = "execution_service_conformance";
+    let capacity = Capacity {
+        queue: 1,
+        tenant_queue: 1,
+        ..Capacity::default()
+    };
+    let store = Store::initialize(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let runtime = PgStore::connect(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let policy = FixturePolicy {
+        account: runtime
+            .create_account(
+                "tenant",
+                Amount {
+                    tokens: 100,
+                    micro_usd: 100,
+                },
+                None,
+            )
+            .await
+            .unwrap(),
+    };
+    drop(store);
+    let request = submission("key", "first");
+
+    // The child exits after committing and before exposing the response body.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "admission_response_loss_child"])
+        .env("RUNTRELL_TEST_ADMISSION_ACCOUNT", &policy.account)
+        .status()
+        .unwrap();
+    assert_eq!(child.code(), Some(23));
+    let reopened = Store::connect(sqlx::PgPool::connect(&url).await.unwrap(), schema, capacity)
+        .await
+        .unwrap();
+    let service = Service::new(reopened, policy);
+    let app = service.clone().http();
+    let (mut client, server) = start_grpc(service).await;
+    let run = client
+        .submit(grpc(request.clone(), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(json::<RunRef>(http_submit(&app, &request).await).await, run);
+    let committed: String =
+        sqlx::query_scalar("SELECT run_id FROM execution_service_conformance.service_admissions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(committed, run.run_id);
+    assert_eq!(runtime.queue_len().await.unwrap(), 1);
+
+    let conflict = submission("key", "changed");
+    assert_error(
+        client
+            .submit(grpc(conflict.clone(), "primary"))
+            .await
+            .unwrap_err(),
+        http_submit(&app, &conflict).await,
+        Code::AlreadyExists,
+        StatusCode::CONFLICT,
+        "specification_conflict",
+    )
+    .await;
+
+    let full = submission("new-key", "first");
+    assert_error(
+        client
+            .submit(grpc(full.clone(), "primary"))
+            .await
+            .unwrap_err(),
+        http_submit(&app, &full).await,
+        Code::ResourceExhausted,
+        StatusCode::TOO_MANY_REQUESTS,
+        "queue_full",
+    )
+    .await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_service_conformance.runs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(runtime.queue_len().await.unwrap(), 1);
+
+    let path = format!("/v1/runs/{}", run.run_id);
+    for (token, code, status, reason) in [
+        (
+            "",
+            Code::Unauthenticated,
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+        ),
+        (
+            "denied",
+            Code::PermissionDenied,
+            StatusCode::FORBIDDEN,
+            "access_denied",
+        ),
+        (
+            "other-source",
+            Code::NotFound,
+            StatusCode::NOT_FOUND,
+            "run_not_found",
+        ),
+        (
+            "other-principal",
+            Code::NotFound,
+            StatusCode::NOT_FOUND,
+            "run_not_found",
+        ),
+        (
+            "other-tenant",
+            Code::NotFound,
+            StatusCode::NOT_FOUND,
+            "run_not_found",
+        ),
+    ] {
+        assert_error(
+            client
+                .get_status(grpc(run.clone(), token))
+                .await
+                .unwrap_err(),
+            http_request(&app, Method::GET, &path, token, None, Body::empty()).await,
+            code,
+            status,
+            reason,
+        )
+        .await;
+    }
+    let status = client
+        .get_status(grpc(run.clone(), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(status.phase, Phase::Queued as i32);
+    assert_eq!(
+        status,
+        json::<RunStatus>(
+            http_request(&app, Method::GET, &path, "primary", None, Body::empty()).await
+        )
+        .await
+    );
+
+    let result_path = format!("{path}/result");
+    assert_error(
+        client
+            .get_result(grpc(run.clone(), "primary"))
+            .await
+            .unwrap_err(),
+        http_request(
+            &app,
+            Method::GET,
+            &result_path,
+            "primary",
+            None,
+            Body::empty(),
+        )
+        .await,
+        Code::FailedPrecondition,
+        StatusCode::CONFLICT,
+        "result_pending",
+    )
+    .await;
+
+    let handle = RunHandle {
+        tenant: "tenant".into(),
+        id: run.run_id.clone(),
+    };
+    let claim = runtime
+        .claim(&handle, "fixture-worker", 1, 10_000)
+        .await
+        .unwrap();
+    let events_path = format!("{path}/events");
+    let mut stream = client
+        .watch(grpc(
+            WatchRequest {
+                run_id: run.run_id.clone(),
+                after_sequence: 1,
+            },
+            "primary",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let response = http_request(
+        &app,
+        Method::GET,
+        &events_path,
+        "primary",
+        Some(1),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut sse = response.into_body().into_data_stream();
+    let event = timeout(Duration::from_secs(5), stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let frame = timeout(Duration::from_secs(5), sse.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let frame = std::str::from_utf8(&frame).unwrap();
+    assert!(
+        frame
+            .lines()
+            .any(|line| line == format!("id: {}", event.sequence))
+    );
+    let payload = frame
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<RunEvent>(payload).unwrap(), event);
+    assert_eq!(event.status.unwrap().phase, Phase::Running as i32);
+    drop(sse);
+    drop(stream);
+    assert!(runtime.check(&claim, 2, true).await.is_ok());
+
+    let expired = WatchRequest {
+        run_id: run.run_id.clone(),
+        after_sequence: 999,
+    };
+    let grpc_error = client.watch(grpc(expired, "primary")).await.unwrap_err();
+    assert_error(
+        grpc_error,
+        http_request(
+            &app,
+            Method::GET,
+            &events_path,
+            "primary",
+            Some(999),
+            Body::empty(),
+        )
+        .await,
+        Code::FailedPrecondition,
+        StatusCode::CONFLICT,
+        "cursor_out_of_range",
+    )
+    .await;
+
+    let cancel_path = format!("{path}:cancel");
+    let canceled: RunStatus = json(
+        http_request(
+            &app,
+            Method::POST,
+            &cancel_path,
+            "primary",
+            None,
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(canceled.phase, Phase::Canceled as i32);
+    assert!(canceled.cancellation_requested);
+    assert_eq!(
+        canceled,
+        client
+            .cancel(grpc(run.clone(), "primary"))
+            .await
+            .unwrap()
+            .into_inner()
+    );
+    assert!(runtime.check(&claim, 2, true).await.is_err());
+    let result = client
+        .get_result(grpc(run.clone(), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        result,
+        json::<RunResult>(
+            http_request(
+                &app,
+                Method::GET,
+                &result_path,
+                "primary",
+                None,
+                Body::empty()
+            )
+            .await
+        )
+        .await
+    );
+    assert_eq!(result.specification_digest, "digest-first");
+    assert!(result.artifacts.is_empty());
+    assert_eq!(json::<RunRef>(http_submit(&app, &request).await).await, run);
+    let competing = submission("competing-key", "first");
+    let (http_admission, grpc_admission) = tokio::join!(
+        http_submit(&app, &full),
+        client.submit(grpc(competing, "primary")),
+    );
+    let next = match grpc_admission {
+        Ok(response) => {
+            assert_eq!(http_admission.status(), StatusCode::TOO_MANY_REQUESTS);
+            response.into_inner()
+        }
+        Err(status) => {
+            assert_eq!(status.code(), Code::ResourceExhausted);
+            assert_eq!(http_admission.status(), StatusCode::ACCEPTED);
+            json::<RunRef>(http_admission).await
+        }
+    };
+    assert_eq!(runtime.queue_len().await.unwrap(), 1);
+    let next_handle = RunHandle {
+        tenant: "tenant".into(),
+        id: next.run_id.clone(),
+    };
+    let claim = runtime
+        .claim(&next_handle, "fixture-worker", 3, 10_000)
+        .await
+        .unwrap();
+    let record = runtime.get(&next_handle).await.unwrap();
+    let successful_completion = completion(&record.spec);
+    runtime
+        .finalize(&claim, successful_completion, 4)
+        .await
+        .unwrap();
+    let successful = client
+        .cancel(grpc(next.clone(), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(successful.phase, Phase::Succeeded as i32);
+    let completed = client
+        .get_result(grpc(next.clone(), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(completed.completion_id, "completed");
+    assert_eq!(completed.input_revision, "input-r1");
+    assert_eq!(completed.artifacts[0].revision, "r1");
+    assert_eq!(
+        completed,
+        json::<RunResult>(
+            http_request(
+                &app,
+                Method::GET,
+                &format!("/v1/runs/{}/result", next.run_id),
+                "primary",
+                None,
+                Body::empty()
+            )
+            .await
+        )
+        .await
+    );
+
+    let racing = client
+        .submit(grpc(submission("racing", "first"), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    let racing_handle = RunHandle {
+        tenant: "tenant".into(),
+        id: racing.run_id.clone(),
+    };
+    let racing_claim = runtime
+        .claim(&racing_handle, "fixture-worker", 5, 10_000)
+        .await
+        .unwrap();
+    let racing_record = runtime.get(&racing_handle).await.unwrap();
+    let (finalized, canceled_race) = tokio::join!(
+        runtime.finalize(&racing_claim, completion(&racing_record.spec), 6),
+        client.cancel(grpc(racing.clone(), "primary")),
+    );
+    let canceled_race = canceled_race.unwrap().into_inner();
+    let winning_phase = match finalized {
+        Ok(()) => Phase::Succeeded,
+        Err(runtrell::Error::Closed) => Phase::Canceled,
+        Err(error) => panic!("unexpected finalization result: {error}"),
+    };
+    assert_eq!(canceled_race.phase, winning_phase as i32);
+    assert_eq!(
+        canceled_race,
+        client
+            .cancel(grpc(racing, "primary"))
+            .await
+            .unwrap()
+            .into_inner()
+    );
+
+    // Exercise retention using the same trigger as runtime writes, with more
+    // changes than a usable Run can ordinarily make to cleanup state.
+    let mut transaction = pool.begin().await.unwrap();
+    for change in 0..256 {
+        let cleanup = if change % 2 == 0 {
+            "Confirmed"
+        } else {
+            "Pending"
+        };
+        sqlx::query("UPDATE execution_service_conformance.runs SET cleanup=$1 WHERE id=$2")
+            .bind(serde_json::json!(cleanup))
+            .bind(&run.run_id)
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+    }
+    transaction.commit().await.unwrap();
+    let expired = WatchRequest {
+        run_id: run.run_id.clone(),
+        after_sequence: 1,
+    };
+    assert_error(
+        client.watch(grpc(expired, "primary")).await.unwrap_err(),
+        http_request(
+            &app,
+            Method::GET,
+            &events_path,
+            "primary",
+            Some(1),
+            Body::empty(),
+        )
+        .await,
+        Code::FailedPrecondition,
+        StatusCode::CONFLICT,
+        "cursor_out_of_range",
+    )
+    .await;
+    let current = client
+        .get_status(grpc(run.clone(), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(current.latest_sequence, canceled.latest_sequence + 256);
+    let resumed = client
+        .watch(grpc(
+            WatchRequest {
+                run_id: run.run_id,
+                after_sequence: current.latest_sequence,
+            },
+            "primary",
+        ))
+        .await
+        .unwrap();
+    drop(resumed);
+    server.abort();
+}
+
+type FixtureRuntime = runtrell::Runtime<
+    PgStore,
+    runtrell_testkit::FakeModel,
+    runtrell_testkit::BusinessTool,
+    runtrell_testkit::FakePolicy,
+    runtrell_testkit::TestClock,
+    runtrell_testkit::DecisionValidator,
+    runtrell_testkit::DecisionFinalizer,
+>;
+
+struct FixtureWorker(FixtureRuntime);
+
+impl runtrell_postgres::RunHandler for FixtureWorker {
+    async fn advance(
+        &self,
+        claim: runtrell::Claim,
+        _resources: runtrell_postgres::WorkerResources,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> runtrell::Result<runtrell_postgres::WorkerYield> {
+        self.0.drive_claimed(&claim, &|| *stop.borrow()).await?;
+        Ok(runtrell_postgres::WorkerYield {
+            reason: "completed".into(),
+            ready_at: runtrell::Clock::now(&self.0.clock),
+        })
+    }
+}
+
+#[tokio::test]
+async fn admitted_run_is_executed_and_visible_over_both_transports() {
+    use runtrell_postgres::{WorkerLimits, run_worker};
+    use runtrell_testkit::{
+        DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
+    };
+    use std::{num::NonZeroUsize, sync::Arc, time::SystemTime};
+    use tokio::sync::{Notify, watch};
+
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
+        .expect("use the disposable PostgreSQL test runner");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .unwrap();
+    let control_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    let handler_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = "execution_service_worker";
+    let capacity = Capacity::default();
+    let store = Store::initialize(pool, schema, capacity.clone())
+        .await
+        .unwrap();
+    let runtime = PgStore::connect(handler_pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let control = PgStore::connect(control_pool, schema, capacity)
+        .await
+        .unwrap();
+    let account = runtime
+        .create_account("tenant", Amount::new(1000, 1000), None)
+        .await
+        .unwrap();
+    let service = Service::new(store, FixturePolicy { account });
+    let app = service.clone().http();
+    let (mut client, server) = start_grpc(service).await;
+    let request = submission("worker", "first");
+    let run: RunRef = json(http_submit(&app, &request).await).await;
+    assert_eq!(
+        client
+            .submit(grpc(request, "primary"))
+            .await
+            .unwrap()
+            .into_inner(),
+        run
+    );
+    let path = format!("/v1/runs/{}", run.run_id);
+
+    let mut events = client
+        .watch(grpc(
+            WatchRequest {
+                run_id: run.run_id.clone(),
+                after_sequence: 1,
+            },
+            "primary",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let response = http_request(
+        &app,
+        Method::GET,
+        &format!("{path}/events"),
+        "primary",
+        Some(1),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut sse = response.into_body().into_data_stream();
+
+    let clock = TestClock::default();
+    clock.set(
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap(),
+    );
+    let handler = FixtureWorker(runtrell::Runtime {
+        store: Arc::new(runtime),
+        model: FakeModel::scripted(vec![FakeModel::decision(
+            serde_json::json!({"decision": "keep"}),
+        )]),
+        tools: vec![],
+        policy: FakePolicy::default(),
+        clock: clock.clone(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    });
+    // The dispatch pool must be able to acquire ownership even while the
+    // handler has no SQL connections available.
+    let mut saturated_handler = Some((
+        handler_pool.acquire().await.unwrap(),
+        handler_pool.acquire().await.unwrap(),
+    ));
+    assert!(handler_pool.try_acquire().is_none());
+    let (stop, shutdown) = watch::channel(false);
+    let worker = tokio::spawn(async move {
+        run_worker(
+            control,
+            "fixture-worker",
+            WorkerLimits {
+                runs: NonZeroUsize::MIN,
+                memory_stages: NonZeroUsize::MIN,
+                poll: Duration::from_millis(10),
+                lease_ms: 10_000,
+                drain: Duration::from_secs(5),
+            },
+            Arc::new(clock),
+            Arc::new(handler),
+            &Notify::new(),
+            shutdown,
+        )
+        .await
+    });
+
+    timeout(Duration::from_secs(15), async {
+        let mut previous = 1;
+        loop {
+            let event = events.message().await.unwrap().unwrap();
+            let frame = sse.next().await.unwrap().unwrap();
+            let frame = std::str::from_utf8(&frame).unwrap();
+            let payload = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            assert_eq!(serde_json::from_str::<RunEvent>(payload).unwrap(), event);
+            assert_eq!(event.sequence, previous + 1);
+            previous = event.sequence;
+            let phase = event.status.unwrap().phase;
+            if phase == Phase::Running as i32 {
+                drop(saturated_handler.take());
+            }
+            if phase == Phase::Succeeded as i32 {
+                assert!(saturated_handler.is_none());
+                break;
+            }
+        }
+    })
+    .await
+    .expect("worker should complete the admitted Run");
+    stop.send(true).unwrap();
+    timeout(Duration::from_secs(10), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let status = client
+        .get_status(grpc(run.clone(), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(status.phase, Phase::Succeeded as i32);
+    assert_eq!(
+        status,
+        json::<RunStatus>(
+            http_request(&app, Method::GET, &path, "primary", None, Body::empty()).await
+        )
+        .await
+    );
+    let result = client
+        .get_result(grpc(run.clone(), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(result.completion_id, format!("completion:{}", run.run_id));
+    assert_eq!(result.artifacts.len(), 1);
+    assert_eq!(
+        result,
+        json::<RunResult>(
+            http_request(
+                &app,
+                Method::GET,
+                &format!("{path}/result"),
+                "primary",
+                None,
+                Body::empty()
+            )
+            .await
+        )
+        .await
+    );
+    server.abort();
+}
