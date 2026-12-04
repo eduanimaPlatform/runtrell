@@ -13,8 +13,18 @@ service ExecutionService {
 
 message SubmitRequest {
   string idempotency_key = 1;
-  string specification_ref = 2;
+  reserved 2;
+  reserved "specification_ref";
+  // Lowercase hex SHA-256 over media_type, one zero byte, and body.
   string specification_digest = 3;
+  Specification specification = 4;
+}
+
+message Specification {
+  // Lowercase ASCII type/subtype without parameters.
+  string media_type = 1;
+  // Opaque host-defined bytes, 1 through 1,048,576 bytes.
+  bytes body = 2;
 }
 message RunRef { string run_id = 1; }
 enum Phase {

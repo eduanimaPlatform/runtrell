@@ -100,7 +100,7 @@ they touch; see [docs/design/postgres.md](docs/design/postgres.md).
 Provision a fresh PostgreSQL schema version 9 with
 `runtrell_service::Store::initialize`. Mount both transports from a single
 `runtrell_service::Service` with a host policy that authenticates callers,
-resolves immutable specifications and authorizes artifact references.
+derives runtime specifications from verified submission bodies and authorizes artifact references.
 
 Run `runtrell_postgres::run_worker` against the same schema with a dedicated
 bounded control pool and a separate bounded handler pool. Supply a host

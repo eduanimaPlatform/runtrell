@@ -176,7 +176,7 @@ The [admission conformance suite](../../crates/runtrell-service/tests/conformanc
 exercises ES-03, ES-05 and ES-08 with disposable PostgreSQL, plus the admission
 side of ES-07. The same suite drives an admitted Run through the worker and a
 scripted model, then compares status, result and ordered notifications across
-both transports. A scoped admission test checks that each transport supplies the
+both transports. The suite covers the fixed body and media type, digest validation, and replay conflicts. A scoped admission test checks that each transport supplies the
 validated wire idempotency key to host policy and preserves the runtime request
 key across claims and retries, while keeping service roots outside the A2A task boundary. The [worker queue suite](../../crates/runtrell-postgres/tests/service_queue.rs)
 covers claims, fairness, concurrency, resource limits, cancellation, shutdown and recovery.
