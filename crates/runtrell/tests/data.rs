@@ -1062,3 +1062,108 @@ fn class_cleanup_boundary_uses_the_retain_time_in_milliseconds() {
         );
     });
 }
+
+#[tokio::test]
+async fn reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let access = Access::owner(ns("restored"));
+    let mut policy = StoragePolicy::default();
+    policy.classes.get_mut(&DataClass::Log).unwrap().retention = 10;
+    policy
+        .classes
+        .get_mut(&DataClass::Checkpoint)
+        .unwrap()
+        .retention = 30;
+    let store = DataStore::local(&root, policy.clone()).unwrap();
+    let file = store
+        .write(&access, "input.txt", None, b"original")
+        .await
+        .unwrap();
+    let target = Target::artifact(
+        store.snapshot(&access).await.unwrap(),
+        json!({"decision":"keep"}),
+        1,
+        "cfg",
+    );
+    let validator = std::sync::Arc::new(Rules);
+    let receipt = store
+        .validate(&access, &target, validator.clone())
+        .await
+        .unwrap();
+    let checkpoint = store
+        .put(&access, b"checkpoint", DataClass::Checkpoint, 100)
+        .await
+        .unwrap();
+    let log = store
+        .put(&access, b"log", DataClass::Log, 100)
+        .await
+        .unwrap();
+    drop(store);
+
+    let store = DataStore::local(&root, policy.clone()).unwrap();
+    let restored = store.snapshot(&access).await.unwrap();
+    assert_eq!(&restored, target.snapshot.as_ref().unwrap());
+    assert_eq!(
+        store
+            .read(&access, "input.txt", restored.revision, 0, 8)
+            .await
+            .unwrap()
+            .bytes,
+        b"original"
+    );
+    assert_eq!(
+        store.delete_artifact(&access, &log, 109).await,
+        Err(Error::PermissionDenied)
+    );
+    assert_eq!(
+        store.delete_artifact(&access, &log, 110).await.unwrap(),
+        Progress::Confirmed
+    );
+    assert_eq!(
+        store.delete_artifact(&access, &checkpoint, 110).await,
+        Err(Error::PermissionDenied)
+    );
+    store
+        .write(&access, "input.txt", Some(file.revision), b"updated")
+        .await
+        .unwrap();
+    let required = [ValidatorKey::new("rules", "1")];
+    assert_eq!(
+        store
+            .finalize_target(&access, &target, &[receipt], &required)
+            .await,
+        Err(Error::Conflict)
+    );
+    let current = Target::artifact(
+        store.snapshot(&access).await.unwrap(),
+        json!({"decision":"keep"}),
+        2,
+        "cfg",
+    );
+    let validated = store.validate(&access, &current, validator).await.unwrap();
+    store
+        .finalize_target(&access, &current, &[validated], &required)
+        .await
+        .unwrap();
+    drop(store);
+
+    let store = DataStore::local(&root, policy).unwrap();
+    assert_eq!(store.artifact(&access, &log.id).await, Err(Error::NotFound));
+    assert_eq!(
+        store
+            .read_artifact(&access, &checkpoint, 0, 10)
+            .await
+            .unwrap()
+            .bytes,
+        b"checkpoint"
+    );
+    assert_eq!(
+        store
+            .delete_artifact(&access, &checkpoint, 130)
+            .await
+            .unwrap(),
+        Progress::Confirmed
+    );
+}

@@ -374,3 +374,69 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         env
     });
 }
+
+#[test]
+fn incompatible_runtime_startup_preserves_the_queued_run() {
+    run(|env| async move {
+        let schema = &env.schema;
+        let store = PgStore::initialize(env.admin.clone(), schema, capacity(7))
+            .await
+            .unwrap();
+        let mut tx = env.admin.begin().await.unwrap();
+        let account = store
+            .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
+            .await
+            .unwrap();
+        let handle = store
+            .start_service_in(
+                &mut tx,
+                RunSpec::new("tenant", "request", account, "input"),
+                "source",
+                1,
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let queued = store.get(&handle).await.unwrap();
+        drop(store);
+
+        env.sql(&format!(
+            "ALTER TABLE \"{schema}\".schema_config DROP CONSTRAINT schema_config_version_check"
+        ))
+        .await;
+        env.sql(&format!(
+            "UPDATE \"{schema}\".schema_config SET version = 8"
+        ))
+        .await;
+        assert_eq!(
+            PgStore::initialize(env.admin.clone(), schema, capacity(7))
+                .await
+                .err(),
+            Some(Error::Unsupported("postgres schema".into()))
+        );
+        assert_eq!(
+            PgStore::connect(env.admin.clone(), schema, capacity(7))
+                .await
+                .err(),
+            Some(Error::Unsupported("postgres schema".into()))
+        );
+        env.sql(&format!(
+            "UPDATE \"{schema}\".schema_config SET version = 9"
+        ))
+        .await;
+        let restored = PgStore::connect(env.admin.clone(), schema, capacity(7))
+            .await
+            .unwrap();
+        assert_eq!(restored.get(&handle).await.unwrap(), queued);
+        assert_eq!(
+            restored
+                .claim_next("worker", 2, 10)
+                .await
+                .unwrap()
+                .unwrap()
+                .run,
+            handle
+        );
+        env
+    });
+}

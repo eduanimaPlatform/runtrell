@@ -1807,3 +1807,42 @@ fn child_admission_cannot_use_external_intent_dispatch_or_send() {
         );
     });
 }
+
+#[test]
+fn recovered_partial_model_reply_is_charged_once_without_dispatch_or_completion() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(async {
+        let store = Arc::new(MemoryStore::default());
+        let (run, claim, account) = started(&store, "lost-partial", 1000).await;
+        let tool = BusinessTool::new("action");
+        let mut partial = FakeModel::decision(json!({"decision":"no_action"}));
+        partial.complete = false;
+        partial.calls.push(ToolCall {
+            id: "partial-action".into(),
+            name: "action".into(),
+            arguments: json!({}),
+        });
+        let model = FakeModel::scripted(vec![partial]);
+        model.lose_response.store(true, Ordering::SeqCst);
+        let first = runtime(store.clone(), model.clone(), vec![tool.clone()]);
+        let waiting = first.drive(&claim).await.unwrap();
+        assert!(matches!(waiting.state, RunState::Waiting(_)));
+        assert_eq!(store.account(&account).await.unwrap().unknown, 1);
+        assert!(store.get(&run).await.unwrap().completion.is_none());
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+        let next = store.claim(&run, "replacement", 101, 100).await.unwrap();
+        let resumed = runtime(store.clone(), model.clone(), vec![tool.clone()]);
+        resumed.clock.set(101);
+        let record = resumed.drive(&next).await.unwrap();
+        assert!(matches!(
+            record.state,
+            RunState::Terminal(Terminal::Failed(_))
+        ));
+        assert!(record.completion.is_none());
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(model.requests.lock().unwrap().len(), 1);
+        let balance = store.account(&account).await.unwrap();
+        assert_eq!(balance.used, Amount::new(4, 4));
+        assert_eq!(balance.reserved, Amount::default());
+    });
+}

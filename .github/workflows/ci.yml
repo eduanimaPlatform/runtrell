@@ -84,6 +84,12 @@ jobs:
           cargo build -p runtrell-postgres --locked --example test_db_runner
           cargo test -p runtrell-postgres --locked --example test_db_runner
           cargo test --workspace --locked ${{ matrix.args }}
+      - name: Restore a claimed run after OCI process loss
+        if: matrix.feature == 'default'
+        run: |
+          docker pull ubuntu:24.04
+          cargo test -p runtrell-postgres --locked --test service_oci -- \
+            --exact killed_owner_is_replaced_in_another_container --include-ignored
       - name: Public examples
         run: |
           cargo run -p runtrell-testkit --locked ${{ matrix.example_args }} --example support_decision
@@ -227,3 +233,9 @@ jobs:
       - name: Require Seatbelt result to be ok
         if: always()
         run: target/debug/xtask isolation-results macos default "$RUNNER_TEMP/isolation-results"
+      - name: Restore retained data and reconcile a partial model reply
+        run: |
+          cargo test -p runtrell --locked --test data -- \
+            --exact reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace
+          cargo test -p runtrell-testkit --locked --test runtime -- \
+            --exact recovered_partial_model_reply_is_charged_once_without_dispatch_or_completion

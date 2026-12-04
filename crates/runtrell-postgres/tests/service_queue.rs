@@ -362,6 +362,9 @@ async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
         store.cancel(&run, "requested"),
     );
     canceled.unwrap();
+    let in_flight = store.service_metrics(3).await.unwrap();
+    assert_eq!(in_flight.uncertain_operations, i64::from(sent.is_ok()));
+    assert_eq!(in_flight.eligible, 0);
     let charged = match sent {
         Ok(()) => {
             let reconciled = ExternalResult::Applied {
@@ -387,6 +390,9 @@ async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
     let settled = store.account(&account).await.unwrap();
     assert_eq!(settled.reserved, Amount::new(0, 0));
     assert_eq!(settled.used, charged);
+    let metrics = store.service_metrics(4).await.unwrap();
+    assert_eq!(metrics.uncertain_operations, 0);
+    assert_eq!(metrics.pending_settlement, 0);
     store.cancel(&run, "repeat").await.unwrap();
     assert_eq!(
         store.get(&run).await.unwrap().state,
