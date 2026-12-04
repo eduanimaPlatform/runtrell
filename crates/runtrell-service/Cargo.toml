@@ -15,8 +15,8 @@ futures-util = "0.3"
 http = "1"
 pbjson = "0.9"
 prost = "0.14"
-runtrell = { path = "../runtrell", version = "0.13.0-rc.2" }
-runtrell-postgres = { path = "../runtrell-postgres", version = "0.13.0-rc.2" }
+runtrell = { path = "../runtrell", version = "0.13.0-rc.3" }
+runtrell-postgres = { path = "../runtrell-postgres", version = "0.13.0-rc.3" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "json"] }
@@ -31,7 +31,7 @@ protoc-bin-vendored = "3"
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
-runtrell-testkit = { path = "../runtrell-testkit", version = "0.13.0-rc.2" }
+runtrell-testkit = { path = "../runtrell-testkit", version = "0.13.0-rc.3" }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tower = { version = "0.5", features = ["util"] }

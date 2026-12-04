@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.13.0-rc.3 (candidate)
+## 0.13.0-rc.3
 
 - Replace Chrono and Chrono-TZ with Jiff for model pricing dates and time zones.
 - **Breaking Rust API:** Add `Connection.prompt_cache_key` to provider connection
