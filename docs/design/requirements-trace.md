@@ -292,3 +292,40 @@ Linux必須試験は`execution::linux::tests::linux_acquisition_crash_after_cgro
 ## rt-5：任意公開ツールの組立てとモデル向け実行
 
 TOOL-01/02/07/08、ARC-03/07、SEC-01/02/07はstandard_tools::ToolSetとConfigDiagnostic、pin_catalog/dispatch、ExecutionToolの開始/保存時再認可で接続する。DATA-04/05/08、SBX-01/03/07/08、A03/04/08/18/22/26はExecutionTool、既存controller、ExecutionLedger、全Workspace CASとArtifact保持を使う。fake受入はtestkit/tests/standard_tools.rs、実backend受入はtest-mapのrt-5を参照。実隔離の変更後Hosted成功は未確認であり、要件全体の検証済み数を増やさない。
+
+## Runtime acceptance evidence
+
+Each result covers the boundary exercised by its fixture. The catalog's overall
+statuses still apply to the full requirements.
+
+| Requirement | Implementation | Test | Result and remaining acceptance |
+| --- | --- | --- | --- |
+| RUN-07 | Embedded driver and operation reconciliation | [`recovered_partial_model_reply_is_charged_once_without_dispatch_or_completion`](../../crates/runtrell-testkit/tests/runtime.rs) | Linux passed. The replacement owner reconciled an incomplete fake model reply once. The tool stayed unsent and the Run ended without a completion. Provider wire truncation and context compaction remain separate. |
+| REC-03 | Embedded driver and operation reconciliation | [`recovered_partial_model_reply_is_charged_once_without_dispatch_or_completion`](../../crates/runtrell-testkit/tests/runtime.rs) | Linux passed for MemoryStore ownership and lookup. Durable takeover with external publication remains open. |
+| VAL-04 | Local namespace backend and evidence binding | [`reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace`](../../crates/runtrell/tests/data.rs) | Linux passed. After reopening, a workspace edit invalidated the old evidence and current evidence was accepted. |
+| DATA-06 | Local namespace backend and class retention | [`reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace`](../../crates/runtrell/tests/data.rs) | Linux passed for log and checkpoint retention through two reopens. Retention, capacity and deletion across all classes in a deployed store remain open. |
+| A17 | Local namespace backend reopen | [`reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace`](../../crates/runtrell/tests/data.rs) | Linux passed for reopening a saved workspace and checkpoint. Sandbox loss during a save remains open. |
+| REC-05 (ES-07) | PostgreSQL dispatch and settlement | [`cancellation_racing_dispatch_preserves_the_operation_for_settlement`](../../crates/runtrell-postgres/tests/service_queue.rs) | PostgreSQL 18 passed. The extended fixture observes settlement independently of cancellation. Stop and reclamation have their own fixtures. |
+| OPS-02 | PostgreSQL `service_metrics` | [`cancellation_racing_dispatch_preserves_the_operation_for_settlement`](../../crates/runtrell-postgres/tests/service_queue.rs) | PostgreSQL 18 passed. The fixture covers the uncertain operation count during cancellation and its clearance after settlement. Deployment metric export and sustained-load observation remain open. |
+| OPS-06 | PostgreSQL startup schema checks | [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs) | PostgreSQL 18 passed. The fixture covers refusing schema 8 and reclaiming the original queued Run after restoring the schema 9 marker. Rollout and reasoned closure of incompatible Runs remain open. |
+| A15 | PostgreSQL startup schema checks | [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs) | PostgreSQL 18 passed. The fixture covers startup refusal with queued work. It uses a version-marker fixture. Consumer rollout and old Run closure remain open. |
+| F03 | PostgreSQL startup schema checks | [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs) | PostgreSQL 18 passed. This exercises the schema boundary without a consumer upgrade. |
+| RUN-01 (ES-08) | Shared execution-service notification contract | [`admitted_run_is_executed_and_visible_over_both_transports` and `durable_dual_transport_conformance`](../../crates/runtrell-service/tests/conformance.rs) | PostgreSQL 18 passed for gRPC streaming and HTTP/SSE with a scripted host. |
+| ARC-06 (ES-02) | PostgreSQL service queue and checkpoint recovery | [`killed_owner_is_replaced_in_another_container`](../../crates/runtrell-postgres/tests/service_oci.rs) | Linux with Docker and PostgreSQL 18 passed. After the original container was killed, a replacement restored the checkpoint under a new lease and the old ownership was rejected. Shared Workspace and Artifact bodies remain open. |
+
+The Linux contracts job runs the ignored OCI process-loss test explicitly.
+The macOS Seatbelt job also runs the local storage and embedded reply fixtures.
+
+### Release candidate isolation results
+
+The generated table and earlier notes predate these results. CI run
+47308072092 for commit `909118d` verified every named test in the Linux
+default (9 plus 3 acquisition), Linux Python (10 plus 3 acquisition), and
+macOS Seatbelt (2) suites. Those results cover the release candidate commit.
+The new fixtures above require a CI run of their own revision.
+
+| Requirement | Implementation | Named tests | Result |
+| --- | --- | --- | --- |
+| REC-05 | Linux execution backend and supervisor | `linux_cancel_descendants_and_recover_without_registry`, `linux_stop_unconfirmed_is_durable_and_recoverable` | Linux default and Python passed. |
+| REC-06 | Linux execution acquisition and recovery | `linux_acquisition_crash_after_cgroup`, `linux_acquisition_crash_after_mount`, `linux_acquisition_crash_before_identity_record` | Linux default and Python passed and all execution groups were reclaimed. |
+| SBX-07 | Linux execution backend, macOS Seatbelt and execution tool | `linux_cancel_descendants_and_recover_without_registry`, `linux_execution_tool_saves_and_reclaims`, `macos_execution_tool_saves_and_reclaims` | Linux default, Linux Python and macOS passed their respective cases. |
