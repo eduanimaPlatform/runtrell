@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #![forbid(unsafe_code)]
-//! Internal execution admission. Hosts supply identity, policy and immutable references.
+//! Internal execution admission. Hosts supply identity and policy for immutable submission bodies.
 
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -8,6 +8,7 @@ use futures_core::Stream;
 use http::HeaderMap;
 use runtrell::{Progress, RunRecord, RunSpec, RunState};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use wire::*;
 
 mod retry_duration;
@@ -43,10 +44,7 @@ pub enum Action {
 }
 
 pub struct Resolved {
-    /// Canonical digest of the immutable specification, including its runtime request key,
-    /// computed or verified by the trusted host.
-    pub digest: String,
-    /// Immutable input revision included in the canonical specification digest.
+    /// Immutable input revision derived from the verified specification.
     pub input_revision: String,
     /// Host-selected runtime specification, including its business request key.
     pub spec: RunSpec,
@@ -59,13 +57,14 @@ pub trait Policy: Send + Sync + 'static {
         &self,
         headers: &HeaderMap,
     ) -> impl Future<Output = Result<Caller, Failure>> + Send;
-    /// Validate access to the immutable specification and all its input references.
+    /// Validate the verified immutable specification and authorize its referenced resources.
+    /// Accept only supported media types and derive the RunSpec from the fixed body.
     /// The validated wire idempotency key is available for host-side binding checks,
     /// including on replays.
     fn resolve(
         &self,
         caller: &Caller,
-        reference: &str,
+        specification: &Specification,
         idempotency_key: &str,
     ) -> impl Future<Output = Result<Resolved, Failure>> + Send;
     fn authorize(
@@ -249,26 +248,24 @@ impl<P: Policy> Service<P> {
 
     async fn submit(&self, headers: &HeaderMap, request: SubmitRequest) -> Result<RunRef, Failure> {
         let caller = self.caller(headers).await?;
-        if ![
-            &request.idempotency_key,
-            &request.specification_ref,
-            &request.specification_digest,
-        ]
-        .into_iter()
-        .all(|part| valid(part))
+        let specification = request.specification.ok_or(Kind::Invalid)?;
+        if !valid(&request.idempotency_key)
+            || !valid_media_type(&specification.media_type)
+            || specification.body.is_empty()
+            || specification.body.len() > MAX_SPECIFICATION_BYTES
+            || request.specification_digest.len() != 64
         {
+            return Err(Kind::Invalid.into());
+        }
+        let digest = specification_digest(&specification);
+        if digest != request.specification_digest {
             return Err(Kind::Invalid.into());
         }
         let resolved = self
             .policy
-            .resolve(
-                &caller,
-                &request.specification_ref,
-                &request.idempotency_key,
-            )
+            .resolve(&caller, &specification, &request.idempotency_key)
             .await?;
-        if resolved.digest != request.specification_digest
-            || !valid(&resolved.input_revision)
+        if !valid(&resolved.input_revision)
             || resolved.spec.request_key.is_empty()
             || resolved.spec.parent.is_some()
             || resolved.spec.tenant != caller.tenant
@@ -276,7 +273,9 @@ impl<P: Policy> Service<P> {
         {
             return Err(Kind::Invalid.into());
         }
-        self.store.submit(&caller, &request, resolved).await
+        self.store
+            .submit(&caller, &request.idempotency_key, &digest, resolved)
+            .await
     }
 
     async fn owned(
@@ -360,4 +359,32 @@ impl<P: Policy> Service<P> {
 
 fn valid(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+}
+
+/// Maximum size of an immutable specification body, in bytes.
+pub const MAX_SPECIFICATION_BYTES: usize = 1024 * 1024;
+
+const MAX_SUBMIT_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Lowercase hexadecimal SHA-256 of the media type, one zero byte, and the exact body.
+pub fn specification_digest(specification: &Specification) -> String {
+    let mut hash = Sha256::new();
+    hash.update(specification.media_type.as_bytes());
+    hash.update([0]);
+    hash.update(&specification.body);
+    format!("{:x}", hash.finalize())
+}
+
+fn valid_media_type(media_type: &str) -> bool {
+    fn valid_name(name: &str) -> bool {
+        name.starts_with(|ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+            && name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"!#$&^_.+-".contains(&byte)
+            })
+    }
+
+    media_type.len() <= 127
+        && media_type
+            .split_once('/')
+            .is_some_and(|(kind, subtype)| valid_name(kind) && valid_name(subtype))
 }

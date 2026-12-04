@@ -2,7 +2,7 @@
 use super::*;
 use axum::{
     Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     response::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
@@ -64,12 +64,15 @@ impl IntoResponse for Failure {
 
 impl<P: Policy> Service<P> {
     pub fn grpc(self) -> ExecutionServiceServer<Self> {
-        ExecutionServiceServer::new(self)
+        ExecutionServiceServer::new(self).max_decoding_message_size(MAX_SUBMIT_ENVELOPE_BYTES)
     }
 
     pub fn http(self) -> Router {
         Router::new()
-            .route("/v1/runs", post(submit::<P>))
+            .route(
+                "/v1/runs",
+                post(submit::<P>).layer(DefaultBodyLimit::max(MAX_SUBMIT_ENVELOPE_BYTES)),
+            )
             .route("/v1/runs/{id}", get(status::<P>).post(cancel::<P>))
             .route("/v1/runs/{id}/result", get(result::<P>))
             .route("/v1/runs/{id}/events", get(watch::<P>))

@@ -62,7 +62,8 @@ impl Store {
     pub(crate) async fn submit(
         &self,
         caller: &Caller,
-        request: &SubmitRequest,
+        idempotency_key: &str,
+        digest: &str,
         resolved: Resolved,
     ) -> Result<RunRef, Failure> {
         let schema = &self.schema;
@@ -71,7 +72,7 @@ impl Store {
             &caller.tenant,
             &caller.principal,
             &caller.request_source,
-            &request.idempotency_key,
+            idempotency_key,
         ))
         .map_err(|_| Kind::Unavailable)?;
         // Serialize this key before testing capacity. Hash collisions merely
@@ -87,11 +88,11 @@ impl Store {
         .bind(&caller.tenant)
         .bind(&caller.principal)
         .bind(&caller.request_source)
-        .bind(&request.idempotency_key)
+        .bind(idempotency_key)
         .fetch_optional(&mut *transaction)
         .await?;
         if let Some(row) = existing {
-            if row.try_get::<String, _>("specification_digest")? != resolved.digest {
+            if row.try_get::<String, _>("specification_digest")? != digest {
                 return Err(Kind::Conflict.into());
             }
             let run_id = row.try_get("run_id")?;
@@ -119,8 +120,8 @@ impl Store {
         .bind(&caller.tenant)
         .bind(&caller.principal)
         .bind(&caller.request_source)
-        .bind(&request.idempotency_key)
-        .bind(&resolved.digest)
+        .bind(idempotency_key)
+        .bind(digest)
         .bind(&resolved.input_revision)
         .bind(&handle.id)
         .execute(&mut *transaction)

@@ -539,7 +539,7 @@
     "requirement": "MUST / 依頼、入力Artifact、目的、制約、完了条件、利用構成を受け取り、Runを開始できる。開始要求の重複を識別する",
     "classification": "core",
     "scope": "Runtrellの共通契約・機構として保証する。利用方針・制限値・接続・業務基準はhostが供給し、共通保証は変更しない。",
-    "execution_service": "The execution service MUST expose authorized durable submission, status, cancellation, and result retrieval through equivalent gRPC and HTTP/JSON adapters. A retry of the same scoped key and immutable specification returns the original Run ID across restarts. A different specification under the same key is rejected. Admission MUST expose the wire idempotency key to host policy and preserve the host-supplied runtime request key."
+    "execution_service": "The execution service MUST expose authorized durable submission, status, cancellation, and result retrieval through equivalent gRPC and HTTP/JSON adapters. Submit MUST carry a bounded host-defined media type and immutable body bytes. Admission MUST verify a digest computed over the media type and exact body before requesting host resolution and retain that digest in the durable receipt. A retry of the same scoped key and verified specification returns the original Run ID across restarts. A different verified specification under the same key is rejected. Admission MUST expose the wire idempotency key to host policy and preserve the host-supplied runtime request key."
   },
   {
     "id": "RUN-02",

@@ -2,6 +2,29 @@
 use runtrell_service::wire::{Phase, RunEvent, RunStatus, WatchRequest};
 
 #[test]
+fn specification_proto_json_round_trip() {
+    let request: SubmitRequest = serde_json::from_str(
+        r#"{"idempotencyKey":"key","specification":{"mediaType":"application/octet-stream","body":"AP8="},"specificationDigest":"fixture"}"#,
+    )
+    .unwrap();
+    assert_eq!(request.specification.as_ref().unwrap().body, [0, 255]);
+    assert_eq!(
+        specification_digest(request.specification.as_ref().unwrap()),
+        "1b488d6655aee37d57bd610bc2eb4d6a92f8412ca9cc3578c79f3f7c851236b5",
+    );
+    assert_eq!(
+        serde_json::to_value(&request).unwrap()["specification"]["body"],
+        "AP8="
+    );
+    assert!(
+        serde_json::from_str::<SubmitRequest>(
+            r#"{"idempotencyKey":"key","specificationRef":"old","specificationDigest":"fixture"}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn canonical_proto_json() {
     let message = RunEvent {
         sequence: 9_007_199_254_740_993,
@@ -72,9 +95,10 @@ use prost::Message;
 use runtrell::{Amount, BudgetAuthority, Capacity, RunHandle, RunRecord, RunSpec, RunStore};
 use runtrell_postgres::PgStore;
 use runtrell_service::{
-    Action, Caller, Failure, Kind, Policy, Resolved, Service, Store,
+    Action, Caller, Failure, Kind, MAX_SPECIFICATION_BYTES, Policy, Resolved, Service, Store,
+    specification_digest,
     wire::{
-        ArtifactRef, ErrorDetail, RunRef, RunResult, SubmitRequest,
+        ArtifactRef, ErrorDetail, RunRef, RunResult, Specification, SubmitRequest,
         execution_service_client::ExecutionServiceClient,
     },
 };
@@ -118,12 +142,21 @@ impl Policy for FixturePolicy {
     async fn resolve(
         &self,
         caller: &Caller,
-        reference: &str,
+        specification: &Specification,
         idempotency_key: &str,
     ) -> Result<Resolved, Failure> {
         if idempotency_key == "disallowed-wire-key" {
             return Err(Kind::Denied.into());
         }
+        if !matches!(
+            specification.media_type.as_str(),
+            "text/plain" | "application/octet-stream"
+        ) {
+            return Err(Kind::Denied.into());
+        }
+        let reference = std::str::from_utf8(&specification.body)
+            .map_err(|_| Kind::Invalid)?
+            .trim_end_matches('\0');
         if caller.tenant != "tenant" || !matches!(reference, "first" | "changed" | "a2a-prefixed") {
             return Err(Kind::Denied.into());
         }
@@ -135,7 +168,6 @@ impl Policy for FixturePolicy {
         let mut spec = RunSpec::new(&caller.tenant, request_key, self.account.clone(), reference);
         spec.principal.clone_from(&caller.principal);
         Ok(Resolved {
-            digest: format!("digest-{reference}"),
             input_revision: "input-r1".into(),
             spec,
         })
@@ -199,11 +231,15 @@ async fn a2a_lookup(app: &Router, run_id: &str) -> serde_json::Value {
     json(app.clone().oneshot(request).await.unwrap()).await
 }
 
-fn submission(key: &str, reference: &str) -> SubmitRequest {
+fn submission(key: &str, body: &str) -> SubmitRequest {
+    let specification = Specification {
+        media_type: "text/plain".into(),
+        body: body.as_bytes().to_vec(),
+    };
     SubmitRequest {
         idempotency_key: key.into(),
-        specification_ref: reference.into(),
-        specification_digest: format!("digest-{reference}"),
+        specification_digest: specification_digest(&specification),
+        specification: Some(specification),
     }
 }
 
@@ -396,7 +432,83 @@ async fn durable_dual_transport_conformance() {
             .await
             .unwrap();
     assert_eq!(committed, run.run_id);
+    let stored_digest: String = sqlx::query_scalar(
+        "SELECT specification_digest FROM execution_service_conformance.service_admissions",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_digest, request.specification_digest);
     assert_eq!(runtime.queue_len().await.unwrap(), 1);
+
+    let mut wrong_digest = request.clone();
+    wrong_digest.specification.as_mut().unwrap().body = b"changed".to_vec();
+    let mut missing = request.clone();
+    missing.specification = None;
+    let mut invalid_media_type = request.clone();
+    invalid_media_type
+        .specification
+        .as_mut()
+        .unwrap()
+        .media_type = "Text/Plain".into();
+    invalid_media_type.specification_digest =
+        specification_digest(invalid_media_type.specification.as_ref().unwrap());
+    let oversized = submission("key", &"x".repeat(MAX_SPECIFICATION_BYTES + 1));
+    for invalid in [
+        wrong_digest,
+        missing,
+        invalid_media_type,
+        oversized,
+        submission("key", ""),
+    ] {
+        assert_error(
+            client
+                .submit(grpc(invalid.clone(), "primary"))
+                .await
+                .unwrap_err(),
+            http_submit(&app, &invalid).await,
+            Code::InvalidArgument,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+
+    let mut changed_media_type = request.clone();
+    changed_media_type
+        .specification
+        .as_mut()
+        .unwrap()
+        .media_type = "application/octet-stream".into();
+    changed_media_type.specification_digest =
+        specification_digest(changed_media_type.specification.as_ref().unwrap());
+    assert_error(
+        client
+            .submit(grpc(changed_media_type.clone(), "primary"))
+            .await
+            .unwrap_err(),
+        http_submit(&app, &changed_media_type).await,
+        Code::AlreadyExists,
+        StatusCode::CONFLICT,
+        "specification_conflict",
+    )
+    .await;
+
+    let boundary = submission(
+        "new-key",
+        &format!("first{}", "\0".repeat(MAX_SPECIFICATION_BYTES - 5)),
+    );
+    assert_error(
+        client
+            .submit(grpc(boundary.clone(), "primary"))
+            .await
+            .unwrap_err(),
+        http_submit(&app, &boundary).await,
+        Code::ResourceExhausted,
+        StatusCode::TOO_MANY_REQUESTS,
+        "queue_full",
+    )
+    .await;
 
     let denied = submission("disallowed-wire-key", "first");
     assert_error(
@@ -650,7 +762,7 @@ async fn durable_dual_transport_conformance() {
         )
         .await
     );
-    assert_eq!(result.specification_digest, "digest-first");
+    assert_eq!(result.specification_digest, request.specification_digest);
     assert!(result.artifacts.is_empty());
     assert_eq!(json::<RunRef>(http_submit(&app, &request).await).await, run);
     let competing = submission("competing-key", "first");

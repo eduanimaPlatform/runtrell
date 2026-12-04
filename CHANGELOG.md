@@ -1,7 +1,12 @@
 # Changelog
 
-## 0.13.0-rc.4 candidate
+## 0.13.0-rc.4 (candidate)
 
+- Submit now requires a bounded immutable specification body with a host-defined
+  media type (**breaking execution service API**). Runtrell verifies the digest
+  and retains it in the admission receipt. Host policies derive the runtime
+  specification from the verified bytes. Update both gRPC and HTTP clients and
+  provision a fresh admission schema.
 - Exercise ACP v1, MCP 2026-07-28 stdio, A2A 1.0 JSON-RPC/SSE, and
   read-only DAP launch against pinned upstream SDKs in Linux CI.
 - Acknowledge DAP launch after configuration, as expected by Debug Adapter
