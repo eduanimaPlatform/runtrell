@@ -103,9 +103,11 @@ impl Selector {
 }
 
 pub(crate) fn timestamp(value: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|v| v.timestamp_millis())
+    let instant: jiff::Timestamp = value.parse().ok()?;
+    // Jiff parses second 60 as 59. Use the following Unix second for a leap
+    // second in the catalog, and round sub-millisecond instants down.
+    let leap_millis = i64::from(value.as_bytes().get(17..19) == Some(b"60")) * 1_000;
+    Some(instant.as_nanosecond().div_euclid(1_000_000) as i64 + leap_millis)
 }
 
 pub(crate) fn matches(condition: &Condition, cell: &Cell) -> bool {

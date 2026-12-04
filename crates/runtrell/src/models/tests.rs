@@ -363,3 +363,30 @@ fn holiday_coverage_and_time_bands_use_the_billing_clock() {
         assert_eq!(window.band_at(timestamp(date).unwrap()), band);
     }
 }
+
+#[test]
+fn effective_timestamps_keep_offset_and_millisecond_boundaries() {
+    assert_eq!(timestamp("1970-01-01T01:00:00+01:00"), Some(0));
+    assert_eq!(timestamp("1969-12-31T23:59:59.999999999Z"), Some(-1));
+    assert_eq!(
+        timestamp("2016-12-31T23:59:60Z"),
+        timestamp("2017-01-01T00:00:00Z")
+    );
+    assert_eq!(timestamp("2024-11-03T01:00:00"), None);
+}
+
+#[test]
+fn repeated_hour_uses_the_same_local_billing_band_for_both_offsets() {
+    let window: validate::TimeWindow = serde_json::from_value(json!({
+        "zone": "America/New_York", "clock": "processed_at", "default_band": "off-peak",
+        "weekly": [{"days": ["sun"], "start_second": 3600, "end_second": 7200, "band": "peak"}]
+    }))
+    .unwrap();
+    for instant in ["2024-11-03T05:30:00Z", "2024-11-03T06:30:00Z"] {
+        assert_eq!(window.band_at(timestamp(instant).unwrap()), Some("peak"));
+    }
+    assert_eq!(
+        window.band_at(timestamp("2024-11-03T07:00:00Z").unwrap()),
+        Some("off-peak")
+    );
+}

@@ -1979,6 +1979,7 @@ async fn bundled_model_requires_reservation_and_settles_once() {
         input_token_cap: None,
         max_output_tokens: Some(64),
         reasoning: Some("low".into()),
+        prompt_cache_key: Some("scope-p9m2k".into()),
     };
     let configured = connect_model(&id, None, connection.clone());
     if expect_unknown {
@@ -2059,7 +2060,11 @@ async fn bundled_model_requires_reservation_and_settles_once() {
         serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(payload["max_output_tokens"], 64);
     assert_eq!(payload["service_tier"], "default");
-    assert_eq!(payload["prompt_cache_options"]["ttl"], "30m");
+    assert_eq!(payload["prompt_cache_key"], "scope-p9m2k");
+    assert_eq!(
+        payload["prompt_cache_options"],
+        json!({"mode":"implicit","ttl":"30m"})
+    );
     println!("catalog digest {}", runtime.model.model().catalog_digest());
 }
 
@@ -2142,6 +2147,7 @@ async fn managed_input_count_failure_preserves_safe_diagnostic() {
                 input_token_cap: None,
                 max_output_tokens: Some(64),
                 reasoning: Some("low".into()),
+                prompt_cache_key: None,
             },
         )
         .unwrap();
@@ -2251,6 +2257,7 @@ async fn managed_context_cap_counts_final_input_and_blocks_long_context() {
                 input_token_cap: input_only.then_some(272_000),
                 max_output_tokens: Some(64),
                 reasoning: Some("low".into()),
+                prompt_cache_key: None,
             },
         )
         .unwrap();
@@ -2418,6 +2425,7 @@ async fn managed_openrouter_requires_the_bound_payer_and_checks_the_charge() {
                 input_token_cap: None,
                 max_output_tokens: Some(128),
                 reasoning: None,
+                prompt_cache_key: None,
             },
         )
         .unwrap();
@@ -2592,6 +2600,7 @@ async fn managed_background_contract<S: ControlStore>(
             input_token_cap: None,
             max_output_tokens: Some(64),
             reasoning: None,
+            prompt_cache_key: None,
         },
     )
     .unwrap();
@@ -2663,6 +2672,8 @@ async fn managed_background_contract<S: ControlStore>(
     let sent: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(sent["background"], true);
     assert_eq!(sent["max_output_tokens"], 64);
+    assert!(sent.get("prompt_cache_key").is_none());
+    assert_eq!(sent["prompt_cache_options"], json!({"mode": "explicit"}));
     assert!(
         requests[2..]
             .iter()
@@ -2685,30 +2696,56 @@ fn managed_responses_verifies_model_cache_ttl_and_price() {
             ("standard", "30m", cost_30m),
             ("standard-cache-12h", "12h", cost_12h),
         ] {
-            let model = connect_model(
-                &format!("openai/{name}"),
-                Some(binding),
-                Connection {
-                    run: context.claim.run.clone(),
-                    session: None,
-                    credentials: Arc::new(|_| panic!("fixture resolved credential")),
-                    attachment_resolver: None,
-                    retry_policy: RetryPolicy::default(),
-                    timeout_ms: 10_000,
-                    context_cap: None,
-                    input_token_cap: None,
-                    max_output_tokens: Some(64),
-                    reasoning: None,
-                },
-            )
-            .unwrap();
+            let id = format!("openai/{name}");
+            let connection = Connection {
+                run: context.claim.run.clone(),
+                session: None,
+                credentials: Arc::new(|_| panic!("fixture resolved credential")),
+                attachment_resolver: None,
+                retry_policy: RetryPolicy::default(),
+                timeout_ms: 10_000,
+                context_cap: None,
+                input_token_cap: None,
+                max_output_tokens: Some(64),
+                reasoning: None,
+                prompt_cache_key: None,
+            };
+            let invalid = Connection {
+                prompt_cache_key: Some(String::new()),
+                ..connection.clone()
+            };
+            assert!(matches!(
+                connect_model(&id, Some(binding), invalid),
+                Err(ConnectError::Configuration(Error::Invalid(_)))
+            ));
+            let model = connect_model(&id, Some(binding), connection.clone()).unwrap();
             let mut request = request();
             request.model = name.into();
             request.max_output = 64;
-            let body = model.0.body(&context.claim.run, &text(request)).unwrap();
+            let request = text(request);
+            let body = model.0.body(&context.claim.run, &request).unwrap();
             assert_eq!(body["model"], name);
             assert_eq!(body["max_output_tokens"], 64);
-            assert_eq!(body["prompt_cache_options"]["ttl"], ttl);
+            assert!(body.get("prompt_cache_key").is_none());
+            assert_eq!(body["prompt_cache_options"], json!({"mode": "explicit"}));
+            for key in ["scope-3a8", "scope-4b9"] {
+                let model = connect_model(
+                    &id,
+                    Some(binding),
+                    Connection {
+                        prompt_cache_key: Some(key.into()),
+                        ..connection.clone()
+                    },
+                )
+                .unwrap();
+                let body = model.0.body(&context.claim.run, &request).unwrap();
+                assert_eq!(body["prompt_cache_key"], key);
+                assert_eq!(
+                    body["prompt_cache_options"],
+                    json!({"mode":"implicit","ttl":ttl})
+                );
+                assert!(!format!("{model:?}").contains(key));
+            }
             let mut receipt = json!({"model": name,"service_tier":"default","usage":{"input_tokens":100,
                 "input_tokens_details":{"cached_tokens":20,"cache_write_tokens":10},
                 "output_tokens":50,"total_tokens":150}});
@@ -2779,6 +2816,7 @@ async fn managed_gemini_wire_binds_the_thinking_budget_and_verifies_the_sku() {
             input_token_cap: None,
             max_output_tokens: Some(64),
             reasoning: None,
+            prompt_cache_key: Some("scope-3a8".into()),
         },
     )
     .unwrap();
@@ -2822,6 +2860,8 @@ async fn managed_gemini_wire_binds_the_thinking_budget_and_verifies_the_sku() {
     let requests = http.await.unwrap();
     assert_eq!(requests.len(), 1);
     let sent: Value = serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(sent.get("prompt_cache_key").is_none());
+    assert!(sent.get("prompt_cache_options").is_none());
     assert_eq!(sent["generationConfig"]["maxOutputTokens"], 64);
     assert_eq!(
         sent["generationConfig"]["thinkingConfig"]["thinkingBudget"],
@@ -2851,6 +2891,7 @@ fn responses_bound_tracks_prepared_history_and_stops_at_the_input_cap() {
             input_token_cap: Some(32_000),
             max_output_tokens: Some(64),
             reasoning: None,
+            prompt_cache_key: None,
         },
     )
     .unwrap();
@@ -2968,6 +3009,7 @@ async fn responses_compacts_grown_file_history_then_writes_the_deliverable() {
             input_token_cap: Some(20_000),
             max_output_tokens: Some(64),
             reasoning: None,
+            prompt_cache_key: None,
         },
     )
     .unwrap();

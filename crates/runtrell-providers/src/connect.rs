@@ -25,6 +25,9 @@ pub struct Connection {
     pub input_token_cap: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub reasoning: Option<String>,
+    /// Opaque, host-assigned ID for the connection's authorized prompt-cache scope.
+    /// The OpenAI Responses adapter disables prompt caching when this is absent.
+    pub prompt_cache_key: Option<String>,
 }
 
 fn wire(model: &ResolvedModel) -> std::result::Result<Wire, ResolveError> {
@@ -44,6 +47,13 @@ pub fn connect_model(
 ) -> std::result::Result<ManagedModel, ConnectError> {
     let model = resolve_binding(id, OperationKind::Completion, binding)?;
     let wire = wire(&model)?;
+    if wire == Wire::Responses
+        && connection.prompt_cache_key.as_ref().is_some_and(|key| {
+            key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+    {
+        return Err(Error::Invalid("invalid prompt cache key".into()).into());
+    }
     Ok(ManagedModel(adapter(model, wire, connection)?))
 }
 
@@ -272,5 +282,6 @@ fn adapter(model: ResolvedModel, wire: Wire, connection: Connection) -> Result<A
         model,
         connection.credentials,
         connection.reasoning,
+        connection.prompt_cache_key,
     )
 }

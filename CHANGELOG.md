@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0-rc.3 (candidate)
+
+- Replace Chrono and Chrono-TZ with Jiff for model pricing dates and time zones.
+- **Breaking Rust API:** Add `Connection.prompt_cache_key` to provider connection
+  literals. Set it to the host's authorization-scoped opaque ID to opt into
+  OpenAI Responses prompt caching. Use `None` to disable it.
+- **Breaking Rust API:** Service retry hints use `wire::RetryDuration` in place of
+  `pbjson_types::Duration`. The protobuf field and its JSON representation are
+  preserved.
+
 ## 0.13.0-rc.2
 
 - Preserve the host-provided `RunSpec.request_key` through service admission and

@@ -21,6 +21,46 @@ fn canonical_proto_json() {
     assert_eq!(request.after_sequence, 99);
 }
 
+#[test]
+fn retry_duration_uses_protobuf_binary_and_canonical_json() {
+    use runtrell_service::wire::RetryDuration;
+
+    let detail = ErrorDetail {
+        reason: String::new(),
+        retry_after: Some(RetryDuration {
+            seconds: 1,
+            nanos: 0,
+        }),
+    };
+    assert_eq!(detail.encode_to_vec(), [0x12, 2, 8, 1]);
+    assert_eq!(
+        serde_json::to_string(&detail).unwrap(),
+        r#"{"retryAfter":"1s"}"#
+    );
+    for (json, seconds, nanos, canonical) in [
+        (r#""0s""#, 0, 0, r#""0s""#),
+        (r#""1.25s""#, 1, 250_000_000, r#""1.250s""#),
+        (r#""-0.5s""#, 0, -500_000_000, r#""-0.500s""#),
+        (r#""-2.000001s""#, -2, -1_000, r#""-2.000001s""#),
+        (r#""1.000000001s""#, 1, 1, r#""1.000000001s""#),
+    ] {
+        let duration: RetryDuration = serde_json::from_str(json).unwrap();
+        assert_eq!((duration.seconds, duration.nanos), (seconds, nanos));
+        assert_eq!(serde_json::to_string(&duration).unwrap(), canonical);
+    }
+    for invalid in [
+        r#""1.0000000001s""#,
+        r#""315576000001s""#,
+        r#""1.s""#,
+        r#""1""#,
+    ] {
+        assert!(
+            serde_json::from_str::<RetryDuration>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
 use axum::{
     Router,
     body::{Body, to_bytes},

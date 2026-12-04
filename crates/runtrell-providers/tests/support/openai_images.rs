@@ -274,6 +274,7 @@ async fn managed_image_feedback(pre_send: bool) {
             input_token_cap: None,
             max_output_tokens: None,
             reasoning: None,
+            prompt_cache_key: None,
         },
     )
     .unwrap();
