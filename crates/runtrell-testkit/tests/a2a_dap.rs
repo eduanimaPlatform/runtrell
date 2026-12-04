@@ -208,7 +208,7 @@ impl DapClient {
         .unwrap()
     }
 
-    async fn request(&mut self, command: &str, arguments: Value) -> Value {
+    async fn send_request(&mut self, command: &str, arguments: Value) -> u64 {
         self.1 += 1;
         let msg = json!({"seq":self.1,"type":"request","command":command,"arguments":arguments})
             .to_string();
@@ -217,8 +217,13 @@ impl DapClient {
             .await
             .unwrap();
         self.0.write_all(msg.as_bytes()).await.unwrap();
+        self.1
+    }
+
+    async fn request(&mut self, command: &str, arguments: Value) -> Value {
+        let seq = self.send_request(command, arguments).await;
         let reply = self.message().await;
-        assert_eq!(reply["request_seq"], self.1);
+        assert_eq!(reply["request_seq"], seq);
         reply
     }
 }
@@ -251,12 +256,15 @@ async fn step_session(
             .await["success"],
         true
     );
-    assert_eq!(client.request("launch", json!({})).await["success"], true);
+    let launch = client.send_request("launch", json!({})).await;
     assert_eq!(client.message().await["event"], "initialized");
     assert_eq!(
         client.request("configurationDone", json!({})).await["success"],
         true
     );
+    let response = client.message().await;
+    assert_eq!(response["request_seq"], launch);
+    assert_eq!(response["success"], true);
     let entry = store.dequeue(0).await.unwrap().unwrap();
     let run = RunHandle {
         tenant: entry.tenant,

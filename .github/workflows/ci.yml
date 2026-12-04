@@ -84,6 +84,22 @@ jobs:
           cargo build -p runtrell-postgres --locked --example test_db_runner
           cargo test -p runtrell-postgres --locked --example test_db_runner
           cargo test --workspace --locked ${{ matrix.args }}
+      - name: Python for the A2A SDK
+        if: matrix.feature == 'default'
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12.16'
+      - name: Standard protocol interoperability
+        if: matrix.feature == 'default'
+        env:
+          RUNTRELL_TEST_DATABASE_URL: ''
+        run: |
+          cargo build -p runtrell-testkit --locked --example mcp_stdio_peer
+          RUNTRELL_MCP_PEER="$PWD/target/debug/examples/mcp_stdio_peer" \
+            cargo test -p runtrell-testkit --locked --test standard_protocols -- \
+              --include-ignored
+          sh tools/protocol-interop/a2a/run.sh
+          bash tools/protocol-interop/dap/run.sh
       - name: Restore a claimed run after OCI process loss
         if: matrix.feature == 'default'
         run: |

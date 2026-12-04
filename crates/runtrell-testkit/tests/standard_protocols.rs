@@ -297,6 +297,104 @@ async fn operations(host: &Host, turn: usize) -> Vec<Operation> {
 }
 
 #[tokio::test]
+async fn acp_v1_official_sdk_completes_approved_prompt() {
+    use agent_client_protocol::{
+        ByteStreams, Client,
+        schema::ProtocolVersion,
+        v1::schema::{
+            ContentBlock, InitializeRequest, PermissionOptionKind, PromptRequest,
+            RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+            SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
+        },
+    };
+
+    let tool = BusinessTool::new("status");
+    let calls = tool.calls.clone();
+    let host = Arc::new(Host {
+        tool: ToolSetup::Local(RegisteredTool::new(tool)),
+        store: Arc::new(MemoryStore::default()),
+        runs: Mutex::default(),
+        reviews: true,
+    });
+    let (client, agent) = tokio::io::duplex(16384);
+    let (input, output) = tokio::io::split(agent);
+    let agent = tokio::spawn(acp::serve(
+        host.clone(),
+        ByteStreams::new(output.compat_write(), input.compat()),
+    ));
+
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let updates = messages.clone();
+    let (input, output) = tokio::io::split(client);
+    tokio::time::timeout(
+        TIMEOUT,
+        Client
+            .v1()
+            .on_receive_notification(
+                async move |notification: SessionNotification, _| {
+                    if let SessionUpdate::AgentMessageChunk(chunk) = notification.update {
+                        updates.lock().unwrap().push(chunk.content);
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async |request: RequestPermissionRequest, responder, _| {
+                    let allowed = request
+                        .options
+                        .iter()
+                        .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+                        .expect("the agent must offer one-time approval");
+                    responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                            allowed.option_id.clone(),
+                        )),
+                    ))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(
+                ByteStreams::new(output.compat_write(), input.compat()),
+                async |connection| {
+                    let initialized = connection
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    assert_eq!(initialized.protocol_version, ProtocolVersion::V1);
+                    let session = connection
+                        .send_request(NewSessionRequest::new(WORKSPACE))
+                        .block_task()
+                        .await?;
+                    let response = connection
+                        .send_request(PromptRequest::new(
+                            session.session_id,
+                            vec![ContentBlock::Text(TextContent::new("Check status"))],
+                        ))
+                        .block_task()
+                        .await?;
+                    assert_eq!(response.stop_reason, StopReason::EndTurn);
+                    Ok(())
+                },
+            ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::timeout(TIMEOUT, agent)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let messages = messages.lock().unwrap();
+    assert!(matches!(
+        messages.as_slice(),
+        [ContentBlock::Text(text)] if text.text.contains("answered")
+    ));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn acp_escalation_and_deny_are_bound_to_the_active_tool_call() {
     let tool = BusinessTool::new("status");
     let calls = tool.calls.clone();
@@ -473,9 +571,20 @@ fn modern_server(mode: &str) -> Command {
 
 async fn mcp_connection(mode: &str) -> Arc<McpClient> {
     let connection = Arc::new(
-        McpClient::connect_stdio(modern_server(mode), Duration::from_secs(2))
-            .await
-            .unwrap(),
+        McpClient::connect_stdio(
+            if mode == "official" {
+                let path = std::env::var_os("RUNTRELL_MCP_PEER")
+                    .expect("build the mcp_stdio_peer example and set RUNTRELL_MCP_PEER");
+                let mut command = Command::new(path);
+                command.env_clear();
+                command
+            } else {
+                modern_server(mode)
+            },
+            TIMEOUT,
+        )
+        .await
+        .unwrap(),
     );
     assert_eq!(
         connection.tools().keys().collect::<Vec<_>>(),
@@ -499,7 +608,17 @@ async fn mcp_tool(mode: &str) -> impl Tool {
 
 #[tokio::test]
 async fn mcp_tool_dispatch_through_acp_uses_a_single_approved_send() {
-    let (host, mut client, agent) = start(ToolSetup::Mcp("fast"), true).await;
+    assert_mcp_dispatch("fast").await;
+}
+
+#[tokio::test]
+#[ignore = "requires the mcp_stdio_peer example executable"]
+async fn official_mcp_peer_dispatches_one_approved_stdio_call() {
+    assert_mcp_dispatch("official").await;
+}
+
+async fn assert_mcp_dispatch(mode: &'static str) {
+    let (host, mut client, agent) = start(ToolSetup::Mcp(mode), true).await;
     let session = client.mcp_session(2).await;
     client.prompt(3, &session).await;
     let (permission, id) = client.permission().await;

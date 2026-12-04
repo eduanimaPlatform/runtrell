@@ -71,7 +71,7 @@ impl<T: Tool> ErasedTool for Erase<T> {
         Box::pin(self.0.cancel(c, v))
     }
 }
-/// Heterogeneous Tool implementations can share the driver's ordinary Vec<T>.
+/// Heterogeneous Tool implementations can share the driver's ordinary `Vec<T>`.
 #[derive(Clone)]
 pub struct RegisteredTool(Arc<dyn ErasedTool>);
 impl RegisteredTool {

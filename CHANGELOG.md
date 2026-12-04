@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.0-rc.4 candidate
+
+- Exercise ACP v1, MCP 2026-07-28 stdio, A2A 1.0 JSON-RPC/SSE, and
+  read-only DAP launch against pinned upstream SDKs in Linux CI.
+- Acknowledge DAP launch after configuration, as expected by Debug Adapter
+  Protocol clients.
+
 ## 0.13.0-rc.3
 
 - Replace Chrono and Chrono-TZ with Jiff for model pricing dates and time zones.

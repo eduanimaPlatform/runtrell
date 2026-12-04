@@ -176,8 +176,11 @@ to `dap::serve` along with a buffered Tokio stdin and Tokio stdout. Tokio's
 `io-std` feature provides those streams. Write diagnostics to stderr. Register
 that executable as a Debug Adapter in your IDE's debugger integration.
 
-The adapter accepts `initialize`, `launch` and `configurationDone`. On
-`configurationDone` it admits the Run for the development worker to claim and drive.
+The adapter accepts `initialize`, `launch` and `configurationDone`.
+After receiving `launch`, it sends `initialized` so the client can finish
+configuration. On `configurationDone` it admits the Run for the development
+worker to claim and drive, then acknowledges configuration and launch in that
+order.
 The first stop is before the phase runs. Use `next` to stop at the next phase
 or eligible tool dispatch. Use `continue` to run to completion. In the IDE,
 expand the Observations scope to see the number of operation starts in the
