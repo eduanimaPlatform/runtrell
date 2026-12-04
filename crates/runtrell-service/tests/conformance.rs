@@ -697,3 +697,227 @@ async fn durable_dual_transport_conformance() {
     drop(resumed);
     server.abort();
 }
+
+type FixtureRuntime = runtrell::Runtime<
+    PgStore,
+    runtrell_testkit::FakeModel,
+    runtrell_testkit::BusinessTool,
+    runtrell_testkit::FakePolicy,
+    runtrell_testkit::TestClock,
+    runtrell_testkit::DecisionValidator,
+    runtrell_testkit::DecisionFinalizer,
+>;
+
+struct FixtureWorker(FixtureRuntime);
+
+impl runtrell_postgres::RunHandler for FixtureWorker {
+    async fn advance(
+        &self,
+        claim: runtrell::Claim,
+        _resources: runtrell_postgres::WorkerResources,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> runtrell::Result<runtrell_postgres::WorkerYield> {
+        self.0.drive_claimed(&claim, &|| *stop.borrow()).await?;
+        Ok(runtrell_postgres::WorkerYield {
+            reason: "completed".into(),
+            ready_at: runtrell::Clock::now(&self.0.clock),
+        })
+    }
+}
+
+#[tokio::test]
+async fn admitted_run_is_executed_and_visible_over_both_transports() {
+    use runtrell_postgres::{WorkerLimits, run_worker};
+    use runtrell_testkit::{
+        DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
+    };
+    use std::{num::NonZeroUsize, sync::Arc, time::SystemTime};
+    use tokio::sync::{Notify, watch};
+
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
+        .expect("use the disposable PostgreSQL test runner");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .unwrap();
+    let control_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    let handler_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = "execution_service_worker";
+    let capacity = Capacity::default();
+    let store = Store::initialize(pool, schema, capacity.clone())
+        .await
+        .unwrap();
+    let runtime = PgStore::connect(handler_pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let control = PgStore::connect(control_pool, schema, capacity)
+        .await
+        .unwrap();
+    let account = runtime
+        .create_account("tenant", Amount::new(1000, 1000), None)
+        .await
+        .unwrap();
+    let service = Service::new(store, FixturePolicy { account });
+    let app = service.clone().http();
+    let (mut client, server) = start_grpc(service).await;
+    let request = submission("worker", "first");
+    let run: RunRef = json(http_submit(&app, &request).await).await;
+    assert_eq!(
+        client
+            .submit(grpc(request, "primary"))
+            .await
+            .unwrap()
+            .into_inner(),
+        run
+    );
+    let path = format!("/v1/runs/{}", run.run_id);
+
+    let mut events = client
+        .watch(grpc(
+            WatchRequest {
+                run_id: run.run_id.clone(),
+                after_sequence: 1,
+            },
+            "primary",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let response = http_request(
+        &app,
+        Method::GET,
+        &format!("{path}/events"),
+        "primary",
+        Some(1),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut sse = response.into_body().into_data_stream();
+
+    let clock = TestClock::default();
+    clock.set(
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap(),
+    );
+    let handler = FixtureWorker(runtrell::Runtime {
+        store: Arc::new(runtime),
+        model: FakeModel::scripted(vec![FakeModel::decision(
+            serde_json::json!({"decision": "keep"}),
+        )]),
+        tools: vec![],
+        policy: FakePolicy::default(),
+        clock: clock.clone(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    });
+    // The dispatch pool must be able to acquire ownership even while the
+    // handler has no SQL connections available.
+    let mut saturated_handler = Some((
+        handler_pool.acquire().await.unwrap(),
+        handler_pool.acquire().await.unwrap(),
+    ));
+    assert!(handler_pool.try_acquire().is_none());
+    let (stop, shutdown) = watch::channel(false);
+    let worker = tokio::spawn(async move {
+        run_worker(
+            control,
+            "fixture-worker",
+            WorkerLimits {
+                runs: NonZeroUsize::MIN,
+                memory_stages: NonZeroUsize::MIN,
+                poll: Duration::from_millis(10),
+                lease_ms: 10_000,
+                drain: Duration::from_secs(5),
+            },
+            Arc::new(clock),
+            Arc::new(handler),
+            &Notify::new(),
+            shutdown,
+        )
+        .await
+    });
+
+    timeout(Duration::from_secs(15), async {
+        let mut previous = 1;
+        loop {
+            let event = events.message().await.unwrap().unwrap();
+            let frame = sse.next().await.unwrap().unwrap();
+            let frame = std::str::from_utf8(&frame).unwrap();
+            let payload = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            assert_eq!(serde_json::from_str::<RunEvent>(payload).unwrap(), event);
+            assert_eq!(event.sequence, previous + 1);
+            previous = event.sequence;
+            let phase = event.status.unwrap().phase;
+            if phase == Phase::Running as i32 {
+                drop(saturated_handler.take());
+            }
+            if phase == Phase::Succeeded as i32 {
+                assert!(saturated_handler.is_none());
+                break;
+            }
+        }
+    })
+    .await
+    .expect("worker should complete the admitted Run");
+    stop.send(true).unwrap();
+    timeout(Duration::from_secs(10), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let status = client
+        .get_status(grpc(run.clone(), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(status.phase, Phase::Succeeded as i32);
+    assert_eq!(
+        status,
+        json::<RunStatus>(
+            http_request(&app, Method::GET, &path, "primary", None, Body::empty()).await
+        )
+        .await
+    );
+    let result = client
+        .get_result(grpc(run.clone(), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(result.completion_id, format!("completion:{}", run.run_id));
+    assert_eq!(result.artifacts.len(), 1);
+    assert_eq!(
+        result,
+        json::<RunResult>(
+            http_request(
+                &app,
+                Method::GET,
+                &format!("{path}/result"),
+                "primary",
+                None,
+                Body::empty()
+            )
+            .await
+        )
+        .await
+    );
+    server.abort();
+}

@@ -5,6 +5,7 @@ use runtrell_postgres::PgStore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) struct Admission {
     pub specification_digest: String,
@@ -103,7 +104,14 @@ impl Store {
         spec.principal.clone_from(&caller.principal);
         // The underlying embedded store scopes its own key without request source.
         spec.request_key = format!("execution-service:{:x}", Sha256::digest(scope.as_bytes()));
-        let handle = self.runtime.start_in(&mut transaction, spec).await?;
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Kind::Unavailable)?;
+        let now_ms = u64::try_from(elapsed.as_millis()).map_err(|_| Kind::Unavailable)?;
+        let handle = self
+            .runtime
+            .start_service_in(&mut transaction, spec, &caller.request_source, now_ms)
+            .await?;
         sqlx::query(&format!(
             "INSERT INTO {schema}.service_admissions
              (tenant, principal, request_source, idempotency_key, specification_digest, input_revision, run_id)

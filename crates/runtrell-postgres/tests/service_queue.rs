@@ -74,6 +74,8 @@ use tokio::sync::{Notify, mpsc, watch};
 
 struct StopHandler {
     started: mpsc::UnboundedSender<RunHandle>,
+    entered_memory_stage: mpsc::UnboundedSender<RunHandle>,
+    release_memory_stage: Arc<Semaphore>,
 }
 
 impl RunHandler for StopHandler {
@@ -83,11 +85,11 @@ impl RunHandler for StopHandler {
         resources: WorkerResources,
         mut stop: watch::Receiver<bool>,
     ) -> Result<WorkerYield> {
-        // Both Runs can advance independently, while a memory-heavy stage has
-        // a separate process-wide allowance.
+        self.started.send(claim.run.clone()).unwrap();
         {
             let _permit = resources.memory_stage().await;
-            self.started.send(claim.run).unwrap();
+            self.entered_memory_stage.send(claim.run).unwrap();
+            self.release_memory_stage.acquire().await.unwrap().forget();
         }
         while !*stop.borrow_and_update() {
             if stop.changed().await.is_err() {
@@ -135,6 +137,13 @@ async fn one_worker_advances_two_runs_and_drains_without_claiming_a_third() {
     tx.commit().await.unwrap();
 
     let (started, mut observed) = mpsc::unbounded_channel();
+    let (entered_memory_stage, mut memory_stage) = mpsc::unbounded_channel();
+    let release_memory_stage = Arc::new(Semaphore::new(0));
+    let handler = Arc::new(StopHandler {
+        started,
+        entered_memory_stage,
+        release_memory_stage: release_memory_stage.clone(),
+    });
     let (stop, shutdown) = watch::channel(false);
     let clock = Arc::new(TestClock::default());
     clock.set(1);
@@ -151,7 +160,7 @@ async fn one_worker_advances_two_runs_and_drains_without_claiming_a_third() {
                 drain: Duration::from_secs(15),
             },
             clock,
-            Arc::new(StopHandler { started }),
+            handler,
             &Notify::new(),
             shutdown,
         )
@@ -167,6 +176,23 @@ async fn one_worker_advances_two_runs_and_drains_without_claiming_a_third() {
     .unwrap();
     assert!(seen.contains(&admitted[0]));
     assert!(seen.contains(&admitted[1]));
+    let first = tokio::time::timeout(Duration::from_secs(5), memory_stage.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), memory_stage.recv())
+            .await
+            .is_err()
+    );
+    release_memory_stage.add_permits(1);
+    let second = tokio::time::timeout(Duration::from_secs(5), memory_stage.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(first, second);
+    assert!(seen.contains(&first) && seen.contains(&second));
+    release_memory_stage.add_permits(1);
     let metrics = store.service_metrics(1).await.unwrap();
     assert_eq!(
         (metrics.active, metrics.eligible, metrics.run_slots),
@@ -297,6 +323,79 @@ async fn cancellation_racing_claim_closes_new_work() {
     assert_eq!(store.slot_count(OperationKind::Run).await.unwrap(), 0);
     store.cancel(&run, "repeat").await.unwrap();
     assert_eq!(store.get(&run).await.unwrap().state, terminal.state);
+}
+
+#[tokio::test]
+async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let schema = format!("service_dispatch_cancel_{}", uuid::Uuid::new_v4().simple());
+    let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let account = store
+        .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start_service_in(
+            &mut tx,
+            RunSpec::new("tenant", "key", account.clone(), "input"),
+            "source",
+            1,
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let claim = store.claim_next("worker", 2, 100).await.unwrap().unwrap();
+    let dispatch = DispatchRequest::new(
+        "effect",
+        OperationKind::Tool,
+        "fixture",
+        serde_json::json!({}),
+        Amount::new(10, 10),
+    );
+    let operation = store.begin(&claim, dispatch, 2).await.unwrap();
+    let (sent, canceled) = tokio::join!(
+        store.mark_sent(&claim, &operation.id, 3),
+        store.cancel(&run, "requested"),
+    );
+    canceled.unwrap();
+    let charged = match sent {
+        Ok(()) => {
+            let reconciled = ExternalResult::Applied {
+                physical_evidence: None,
+                output: serde_json::json!({"receipt": "fixture"}),
+                usage: Usage::measured(1, 1, 2),
+                external_id: Some("effect-1".into()),
+            };
+            for _ in 0..2 {
+                store
+                    .record(&claim, &operation.id, reconciled.clone(), 4)
+                    .await
+                    .unwrap();
+            }
+            Amount::new(2, 2)
+        }
+        Err(Error::Closed) => {
+            store.abort_unsent(&claim, &operation.id, 4).await.unwrap();
+            Amount::new(0, 0)
+        }
+        Err(error) => panic!("unexpected dispatch outcome: {error}"),
+    };
+    let settled = store.account(&account).await.unwrap();
+    assert_eq!(settled.reserved, Amount::new(0, 0));
+    assert_eq!(settled.used, charged);
+    store.cancel(&run, "repeat").await.unwrap();
+    assert_eq!(
+        store.get(&run).await.unwrap().state,
+        RunState::Terminal(Terminal::Cancelled("requested".into()))
+    );
+    assert_eq!(
+        store.mark_sent(&claim, &operation.id, 5).await,
+        Err(Error::Closed)
+    );
 }
 
 use runtrell_testkit::{BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy};

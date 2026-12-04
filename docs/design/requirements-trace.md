@@ -174,7 +174,13 @@ The generated statuses above apply to the base requirements. The
 [execution service acceptance tests](execution-service.md#acceptance-tests) span admission, workers and deployment.
 The [admission conformance suite](../../crates/runtrell-service/tests/conformance.rs)
 exercises ES-03, ES-05 and ES-08 with disposable PostgreSQL, plus the admission
-side of ES-07. Worker and deployment acceptance remain separate.
+side of ES-07. The same suite drives an admitted Run through the worker and a
+scripted model, then compares status, result and ordered notifications across
+both transports. The [worker queue suite](../../crates/runtrell-postgres/tests/service_queue.rs)
+covers claims, fairness, concurrency, resource limits, cancellation, shutdown and recovery. The
+[OCI recovery test](../../crates/runtrell-postgres/tests/service_oci.rs)
+covers checkpoint takeover after a process dies. Deployment wake, scaling
+and host-specific isolation require deployment and host acceptance.
 
 | Catalog ID | Service acceptance |
 | --- | --- |

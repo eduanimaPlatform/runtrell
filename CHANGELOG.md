@@ -1,6 +1,19 @@
 # Changelog
 ## Unreleased
 
+## Unreleased
+
+- Add durable execution admission over gRPC and HTTP/JSON. Both endpoints use
+  one Protocol Buffers contract and share status, cancellation, result and event
+  handling. Resume gRPC streams and SSE with the same event sequence.
+- Dispatch accepted Runs through a PostgreSQL-backed worker with bounded
+  concurrency, tenant and source fairness, and generation-fenced recovery.
+  Extend `Capacity` with source and principal Run limits. Update struct
+  literals that enumerate every field.
+- PostgreSQL storage now uses schema version 8. Provision a fresh schema when
+  upgrading from version 7. Initialize service admission before starting API
+  replicas or workers.
+
 ## 0.12.0
 
 - Publish driver lifecycle observations with store-backed reconstruction.
