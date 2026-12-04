@@ -329,3 +329,16 @@ The new fixtures above require a CI run of their own revision.
 | REC-05 | Linux execution backend and supervisor | `linux_cancel_descendants_and_recover_without_registry`, `linux_stop_unconfirmed_is_durable_and_recoverable` | Linux default and Python passed. |
 | REC-06 | Linux execution acquisition and recovery | `linux_acquisition_crash_after_cgroup`, `linux_acquisition_crash_after_mount`, `linux_acquisition_crash_before_identity_record` | Linux default and Python passed and all execution groups were reclaimed. |
 | SBX-07 | Linux execution backend, macOS Seatbelt and execution tool | `linux_cancel_descendants_and_recover_without_registry`, `linux_execution_tool_saves_and_reclaims`, `macos_execution_tool_saves_and_reclaims` | Linux default, Linux Python and macOS passed their respective cases. |
+
+## Standard protocol interoperability
+
+The Linux contracts job exercises the initial public protocol surfaces against
+pinned upstream SDKs. The catalog IDs identify the parts of each requirement
+that these tests exercise.
+
+| Protocol | Requirement | Test | Result |
+| --- | --- | --- | --- |
+| ACP v1 agent | RUN-01, TOOL-05 | [`acp_v1_official_sdk_completes_approved_prompt`](../../crates/runtrell-testkit/tests/standard_protocols.rs) | Linux passed. The SDK client opened a session, authorized one tool call, and received the final text. |
+| MCP 2026-07-28 stdio client | TOOL-02, TOOL-05, TOOL-06 | [`official_mcp_peer_dispatches_one_approved_stdio_call`](../../crates/runtrell-testkit/tests/standard_protocols.rs) | Linux passed. The SDK server advertised the dated revision and supplied a tool that was discovered and called once after approval. |
+| A2A 1.0 text server | RUN-01, A24, SEC-01 | [`a2a_v1_python_sdk_reads_text_results_over_jsonrpc_and_sse`](../../crates/runtrell-testkit/tests/a2a_sdk.rs) | Linux passed. The SDK discovered the Agent Card, submitted a text task, received its outcome over SSE, and retrieved its result with GetTask. |
+| Read-only DAP launch | RUN-01, SEC-02 | [`dap_microsoft_debug_client_read_only_launch`](../../tools/protocol-interop/dap/launch.cjs) | Linux passed. The SDK drove stdio launch, observed configuration before launch acknowledgement, read stop-scoped data, and continued to termination. |

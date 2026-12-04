@@ -316,7 +316,7 @@ impl<S: RunStore + 'static> Session<S> {
     ) -> io::Result<()> {
         let mut spec = Some(spec);
         let mut initialized = false;
-        let mut launched = false;
+        let mut pending_launch = None;
         let mut updates = self.control.changes.subscribe();
         let mut watchdog = tokio::time::interval(Duration::from_millis(250));
         let mut terminated = false;
@@ -348,27 +348,36 @@ impl<S: RunStore + 'static> Session<S> {
             let Some(message) = message else {
                 return Ok(());
             };
-            if message["type"] != "request" || message["seq"].as_u64().is_none() {
+            if message["type"] != "request" {
                 return Err(io::ErrorKind::InvalidData.into());
             }
+            let seq = message["seq"].as_u64().ok_or(io::ErrorKind::InvalidData)?;
             let command = message["command"]
                 .as_str()
                 .ok_or(io::ErrorKind::InvalidData)?;
             let args = &message["arguments"];
+            if command == "launch"
+                && initialized
+                && pending_launch.is_none()
+                && spec.is_some()
+                && args["noDebug"] != true
+            {
+                pending_launch = Some(seq);
+                output.event("initialized", json!({})).await?;
+                continue;
+            }
             let body = match command {
                 "initialize" if !initialized => {
                     initialized = true;
                     Some(json!({"supportsConfigurationDoneRequest":true}))
                 }
-                "launch" if initialized && !launched && args["noDebug"] != true => {
-                    launched = true;
-                    Some(json!({}))
-                }
-                "configurationDone" if launched && spec.is_some() => {
+                "configurationDone" if pending_launch.is_some() => {
                     self.run = Some(self.store.start(spec.take().unwrap()).await.map_err(io::Error::other)?);
                     Some(json!({}))
                 }
-                "setExceptionBreakpoints" if launched => Some(json!({"breakpoints":[]})),
+                "setExceptionBreakpoints" if pending_launch.is_some() || spec.is_none() => {
+                    Some(json!({"breakpoints":[]}))
+                }
                 "threads" if self.run.is_some() => Some(json!({"threads":[{"id":1,"name":"Run"}]})),
                 "stackTrace" if args["threadId"] == 1 => self.control.inspect(|stop| {
                     json!({"stackFrames":[{"id":stop.generation,"name":stop.label,"line":0,"column":0}],"totalFrames":1})
@@ -391,7 +400,7 @@ impl<S: RunStore + 'static> Session<S> {
                 }
                 _ => None,
             };
-            let mut response = json!({"type":"response","request_seq":message["seq"],"command":command,"success":body.is_some()});
+            let mut response = json!({"type":"response","request_seq":seq,"command":command,"success":body.is_some()});
             if let Some(body) = body {
                 response["body"] = body;
             } else {
@@ -400,7 +409,17 @@ impl<S: RunStore + 'static> Session<S> {
             let success = response["success"] == true;
             output.send(response).await?;
             match command {
-                "launch" if success => output.event("initialized", json!({})).await?,
+                "configurationDone" if success => {
+                    // The launch completes only after the configuration response.
+                    output
+                        .send(json!({
+                            "type": "response",
+                            "request_seq": pending_launch.take().unwrap(),
+                            "command": "launch",
+                            "success": true,
+                        }))
+                        .await?;
+                }
                 "disconnect" => return Ok(()),
                 _ => {}
             }
