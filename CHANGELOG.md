@@ -1,7 +1,6 @@
 # Changelog
-## Unreleased
 
-## Unreleased
+## 0.13.0-rc.1
 
 - Add durable execution admission over gRPC and HTTP/JSON. Both endpoints use
   one Protocol Buffers contract and share status, cancellation, result and event
