@@ -398,7 +398,7 @@ async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
     );
 }
 
-use runtrell_testkit::{BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy};
+use runtrell_testkit::{BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel};
 use tokio::sync::Semaphore;
 
 struct GatedModel {
@@ -431,12 +431,28 @@ impl ModelPort for GatedModel {
     }
 }
 
+struct WorkerQuotaPolicy;
+
+impl Policy for WorkerQuotaPolicy {
+    fn authorize(&self, _run: &RunRecord, _target: &str, _permission: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn provider_quota_group(
+        &self,
+        _run: &RunRecord,
+        _request: &DispatchRequest,
+    ) -> Result<Option<String>> {
+        Ok(Some("shared".into()))
+    }
+}
+
 struct DriverHandler(
     Runtime<
         PgStore,
         GatedModel,
         BusinessTool,
-        FakePolicy,
+        WorkerQuotaPolicy,
         TestClock,
         DecisionValidator,
         DecisionFinalizer,
@@ -472,7 +488,9 @@ async fn one_worker_reaches_two_fake_model_calls_before_either_returns() {
         .await
         .unwrap();
     let schema = format!("worker_models_{}", uuid::Uuid::new_v4().simple());
-    let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
+    let mut capacity = Capacity::default();
+    capacity.provider_quota.insert("shared".into(), 2);
+    let store = PgStore::initialize(pool.clone(), &schema, capacity.clone())
         .await
         .unwrap();
     let handler_store = PgStore::connect(
@@ -482,7 +500,7 @@ async fn one_worker_reaches_two_fake_model_calls_before_either_returns() {
             .await
             .unwrap(),
         &schema,
-        Capacity::default(),
+        capacity,
     )
     .await
     .unwrap();
@@ -523,7 +541,7 @@ async fn one_worker_reaches_two_fake_model_calls_before_either_returns() {
             gate: Semaphore::new(0),
         },
         tools: vec![],
-        policy: FakePolicy::default(),
+        policy: WorkerQuotaPolicy,
         clock: clock.clone(),
         validator: Arc::new(DecisionValidator::default()),
         finalizer: Arc::new(DecisionFinalizer),
@@ -551,6 +569,13 @@ async fn one_worker_reaches_two_fake_model_calls_before_either_returns() {
             .await
         })
     };
+    let image_slot = SlotRequest {
+        key: "external-image".into(),
+        tenant: "other-tenant".into(),
+        run: "image-run".into(),
+        kind: OperationKind::Tool,
+        provider_quota_group: Some("shared".into()),
+    };
     tokio::time::timeout(Duration::from_secs(15), async {
         let first = observed.recv().await.unwrap();
         let second = observed.recv().await.unwrap();
@@ -558,6 +583,10 @@ async fn one_worker_reaches_two_fake_model_calls_before_either_returns() {
         assert!(runs.contains(&first) && runs.contains(&second));
         assert_eq!(store.slot_count(OperationKind::Model).await.unwrap(), 2);
         assert!(fake.requests.lock().unwrap().is_empty());
+        assert_eq!(
+            store.acquire(image_slot.clone()).await,
+            Err(Error::Backpressure)
+        );
         handler.0.model.gate.add_permits(2);
         while store.slot_count(OperationKind::Run).await.unwrap() > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -568,6 +597,8 @@ async fn one_worker_reaches_two_fake_model_calls_before_either_returns() {
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(fake.requests.lock().unwrap().len(), 2);
+    store.acquire(image_slot.clone()).await.unwrap();
+    store.release_slot(&image_slot.key).await.unwrap();
     for run in runs {
         let record = store.get(&run).await.unwrap();
         assert_eq!(record.completion.unwrap(), format!("completion:{}", run.id));

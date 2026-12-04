@@ -129,6 +129,14 @@ impl<P: Policy> Policy for AcpPolicy<P> {
         self.inner.authorize(run, target, permission)
     }
 
+    fn provider_quota_group(
+        &self,
+        run: &RunRecord,
+        request: &crate::DispatchRequest,
+    ) -> Result<Option<String>> {
+        self.inner.provider_quota_group(run, request)
+    }
+
     fn observations(&self) -> Option<&ObservationStream> {
         Some(&self.context.observations)
     }

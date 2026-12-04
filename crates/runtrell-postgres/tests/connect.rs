@@ -316,7 +316,7 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         ))
         .await;
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 7"
+            "UPDATE \"{schema}\".schema_config SET version = 8"
         ))
         .await;
         let versioned = env.snapshot().await;
@@ -328,7 +328,23 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         );
         assert_eq!(env.snapshot().await, versioned);
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 8"
+            "ALTER TABLE \"{schema}\".runs DROP COLUMN service_root CASCADE"
+        ))
+        .await;
+        let old_schema = env.snapshot().await;
+        assert_eq!(
+            PgStore::initialize(env.admin.clone(), &schema, capacity(7))
+                .await
+                .err(),
+            Some(Error::Unsupported("postgres schema".into()))
+        );
+        assert_eq!(env.snapshot().await, old_schema);
+        env.sql(&format!(
+            "ALTER TABLE \"{schema}\".runs ADD COLUMN service_root boolean NOT NULL DEFAULT false"
+        ))
+        .await;
+        env.sql(&format!(
+            "UPDATE \"{schema}\".schema_config SET version = 9"
         ))
         .await;
 

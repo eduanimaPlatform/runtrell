@@ -422,6 +422,9 @@ impl<
                 request.recovery_proof = op.request.recovery_proof.clone();
                 request.recovery_until = op.request.recovery_until;
             }
+            if request.provider_quota_group.is_none() {
+                request.provider_quota_group = op.request.provider_quota_group.clone();
+            }
             if op.request != request {
                 return Err(Error::Conflict);
             }
@@ -434,11 +437,26 @@ impl<
                 let previous = bx(|| self.store.operation(&c.run, &request.key))
                     .await?
                     .ok_or(Error::Conflict)?;
+                if request.provider_quota_group.is_some()
+                    && request.provider_quota_group != previous.request.provider_quota_group
+                {
+                    return Err(Error::Conflict);
+                }
+                request.provider_quota_group = previous.request.provider_quota_group;
                 request.recovery_until =
                     match (previous.request.recovery_until, request.recovery_until) {
                         (Some(old), Some(new)) => Some(old.min(new)),
                         (old, new) => old.or(new),
                     };
+            } else if let Some(group) = self.policy.provider_quota_group(&r, &request)? {
+                if request
+                    .provider_quota_group
+                    .as_ref()
+                    .is_some_and(|pinned| pinned != &group)
+                {
+                    return Err(Error::Conflict);
+                }
+                request.provider_quota_group = Some(group);
             }
             let preparation = PreparationContext {
                 claim: c.clone(),
@@ -877,6 +895,7 @@ impl<
         let slot_key = format!("active:{}:{}", c.run.tenant, c.run.id);
         bx(|| {
             self.store.acquire(SlotRequest {
+                provider_quota_group: None,
                 key: slot_key.clone(),
                 tenant: c.run.tenant.clone(),
                 run: c.run.id.clone(),

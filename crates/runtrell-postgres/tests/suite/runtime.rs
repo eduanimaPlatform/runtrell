@@ -641,6 +641,7 @@ fn shared_slots_enforce_kind_tenant_and_run_independently() {
             tenant: tenant.into(),
             run: "r".into(),
             kind,
+            provider_quota_group: None,
         };
         s.acquire(slot("a", "a", OperationKind::Tool))
             .await

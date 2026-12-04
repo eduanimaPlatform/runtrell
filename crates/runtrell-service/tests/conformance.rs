@@ -75,11 +75,24 @@ impl Policy for FixturePolicy {
         })
     }
 
-    async fn resolve(&self, caller: &Caller, reference: &str) -> Result<Resolved, Failure> {
-        if caller.tenant != "tenant" || !matches!(reference, "first" | "changed") {
+    async fn resolve(
+        &self,
+        caller: &Caller,
+        reference: &str,
+        idempotency_key: &str,
+    ) -> Result<Resolved, Failure> {
+        if idempotency_key == "disallowed-wire-key" {
             return Err(Kind::Denied.into());
         }
-        let mut spec = RunSpec::new(&caller.tenant, "", self.account.clone(), reference);
+        if caller.tenant != "tenant" || !matches!(reference, "first" | "changed" | "a2a-prefixed") {
+            return Err(Kind::Denied.into());
+        }
+        let request_key = if reference == "a2a-prefixed" {
+            "a2a:1.0:business-key"
+        } else {
+            "business-key"
+        };
+        let mut spec = RunSpec::new(&caller.tenant, request_key, self.account.clone(), reference);
         spec.principal.clone_from(&caller.principal);
         Ok(Resolved {
             digest: format!("digest-{reference}"),
@@ -107,6 +120,43 @@ impl Policy for FixturePolicy {
             .into_iter()
             .collect())
     }
+}
+
+impl runtrell::a2a::Host for FixturePolicy {
+    async fn authenticate(&self, bearer: &str) -> Option<runtrell::a2a::Identity> {
+        (bearer == "primary").then(|| runtrell::a2a::Identity {
+            tenant: "tenant".into(),
+            principal: "principal".into(),
+        })
+    }
+
+    fn configure(
+        &self,
+        _: &runtrell::a2a::Identity,
+        _: &str,
+        _: &str,
+    ) -> runtrell::Result<RunSpec> {
+        Err(runtrell::Error::PermissionDenied)
+    }
+}
+
+async fn a2a_lookup(app: &Router, run_id: &str) -> serde_json::Value {
+    let request = http::Request::builder()
+        .method(Method::POST)
+        .uri("/a2a")
+        .header("authorization", "Bearer primary")
+        .header("a2a-version", "1.0")
+        .body(Body::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "GetTask",
+                "params": {"id": run_id}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    json(app.clone().oneshot(request).await.unwrap()).await
 }
 
 fn submission(key: &str, reference: &str) -> SubmitRequest {
@@ -308,6 +358,19 @@ async fn durable_dual_transport_conformance() {
     assert_eq!(committed, run.run_id);
     assert_eq!(runtime.queue_len().await.unwrap(), 1);
 
+    let denied = submission("disallowed-wire-key", "first");
+    assert_error(
+        client
+            .submit(grpc(denied.clone(), "primary"))
+            .await
+            .unwrap_err(),
+        http_submit(&app, &denied).await,
+        Code::PermissionDenied,
+        StatusCode::FORBIDDEN,
+        "access_denied",
+    )
+    .await;
+
     let conflict = submission("key", "changed");
     assert_error(
         client
@@ -424,6 +487,10 @@ async fn durable_dual_transport_conformance() {
         tenant: "tenant".into(),
         id: run.run_id.clone(),
     };
+    assert_eq!(
+        runtime.get(&handle).await.unwrap().spec.request_key,
+        "business-key"
+    );
     let claim = runtime
         .claim(&handle, "fixture-worker", 1, 10_000)
         .await
@@ -567,6 +634,11 @@ async fn durable_dual_transport_conformance() {
         tenant: "tenant".into(),
         id: next.run_id.clone(),
     };
+    assert_ne!(next_handle, handle);
+    assert_eq!(
+        runtime.get(&next_handle).await.unwrap().spec.request_key,
+        "business-key"
+    );
     let claim = runtime
         .claim(&next_handle, "fixture-worker", 3, 10_000)
         .await
@@ -717,6 +789,10 @@ impl runtrell_postgres::RunHandler for FixtureWorker {
         _resources: runtrell_postgres::WorkerResources,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> runtrell::Result<runtrell_postgres::WorkerYield> {
+        assert_eq!(
+            self.0.store.get(&claim.run).await?.spec.request_key,
+            "business-key"
+        );
         self.0.drive_claimed(&claim, &|| *stop.borrow()).await?;
         Ok(runtrell_postgres::WorkerYield {
             reason: "completed".into(),
@@ -918,6 +994,103 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
             .await
         )
         .await
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn business_key_is_independent_of_service_receipts_and_embedded_admission() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
+        .expect("use the disposable PostgreSQL test runner");
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let schema = "execution_service_business_key";
+    let capacity = Capacity::default();
+    let store = Store::initialize(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let runtime = PgStore::connect(pool, schema, capacity).await.unwrap();
+    let account = runtime
+        .create_account("tenant", Amount::default(), None)
+        .await
+        .unwrap();
+    let policy = FixturePolicy { account };
+    let (mut client, server) = start_grpc(Service::new(store, policy.clone())).await;
+    let submission = submission("scoped-receipt", "a2a-prefixed");
+    let first = client
+        .submit(grpc(submission.clone(), "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    let handle = RunHandle {
+        tenant: "tenant".into(),
+        id: first.run_id.clone(),
+    };
+    let spec = runtime.get(&handle).await.unwrap().spec;
+    assert_eq!(spec.request_key, "a2a:1.0:business-key");
+    assert_eq!(runtime.find_request(&spec).await.unwrap(), None);
+
+    let embedded_spec = RunSpec::new(
+        "tenant",
+        "a2a:1.0:business-key",
+        policy.account.clone(),
+        "a2a-prefixed",
+    );
+    let embedded_spec = RunSpec {
+        principal: "principal".into(),
+        ..embedded_spec
+    };
+    let embedded = runtime.start(embedded_spec.clone()).await.unwrap();
+    assert_ne!(embedded, handle);
+    assert_eq!(
+        runtime.start(embedded_spec.clone()).await.unwrap(),
+        embedded
+    );
+    assert_eq!(
+        runtime.find_request(&embedded_spec).await.unwrap(),
+        Some(embedded.clone())
+    );
+
+    let other_source = client
+        .submit(grpc(submission.clone(), "other-source"))
+        .await
+        .unwrap()
+        .into_inner();
+    let other_handle = RunHandle {
+        tenant: "tenant".into(),
+        id: other_source.run_id.clone(),
+    };
+    assert_ne!(other_handle, handle);
+    assert_ne!(other_handle, embedded);
+    assert_eq!(
+        runtime.get(&other_handle).await.unwrap().spec.request_key,
+        "a2a:1.0:business-key"
+    );
+    assert_eq!(
+        client
+            .submit(grpc(submission, "primary"))
+            .await
+            .unwrap()
+            .into_inner(),
+        first
+    );
+
+    let a2a = runtrell::a2a::router(
+        std::sync::Arc::new(runtime.clone()),
+        policy,
+        std::sync::Arc::new(runtrell::ObservationStream::new(8)),
+        "https://example.com/a2a",
+    );
+    assert_eq!(a2a_lookup(&a2a, &handle.id).await["error"]["code"], -32001);
+    assert_eq!(
+        a2a_lookup(&a2a, &embedded.id).await["result"]["id"],
+        embedded.id
+    );
+
+    // Updating a service root also has to remain independent of the embedded key.
+    runtime.cancel(&handle, "fixture").await.unwrap();
+    assert_eq!(
+        runtime.find_request(&embedded_spec).await.unwrap(),
+        Some(embedded)
     );
     server.abort();
 }

@@ -304,7 +304,16 @@ fn acquire(s: &mut Ledger, cap: &Capacity, req: SlotRequest) -> Result<()> {
         .values()
         .filter(|r| r.kind == req.kind && r.tenant == req.tenant && r.run == req.run)
         .count();
-    if global >= *cap.global.get(&req.kind).unwrap_or(&0)
+    let quota_full = req.provider_quota_group.as_ref().is_some_and(|group| {
+        let limit = cap.provider_quota.get(group).copied().unwrap_or(0);
+        s.slots
+            .values()
+            .filter(|slot| slot.provider_quota_group.as_ref() == Some(group))
+            .count()
+            >= limit
+    });
+    if quota_full
+        || global >= *cap.global.get(&req.kind).unwrap_or(&0)
         || tenant >= *cap.tenant.get(&req.kind).unwrap_or(&0)
         || run >= *cap.run.get(&req.kind).unwrap_or(&0)
     {
@@ -530,6 +539,7 @@ fn admit_child(
         s,
         capacity,
         SlotRequest {
+            provider_quota_group: None,
             key: id.clone(),
             tenant: c.run.tenant.clone(),
             run: c.run.id.clone(),
@@ -736,6 +746,7 @@ impl RunStore for MemoryStore {
                 s,
                 &self.capacity,
                 SlotRequest {
+                    provider_quota_group: None,
                     key: format!("active:{}:{}", h.tenant, h.id),
                     tenant: h.tenant.clone(),
                     run: h.id.clone(),
@@ -1299,6 +1310,7 @@ impl OperationStore for MemoryStore {
                 ) || previous.request.target != request.target
                     || previous.request.version != request.version
                     || previous.request.account_binding != request.account_binding
+                    || previous.request.provider_quota_group != request.provider_quota_group
                 {
                     return Err(Error::Conflict);
                 }
@@ -1313,6 +1325,7 @@ impl OperationStore for MemoryStore {
                 s,
                 &self.capacity,
                 SlotRequest {
+                    provider_quota_group: request.provider_quota_group.clone(),
                     key: id.clone(),
                     tenant: c.run.tenant.clone(),
                     run: c.run.id.clone(),

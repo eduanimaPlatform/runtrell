@@ -210,6 +210,7 @@ pub async fn capacity_wait_default_is_sixty_seconds_in_ms<S: ControlStore>(store
     // Another Run's Model call holds the only permit.
     store
         .acquire(SlotRequest {
+            provider_quota_group: None,
             key: "hog".into(),
             tenant: "other".into(),
             run: "other".into(),
