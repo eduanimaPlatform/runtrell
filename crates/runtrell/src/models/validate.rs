@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::pricing::*;
 use super::*;
-use chrono::{Datelike, NaiveDate, Timelike};
+use jiff::{
+    Timestamp,
+    civil::Date,
+    tz::{TimeZone, TimeZoneDatabase},
+};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -66,22 +70,37 @@ impl<'de> Deserialize<'de> for UniqueJson {
     }
 }
 
+// Pricing rules must use the same timezone data on every host.
+static BILLING_TIME_ZONES: LazyLock<TimeZoneDatabase> = LazyLock::new(TimeZoneDatabase::bundled);
+
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) struct BillingZone(TimeZone);
+
+impl TryFrom<String> for BillingZone {
+    type Error = jiff::Error;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        BILLING_TIME_ZONES.get(&name).map(Self)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct TimeWindow {
-    pub zone: chrono_tz::Tz,
+    pub zone: BillingZone,
     pub clock: String,
     pub default_band: String,
     pub weekly: Vec<Weekly>,
     #[serde(default)]
     pub date_overrides: Map<String>,
     pub calendar_coverage: Option<Coverage>,
-    pub calendar_zone: Option<chrono_tz::Tz>,
+    pub calendar_zone: Option<BillingZone>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Coverage {
-    pub from: NaiveDate,
-    pub until: NaiveDate,
+    pub from: Date,
+    pub until: Date,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,9 +120,9 @@ impl TimeWindow {
     }
 
     pub(crate) fn band_at(&self, milliseconds: i64) -> Option<&str> {
-        let utc = chrono::DateTime::from_timestamp_millis(milliseconds)?;
-        if let (Some(cal), Some(coverage)) = (self.calendar_zone, &self.calendar_coverage) {
-            let date = utc.with_timezone(&cal).date_naive();
+        let utc = Timestamp::from_millisecond(milliseconds).ok()?;
+        if let (Some(calendar), Some(coverage)) = (&self.calendar_zone, &self.calendar_coverage) {
+            let date = utc.to_zoned_datetime(calendar.0.clone()).date();
             if date < coverage.from || date >= coverage.until {
                 return None;
             }
@@ -111,10 +130,10 @@ impl TimeWindow {
                 return Some(band);
             }
         }
-        let local = utc.with_timezone(&self.zone);
+        let local = utc.to_zoned_datetime(self.zone.0.clone());
         let day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-            [local.weekday().num_days_from_monday() as usize];
-        let time = u64::from(local.num_seconds_from_midnight());
+            [local.weekday().to_monday_zero_offset() as usize];
+        let time = local.hour() as u64 * 3600 + local.minute() as u64 * 60 + local.second() as u64;
         Some(
             self.weekly
                 .iter()
@@ -134,7 +153,7 @@ impl TimeWindow {
                 id,
             )?;
             for date in self.date_overrides.keys() {
-                let date: NaiveDate = date.parse()?;
+                let date: Date = date.parse()?;
                 require(coverage.from <= date && date < coverage.until, id)?;
             }
         }
@@ -153,7 +172,7 @@ impl TimeWindow {
     }
 }
 
-fn evidence(value: &Value, today: NaiveDate) -> Validation {
+fn evidence(value: &Value, today: Date) -> Validation {
     let definitions = value["evidence"].as_object().ok_or("missing evidence")?;
     for (name, entry) in definitions {
         let url = Url::parse(entry["url"].as_str().ok_or("missing URL")?)?;
@@ -190,7 +209,7 @@ fn evidence(value: &Value, today: NaiveDate) -> Validation {
                 && entry["checked_on"]
                     .as_str()
                     .ok_or("missing date")?
-                    .parse::<NaiveDate>()?
+                    .parse::<Date>()?
                     <= today,
             format_args!("{name}: evidence must be dated, public official HTTPS"),
         )?;
@@ -605,10 +624,13 @@ pub(crate) fn cells(
     if let Some(first) = instants.first().copied() {
         instants.insert(first - 1);
         let dates = instants.into_iter().map(|ms| {
-            let time = chrono::DateTime::from_timestamp_millis(ms).expect("bounded effective date");
-            json!(time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            let time = Timestamp::from_millisecond(ms)?;
+            Ok(json!(format!("{time:.3}")))
         });
-        axes.insert("effective".into(), dates.collect());
+        axes.insert(
+            "effective".into(),
+            dates.collect::<Result<_, jiff::Error>>()?,
+        );
     }
     if axes.contains_key("time_band") {
         axes.insert(
@@ -1281,7 +1303,7 @@ fn validate(catalog: &Catalog) -> Validation {
             allowance
                 .zone
                 .as_ref()
-                .is_none_or(|z| z.parse::<chrono_tz::Tz>().is_ok()),
+                .is_none_or(|z| BILLING_TIME_ZONES.get(z).is_ok()),
             "invalid allowance zone",
         )?;
         require(

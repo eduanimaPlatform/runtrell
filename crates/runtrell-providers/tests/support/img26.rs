@@ -547,6 +547,7 @@ async fn managed_img26_estimates_and_settles_bounded_raster_requests() {
             run: run.clone(), session: None, credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
             attachment_resolver: None, retry_policy: RetryPolicy::default(), timeout_ms: 10000,
             context_cap: None, input_token_cap: None, max_output_tokens: None, reasoning: None,
+            prompt_cache_key: None,
         }).unwrap();
         provider.set_fixture_endpoint(url);
         let artifacts = DataStore::memory(StoragePolicy::default());

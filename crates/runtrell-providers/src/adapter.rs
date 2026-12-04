@@ -33,6 +33,7 @@ pub(crate) struct Managed {
     pub(crate) pricing: models::PricingSnapshot,
     credentials: CredentialResolver,
     reasoning: Option<String>,
+    prompt_cache_key: Option<String>,
 }
 
 impl std::fmt::Debug for Managed {
@@ -250,6 +251,7 @@ impl Adapter {
         model: models::ResolvedModel,
         credentials: CredentialResolver,
         reasoning: Option<String>,
+        prompt_cache_key: Option<String>,
     ) -> Result<Self> {
         Self::build(
             config,
@@ -259,6 +261,7 @@ impl Adapter {
                 model,
                 credentials,
                 reasoning,
+                prompt_cache_key,
             }),
         )
     }
@@ -493,12 +496,18 @@ impl Adapter {
                 if managed.model.background() {
                     body["background"] = json!(true);
                 }
-                let ttl = match managed.model.cache_retention_seconds() {
-                    Some(1800) => "30m",
-                    Some(43200) => "12h",
-                    _ => return Err(Error::ReservationDenied),
-                };
-                body["prompt_cache_options"] = json!({"mode":"implicit","ttl":ttl});
+                if let Some(key) = &managed.prompt_cache_key {
+                    let ttl = match managed.model.cache_retention_seconds() {
+                        Some(1800) => "30m",
+                        Some(43200) => "12h",
+                        _ => return Err(Error::ReservationDenied),
+                    };
+                    body["prompt_cache_key"] = json!(key);
+                    body["prompt_cache_options"] = json!({"mode":"implicit","ttl":ttl});
+                } else {
+                    // Explicit mode with no breakpoints prevents cache reads and writes.
+                    body["prompt_cache_options"] = json!({"mode":"explicit"});
+                }
                 if let Some(mode) = &managed.reasoning {
                     body["reasoning"] = json!({"effort":mode});
                 }

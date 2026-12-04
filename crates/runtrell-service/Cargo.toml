@@ -14,7 +14,6 @@ futures-core = "0.3"
 futures-util = "0.3"
 http = "1"
 pbjson = "0.9"
-pbjson-types = "0.9"
 prost = "0.14"
 runtrell = { path = "../runtrell", version = "0.13.0-rc.2" }
 runtrell-postgres = { path = "../runtrell-postgres", version = "0.13.0-rc.2" }

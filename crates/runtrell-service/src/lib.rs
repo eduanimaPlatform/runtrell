@@ -10,11 +10,14 @@ use runtrell::{Progress, RunRecord, RunSpec, RunState};
 use serde::Deserialize;
 use wire::*;
 
+mod retry_duration;
 mod store;
 mod transport;
 pub use store::Store;
 
 pub mod wire {
+    pub use crate::retry_duration::RetryDuration;
+
     tonic::include_proto!("runtrell.execution.v1");
     // pbjson 0.9 borrows the static field list in generated diagnostic formatting.
     #[allow(clippy::useless_borrows_in_formatting)]
@@ -140,7 +143,7 @@ impl Failure {
         };
         ErrorDetail {
             reason: reason.into(),
-            retry_after: retry.then_some(pbjson_types::Duration {
+            retry_after: retry.then_some(RetryDuration {
                 seconds: 1,
                 nanos: 0,
             }),

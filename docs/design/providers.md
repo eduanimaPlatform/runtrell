@@ -203,11 +203,26 @@ model; active continuation state and original history remain Run-bound.
 
 Usage preserves provider token totals, cache and reasoning subsets, model
 identity, and the measured cache-write TTL split. Each attempt saves the
-catalog revision, digest, route, rule and exact price basis. Responses sends
-Standard requests with an explicit cache TTL and applies the measured prompt
-band to the full attempt. Gemini output combines candidate and thinking
-counters. Missing price-sensitive counters or incompatible route evidence keep
-the reservation pending.
+catalog revision, digest, route, rule and exact price basis. Responses applies
+the measured prompt band to the full attempt. Gemini output combines candidate
+and thinking counters. Missing price-sensitive counters or incompatible route
+evidence keep the reservation pending.
+
+The host may set `Connection.prompt_cache_key` to an opaque ID for the
+authorization scope of a completion connection. Choose the ID from trusted
+authorization state. Use a stable ID within a scope and distinct IDs across
+scopes that may share a provider account. Use a nonempty ID without whitespace
+or control characters. Keep credentials and user data out of the ID. Bind
+the assignment to the host's Run configuration so retries, resumes and
+compaction preserve the scope.
+
+The bundled OpenAI Responses adapter sends a supplied ID as `prompt_cache_key`
+with implicit breakpoints and the catalog binding's cache TTL. With no ID it
+uses explicit mode without breakpoints, which prevents cache reads and writes.
+Omitting the key alone would leave OpenAI's implicit caching enabled. The key
+belongs to the host connection and cannot be set through request metadata.
+Other bundled adapters do not forward the key.
+[OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching).
 
 HTTP redirects and automatic retries are disabled. One invocation sends at most
 once. A connection establishment failure is a pre-send failure. Loss of the

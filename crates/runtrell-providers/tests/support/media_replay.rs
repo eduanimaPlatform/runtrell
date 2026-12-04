@@ -218,6 +218,7 @@ async fn run(scenario: Scenario, outputs: Vec<Vec<Value>>) -> RunResult {
             input_token_cap: Some(input_cap),
             max_output_tokens: Some(64),
             reasoning: None,
+            prompt_cache_key: None,
         },
     )
     .unwrap();
