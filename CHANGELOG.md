@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.13.0-rc.4 (candidate)
+## 0.13.0-rc.4
 
 - Submit now requires a bounded immutable specification body with a host-defined
   media type (**breaking execution service API**). Runtrell verifies the digest
