@@ -74,7 +74,7 @@ impl Store {
             &caller.request_source,
             idempotency_key,
         ))
-        .map_err(|_| Kind::Unavailable)?;
+        .map_err(|_| Kind::StorageFailure)?;
         // Serialize this key before testing capacity. Hash collisions merely
         // serialize otherwise independent submissions.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -101,8 +101,8 @@ impl Store {
         }
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| Kind::Unavailable)?;
-        let now_ms = u64::try_from(elapsed.as_millis()).map_err(|_| Kind::Unavailable)?;
+            .map_err(|_| Kind::StorageFailure)?;
+        let now_ms = u64::try_from(elapsed.as_millis()).map_err(|_| Kind::StorageFailure)?;
         let handle = self
             .runtime
             .start_service_in(
@@ -228,7 +228,7 @@ impl Store {
 
 fn status_from_row(row: &sqlx::postgres::PgRow) -> Result<RunStatus, Failure> {
     let value: Value = row.try_get("snapshot")?;
-    let snapshot: Snapshot = serde_json::from_value(value).map_err(|_| Kind::Unavailable)?;
+    let snapshot: Snapshot = serde_json::from_value(value).map_err(|_| Kind::StorageFailure)?;
     let mut status = snapshot.status(row.try_get("run_id")?);
     status.latest_sequence = row.try_get::<i64, _>("sequence")? as u64;
     Ok(status)

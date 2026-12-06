@@ -27,6 +27,7 @@ impl Failure {
             Kind::Pending | Kind::Cursor => Code::FailedPrecondition,
             Kind::Full => Code::ResourceExhausted,
             Kind::Unavailable => Code::Unavailable,
+            Kind::StorageFailure => Code::Internal,
         };
         let detail = self.detail();
         let mut status = Status::new(code, detail.reason.clone());
@@ -48,6 +49,7 @@ impl IntoResponse for Failure {
             Kind::Conflict | Kind::Pending | Kind::Cursor => StatusCode::CONFLICT,
             Kind::Full => StatusCode::TOO_MANY_REQUESTS,
             Kind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Kind::StorageFailure => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let detail = self.detail();
         let retry = detail.retry_after.is_some();
@@ -221,4 +223,63 @@ async fn watch<P: Policy>(
         }
     };
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn storage_failure_status_and_retry_hint_follow_error_class() {
+        for (failure, transient) in [
+            (Failure::from(sqlx::Error::PoolClosed), false),
+            (Failure::from(runtrell::Error::Storage), false),
+            (Failure::from(sqlx::Error::PoolTimedOut), true),
+            (Failure::from(runtrell::Error::TransientStorage), true),
+        ] {
+            let (grpc_code, http_status, reason) = if transient {
+                (
+                    Code::Unavailable,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "store_unavailable",
+                )
+            } else {
+                (
+                    Code::Internal,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_failure",
+                )
+            };
+            let grpc = failure.clone().grpc();
+            assert_eq!(grpc.code(), grpc_code);
+            let detail = ErrorDetail::decode(
+                grpc.metadata()
+                    .get_bin("runtrell-error-bin")
+                    .unwrap()
+                    .to_bytes()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(detail.reason, reason);
+            assert_eq!(
+                detail.retry_after,
+                transient.then_some(RetryDuration {
+                    seconds: 1,
+                    nanos: 0
+                })
+            );
+
+            let http = failure.into_response();
+            assert_eq!(http.status(), http_status);
+            assert_eq!(
+                http.headers().get(http::header::RETRY_AFTER),
+                transient.then_some(&http::HeaderValue::from_static("1"))
+            );
+            let body = axum::body::to_bytes(http.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<ErrorDetail>(&body).unwrap(),
+                detail
+            );
+        }
+    }
 }

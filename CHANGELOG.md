@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.0-rc.8
+
+- Retry transient worker claim and renewal failures. Bound renewal by the last
+  confirmed lease expiry, stop the handler at expiry, and return permanent
+  storage failures to the host.
+- Report permanent execution-service storage failures as gRPC `INTERNAL` and
+  HTTP 500 with reason `storage_failure`. Transient failures retain their retry hint.
+- Propagate permanent storage errors during standard image tool preparation.
+
 ## 0.13.0-rc.7
 
 - **Rust API:** PostgreSQL operations return `Error::TransientStorage` for

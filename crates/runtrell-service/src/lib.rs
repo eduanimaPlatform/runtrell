@@ -92,6 +92,8 @@ pub enum Kind {
     Cursor,
     Full,
     Unavailable,
+    /// Permanent storage failure. The transport does not attach a retry hint.
+    StorageFailure,
 }
 
 #[derive(Clone, Debug)]
@@ -106,8 +108,8 @@ impl From<Kind> for Failure {
 }
 
 impl From<sqlx::Error> for Failure {
-    fn from(_: sqlx::Error) -> Self {
-        Kind::Unavailable.into()
+    fn from(error: sqlx::Error) -> Self {
+        runtrell_postgres::storage_error("runtrell_service::sqlx", error).into()
     }
 }
 
@@ -121,6 +123,8 @@ impl From<runtrell::Error> for Failure {
             Error::Conflict => Kind::Conflict,
             Error::Backpressure => Kind::Full,
             Error::Closed | Error::Pending(_) => Kind::Pending,
+            Error::Storage => Kind::StorageFailure,
+            Error::TransientStorage => Kind::Unavailable,
             _ => Kind::Unavailable,
         }
         .into()
@@ -139,6 +143,7 @@ impl Failure {
             Kind::Cursor => ("cursor_out_of_range", false),
             Kind::Full => ("queue_full", true),
             Kind::Unavailable => ("store_unavailable", true),
+            Kind::StorageFailure => ("storage_failure", false),
         };
         ErrorDetail {
             reason: reason.into(),

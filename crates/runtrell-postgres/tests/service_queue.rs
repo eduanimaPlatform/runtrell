@@ -895,3 +895,178 @@ async fn child_progresses_when_parent_yields_the_only_run_slot() {
         parent
     );
 }
+
+type StartedClaim = (Claim, tokio::sync::oneshot::Receiver<()>);
+
+struct PendingHandler(mpsc::UnboundedSender<StartedClaim>);
+
+impl RunHandler for PendingHandler {
+    async fn advance(
+        &self,
+        claim: Claim,
+        _resources: WorkerResources,
+        _stop: watch::Receiver<bool>,
+    ) -> Result<WorkerYield> {
+        let (running, dropped) = tokio::sync::oneshot::channel();
+        self.0.send((claim, dropped)).unwrap();
+        std::future::pending::<()>().await;
+        drop(running);
+        unreachable!()
+    }
+}
+
+async fn worker_storage_fixture() -> (PgStore, sqlx::PgPool, PgStore) {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let schema = format!("worker_storage_{}", uuid::Uuid::new_v4().simple());
+    let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
+        .await
+        .unwrap();
+    let control_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(100))
+        .connect(&url)
+        .await
+        .unwrap();
+    let control = PgStore::connect(control_pool.clone(), &schema, Capacity::default())
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let account = store
+        .create_account_in(&mut tx, "t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    store
+        .start_service_in(&mut tx, RunSpec::new("t", "key", account, "input"), "s", 1)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (control, control_pool, store)
+}
+
+fn worker_with_pending_handler(
+    control: PgStore,
+    clock: TestClock,
+) -> (
+    tokio::task::JoinHandle<Result<()>>,
+    watch::Sender<bool>,
+    mpsc::UnboundedReceiver<StartedClaim>,
+) {
+    let (stop, shutdown) = watch::channel(false);
+    let (started, claims) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        run_worker(
+            control,
+            "worker",
+            WorkerLimits {
+                runs: NonZeroUsize::new(1).unwrap(),
+                memory_stages: NonZeroUsize::new(1).unwrap(),
+                poll: Duration::from_millis(20),
+                lease_ms: 300,
+                drain: Duration::from_secs(1),
+            },
+            Arc::new(clock),
+            Arc::new(PendingHandler(started)),
+            &Notify::new(),
+            shutdown,
+        )
+        .await
+    });
+    (task, stop, claims)
+}
+
+#[tokio::test]
+async fn worker_retries_transient_claim_and_renewal_until_confirmed_expiry() {
+    let (control, pool, store) = worker_storage_fixture().await;
+    let clock = TestClock::default();
+    clock.set(1);
+    let connection = pool.acquire().await.unwrap();
+    let (worker, stop, mut claims) = worker_with_pending_handler(control, clock.clone());
+    // Hold the only control connection past claim acquisition's timeout.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    drop(connection);
+    let (claim, mut dropped) = tokio::time::timeout(Duration::from_secs(3), claims.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let connection = pool.acquire().await.unwrap();
+    clock.set(150);
+    // With the clock fixed, renewal can retry even after the first pool timeout.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    drop(connection);
+    let renewed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let owner = store.get(&claim.run).await.unwrap().owner.unwrap();
+            if owner.lease_until > claim.lease_until {
+                break owner;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("renewal must recover without restarting the handler");
+    assert_eq!(renewed.generation, claim.generation);
+    assert!(matches!(
+        claims.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let connection = pool.acquire().await.unwrap();
+    // Let the next heartbeat wait on the held connection. Crossing the old
+    // expiry must leave the handler alive under its renewed lease.
+    tokio::time::sleep(Duration::from_millis(130)).await;
+    clock.set(claim.lease_until);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(matches!(
+        dropped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    clock.set(renewed.lease_until);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), dropped)
+            .await
+            .expect("expiry must drop the handler even while storage is unavailable")
+            .is_err()
+    );
+    let replacement = store
+        .claim_next("replacement", renewed.lease_until, 300)
+        .await
+        .unwrap()
+        .expect("expired ownership must be recoverable by a different worker");
+    assert!(replacement.generation > claim.generation);
+    stop.send(true).unwrap();
+    drop(connection);
+    tokio::time::timeout(Duration::from_secs(2), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn worker_stops_on_permanent_claim_and_renewal_errors() {
+    for close_after_claim in [false, true] {
+        let (control, pool, _store) = worker_storage_fixture().await;
+        let clock = TestClock::default();
+        clock.set(1);
+        if !close_after_claim {
+            pool.close().await;
+        }
+        let (worker, _stop, mut claims) = worker_with_pending_handler(control, clock);
+        if close_after_claim {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), claims.recv())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            pool.close().await;
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), worker)
+                .await
+                .expect("permanent storage failure must stop the worker")
+                .unwrap(),
+            Err(Error::Storage)
+        );
+    }
+}
