@@ -1364,7 +1364,10 @@ fn validate(catalog: &Catalog) -> Validation {
                 require(
                     !binding.background
                         || (profile.api_family == "openai_responses"
-                            && matches!(id.as_str(), "openai/gpt-6.1-terra" | "openai/gpt-6-luna")
+                            && matches!(
+                                id.as_str(),
+                                "openai/gpt-6.1-terra" | "openai/gpt-6-luna" | "openai/gpt-6.2-sol"
+                            )
                             && op.kind == OperationKind::Completion),
                     "binding has no registered background request and polling contract",
                 )?;

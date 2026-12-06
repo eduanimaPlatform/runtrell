@@ -273,13 +273,16 @@ does not charge a second time.
 ### OpenAI Responses execution mode
 
 The host chooses synchronous or managed background execution through the binding
-passed to `connect_model` for each connection. GPT-6 Luna and GPT-6.1 Terra
+passed to `connect_model` for each connection. GPT-6 Luna, GPT-6.1 Terra and GPT-6.2 Sol
 offer `standard-background` alongside their default synchronous Standard
 binding. For example, use
 `connect_model("openai/gpt-6-luna", Some("standard-background"), connection)`
-to select managed background execution. The background bindings support text
-and function calls with text results. Preflight rejects attachments and image
-input for these bindings.
+to select managed background execution. The background bindings support text,
+inline images from `ModelRequest.images`, and function calls with text results.
+Polling rechecks current image authorization and does not acquire image bytes
+or resend the request. Use synchronous Standard for `ModelRequest.attachments`.
+Background retrieval has no resolved document bytes or locators with which to
+redact echoes, and remote locators may expire while a request is queued.
 
 Synchronous execution receives the response on the original request. Background
 execution sends `background: true` and uses OpenAI's temporary storage for

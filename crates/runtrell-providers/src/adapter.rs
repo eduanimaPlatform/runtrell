@@ -364,7 +364,9 @@ impl Adapter {
         if *run != self.config.run {
             return Err(Error::PermissionDenied);
         }
-        if self.background() && (!request.images.is_empty() || !request.attachments.is_empty()) {
+        // Polling does not resolve documents, so it cannot redact their
+        // payloads or locators if the provider echoes them in the result.
+        if self.background() && !request.attachments.is_empty() {
             return Err(Error::Unsupported(
                 "attachments on background responses".into(),
             ));

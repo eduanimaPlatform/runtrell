@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.13.0-rc.6
+
+- Report `BudgetReached` (`budget_reached` in service status) when the
+  additional model attempt cannot be reserved. The original attempt remains
+  available for usage lookup and settlement.
+- Offer the OpenAI Responses `standard-background` binding for GPT-6.2 Sol
+  with the default completion window and Standard prices.
+- Support inline image inputs with OpenAI Responses background execution.
+  Attachment inputs still require a synchronous binding.
+
 ## 0.13.0-rc.5
 
 - Let hosts opt into one separately reserved recovery send through
