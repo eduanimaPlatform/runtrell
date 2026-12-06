@@ -1,0 +1,12 @@
+{
+  "release": "0.13.0-rc.7",
+  "postgres_schema": 9,
+  "crates": [
+    "runtrell",
+    "runtrell-postgres",
+    "runtrell-protocol",
+    "runtrell-providers",
+    "runtrell-service",
+    "runtrell-testkit"
+  ]
+}

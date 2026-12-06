@@ -74,7 +74,15 @@ isolation must handle serialization errors/retry their outer transaction. Receip
 lookup after a crash does not imply the outer transaction committed until the
 receipt is visible from an independent connection.
 
-Storage failure events are emitted at the PostgreSQL adapter boundary. Each event records a static operation identifier, a five-character SQLSTATE when available, an allowlisted failure class, and a generated correlation ID for that diagnostic event. The public `Error::Storage` result carries no diagnostic payload; hosts must attach a safe request/run correlation field on the active tracing span when they need to group events across a request. The adapter does not log SQL text, bound values, database message or DETAIL, error Display/Debug output, connection strings, or input data.
+Storage failure events are emitted at the PostgreSQL adapter boundary. Each event records a static operation identifier, a five-character SQLSTATE when available, an allowlisted failure class, and a generated correlation ID for that diagnostic event. The public storage errors carry no diagnostic payload; hosts must attach a safe request/run correlation field on the active tracing span when they need to group events across a request. The adapter does not log SQL text, bound values, database message or DETAIL, error Display/Debug output, connection strings, or input data.
+
+`Error::TransientStorage` identifies connection loss or temporary unavailability,
+pool acquisition timeout, lock unavailability, serialization failure, and deadlock.
+`Error::Storage` covers permanent or unclassified failures, including a closed
+pool, configuration errors, and constraint violations. During claim renewal a
+host may retry `TransientStorage` within the last confirmed lease deadline.
+Recheck ownership on each renewal. For other writes, classify replay safety
+separately and look up the stable operation identity when the outcome is unknown.
 
 The ERROR event target is `runtrell_postgres::storage`, with the fixed message `storage failure` and fields `operation`, `sqlstate` (empty when unavailable), `class`, and `correlation_id` (UUID). Classes are limited to `constraint`, `data_exception`, `transaction`, `connection`, `database`, `pool`, `configuration`, `decode`, `serialization`, and `conversion`.
 
@@ -139,7 +147,15 @@ connect自体に必要な権限は次の2つだけで、CREATE・ALTER・ownersh
 
 checkpoint/renewは口座・容量のlockを取らない。全Run共通の更新lockは存在しない。schemaのadvisory lockは`initialize`のDDL初期化時だけ使う。connectはlockしない。
 
-容量割当はglobal→tenant→Runの各**空きpermit**を`FOR UPDATE SKIP LOCKED`で取得する。見つからなければ同じ空き条件を`FOR UPDATE`で再検索し、一時的にlockされた空きpermitを有限に待つ（既存のlock_timeout=5秒）。lock待ち後も空きがなければBackpressure、timeout・SQL失敗はStorageとする。更新処理の失敗は明示的な`rollback().await`の完了後に返し、途中までのpermit割当ても取り消す。占有permitや共通カウンタ行を待たない。global permitは初回利用時の初期化競合も避けるため`initialize`で作る。tenant/Runのpermitは必要なscopeだけ作る。解放は該当holderのpermitだけをscope/ordinal順でlockする。lease失効だけではpermitを解放しない。
+Capacity allocation takes free permits in global, tenant, and Run order using
+`FOR UPDATE SKIP LOCKED`. If it finds none, it waits up to the lock timeout
+of five seconds for a locked free permit. If none is available after waiting,
+allocation returns `Backpressure`. SQL and timeout failures follow the
+classification above. Failed updates roll back partial allocations before
+returning. Allocation does not wait for occupied permits or shared counters.
+Initialization creates the global permits. Tenant and Run permits are created
+only for the required scope. Release locks the holder's permits in scope and
+ordinal order. Lease expiration alone does not release permits.
 
 queueの期限切れentryと通常entryは`FOR UPDATE SKIP LOCKED`で選ぶ。既存契約のtenant round-robinと**tenantをまたぐ**優先連続数を厳密に保つため、通常dispatchには専用の`queue_policy`行を使う。これも`SKIP LOCKED`で取得し、他dispatcherが保持中なら待たずNoneを返す。host workerは一時的な候補なしとしてpollする。**queueの順序決定だけは短いtransactionで一つずつ行う**。Run更新・受付・予算・slot操作はこの行を取得せず、全Runのstore処理を直列化しない。entryを別transactionが保持中でも、空いている別entryを取得できる。
 
@@ -161,7 +177,13 @@ queueの期限切れentryと通常entryは`FOR UPDATE SKIP LOCKED`で選ぶ。�
 
 親Policyの認可もtransaction外で行う。admit_childの新規受付と既存要求の再照会を分け、取消し・期限後の精算はowner fenceで継続する。フェーズ付きの親では開いているフェーズに限り新規受付・再照会が可能。祖先Sessionと同じSessionを子が使用する受付は拒否する。祖先のSession/親関係は不変なので参照だけを取得し、逆順の祖先Run lockは追加しない。
 
-外部model/toolのI/O中はDB transactionを保持しない。`synchronous_commit=on`でWAL flush後だけ成功を返し、保存要求の受領・memory更新と耐久保存完了を区別する。SQL/接続/COMMIT応答不明はStorageとし、安定identityから再照会する。自動再送はしない。更新のlock_timeout=5秒、statement_timeout=30秒。disk喪失・非同期failover・任意外部APIとのexactly-onceは保証しない。
+Database transactions close before external model or tool I/O.
+`synchronous_commit=on` requires WAL flush before a successful write response.
+Use the stable operation identity to look up the outcome of an ambiguous
+connection or COMMIT failure. The store does not automatically replay writes.
+Updates use a five-second lock timeout and a 30-second statement timeout.
+Disk loss, asynchronous failover and exactly-once effects against arbitrary
+external APIs remain outside the storage contract.
 
 古いownerのrecord/observe_resultは`late_results`へ耐久保存した後OwnershipLostを返し、残高・slot・成功状態に反映しない。現ownerが照合する。終端Runも残存slot・未完了cleanup/精算から再発見する。
 
@@ -197,7 +219,13 @@ PgStoreはExecutionLedgerを実装し、`0001.sql`で`executions`を作成する
 
 ownerとcontext_operation、requestは不変。tenant/run_idはownerのgenerated列で検索し、全体records復元はしない。insertは同じPKの要求同値だけ冪等に返す。CASは対象行だけをFOR UPDATEし、Memoryと共通のExecutionRecord::advanceでrevision・取消・観測・資源条件/receiptを検証する。reclaimed列は同じtransactionでresourcesから算出し、pending()は未回収部分indexを使える管理検索とする。各資源の解放条件と確認はresources、証拠となる最新backend観測/費用はobservationに保存する。取消だけでは解放しない。
 
-writeはsynchronous_commit=on、lock_timeout=5秒、statement_timeout=30秒。SQL失敗/COMMIT応答不明はStorageを返し、元identityで再照会する。既存のSQL失敗注入もExecutionLedgerのinsert/CASに適用する。ledgerは独立したhost契約なのでruns/attemptsへのFKを要求しない。hostが正しいRun/operationを接続する責任を持ち、ledger操作自体はRun claim認可の代わりではない。
+Ledger writes use `synchronous_commit=on`, a five-second lock timeout and a
+30-second statement timeout. SQL failures and unknown COMMIT outcomes return
+classified storage errors. Look up the result using the original identity.
+The SQL fault-injection hook also applies to ledger inserts and CAS writes.
+The ledger is an independent host contract without foreign keys to Runs or
+attempts. The host binds the Run and operation and must authorize the claim
+separately from ledger operations.
 
 Memory/Pgに同一6件の契約suiteを適用する（固定入力/identity、CAS/取消/条件、資源別receipt、client再生成後の回収/冪等性、registry全喪失、dispatch再生成後の同値照合/予約精算）。Pg追加試験ではinsert/CASのSQL失敗rollbackと2client同時CASの一勝一敗を確認する。backend再識別の境界は[execution](execution.md)を参照。PgStoreを作り直してもProcessBackendのmemory registryを復元することはできない。
 

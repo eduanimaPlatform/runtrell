@@ -1033,7 +1033,7 @@ async fn locked_free_permits_wait_instead_of_reporting_backpressure() {
 }
 
 #[tokio::test]
-async fn permit_lock_timeout_is_storage_and_rolls_back_partial_allocation() {
+async fn permit_lock_timeout_is_transient_and_rolls_back_partial_allocation() {
     let _outcomes = runtrell::test_outcomes::guard();
     let (pool, _, _, _, _) = setup().await;
     let mut cap = Capacity::default();
@@ -1062,7 +1062,7 @@ async fn permit_lock_timeout_is_storage_and_rolls_back_partial_allocation() {
         tokio::time::timeout(std::time::Duration::from_secs(10), s.acquire(slot.clone()))
             .await
             .unwrap(),
-        Err(Error::Storage)
+        Err(Error::TransientStorage)
     );
     // The failed transaction must release earlier scopes before returning,
     // even while the original blocker remains active on the Run permit.

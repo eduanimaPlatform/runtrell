@@ -809,7 +809,7 @@ impl PgStore {
             if ordinal.is_none() {
                 // A skipped free row is contention, not proof of exhaustion.
                 // PostgreSQL rechecks holder after waiting for a concurrent
-                // updater; lock_timeout bounds the wait and maps to Storage.
+                // updater; lock_timeout bounds the wait and maps to TransientStorage.
                 ordinal = sqlx::query_scalar(&format!("SELECT ordinal FROM {}.capacity_slots WHERE scope=$1 AND holder IS NULL ORDER BY ordinal FOR UPDATE LIMIT 1",self.schema))
                     .bind(&scope).fetch_optional(&mut *conn).await.map_err(|e| storage("PgStore::permits", e))?;
             }

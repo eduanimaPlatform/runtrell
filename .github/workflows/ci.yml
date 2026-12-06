@@ -121,6 +121,9 @@ jobs:
       - name: Package inventory
         if: matrix.feature == 'default'
         run: cargo package --workspace --list --locked
+      - name: Consumer compatibility manifest and Git pin check
+        if: matrix.feature == 'default'
+        run: python3 tools/test-check-consumer-pin.py
 
   linux-isolation:
     name: Linux isolation (${{ matrix.feature }})

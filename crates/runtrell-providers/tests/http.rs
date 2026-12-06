@@ -88,10 +88,15 @@ async fn raw_server_with_replies(
     replies: Vec<Value>,
     minimum: usize,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-    raw_server_replies(replies.into_iter().map(|body| {
-        let body = body.to_string();
-        format!("HTTP/1.1 200 Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
-    }).collect(), minimum).await
+    raw_server_replies(replies.into_iter().map(json_http_reply).collect(), minimum).await
+}
+#[cfg(feature = "openai")]
+fn json_http_reply(body: Value) -> String {
+    let body = body.to_string();
+    format!(
+        "HTTP/1.1 200 Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 async fn raw_server_replies(
     responses: Vec<String>,
@@ -2501,6 +2506,204 @@ async fn managed_openrouter_requires_the_bound_payer_and_checks_the_charge() {
 
 #[cfg(feature = "openai")]
 #[tokio::test]
+async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() {
+    use runtrell::memory::MemoryStore;
+    use runtrell_testkit::{
+        BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
+    };
+
+    struct RemoteJob {
+        client: reqwest::Client,
+        url: String,
+    }
+    impl RemoteJob {
+        async fn request(&self, method: reqwest::Method, suffix: &str) -> Value {
+            let response = self
+                .client
+                .request(method, format!("{}{suffix}", self.url))
+                .header(reqwest::header::CONTENT_LENGTH, "0")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            assert_eq!(body["id"], "job-1");
+            body
+        }
+    }
+    impl Tool for RemoteJob {
+        fn descriptor(&self) -> ToolDescriptor {
+            let mut descriptor = BusinessTool::new("remote-job").descriptor();
+            descriptor.reserve = Amount::new(10, 10);
+            descriptor.timeout = 10_000;
+            descriptor
+        }
+
+        async fn invoke(&self, _: &ToolContext, _: Value) -> Result<ExternalResult> {
+            let response = self.request(reqwest::Method::POST, "").await;
+            assert_eq!(response["status"], "running");
+            Ok(ExternalResult::Accepted {
+                external_id: "job-1".into(),
+            })
+        }
+
+        async fn cancel(&self, _: &ToolContext, _: Value) -> Result<Progress> {
+            let response = self.request(reqwest::Method::POST, "/job-1/stop").await;
+            Ok(if response["status"] == "stopped" {
+                Progress::Confirmed
+            } else {
+                Progress::Unknown
+            })
+        }
+
+        async fn lookup(&self, _: &ToolContext, _: Value) -> Result<Lookup> {
+            let response = self.request(reqwest::Method::GET, "/job-1").await;
+            if response["status"] != "collected" {
+                return Ok(Lookup::Pending);
+            }
+            Ok(Lookup::Found(ExternalResult::Applied {
+                output: response["output"].clone(),
+                physical_evidence: None,
+                external_id: Some("job-1".into()),
+                usage: Usage::measured(0, 0, response["charge"].as_u64().unwrap()),
+            }))
+        }
+    }
+
+    let _outcomes = runtrell::test_outcomes::guard();
+    let (url, http) = sequence_server(vec![
+        (200, "", json!({"id":"job-1","status":"running"})),
+        (200, "", json!({"id":"job-1","status":"running"})),
+        (200, "", json!({"id":"job-1","status":"collection-pending"})),
+        (200, "", json!({"id":"job-1","status":"stopped"})),
+        (200, "", json!({"id":"job-1","status":"collection-pending"})),
+        (
+            200,
+            "",
+            json!({"id":"job-1","status":"collected","output":{"records":2},"charge":3}),
+        ),
+    ])
+    .await;
+    let store = Arc::new(MemoryStore::default());
+    let account = store
+        .create_account("tenant", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new(
+            "tenant",
+            "remote-job",
+            account.clone(),
+            "input",
+        ))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+    let tool = RemoteJob {
+        client: reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .unwrap(),
+        url,
+    };
+    let descriptor = tool.descriptor();
+    let mut request = DispatchRequest::new(
+        "job",
+        OperationKind::Tool,
+        &descriptor.name,
+        json!({}),
+        descriptor.reserve,
+    );
+    request.account_binding = descriptor.account.clone();
+    request.scope = Some(runtrell::file_tools::catalog_digest(&descriptor));
+    let runtime = Runtime {
+        store: store.clone(),
+        model: FakeModel::default(),
+        tools: vec![tool],
+        policy: FakePolicy::default(),
+        clock: TestClock::default(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let tool = &runtime.tools[0];
+    let launched = runtime
+        .dispatch(
+            &claim,
+            request,
+            &descriptor.permission,
+            |context| async move { tool.invoke(&context, json!({})).await },
+            |context| async move { tool.lookup(&context, json!({})).await },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        launched,
+        ExternalResult::Accepted {
+            external_id: "job-1".into()
+        }
+    );
+
+    let accepted = runtime
+        .request_cancellation(&claim, "operator stop")
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted.cancellation_status(),
+        Some(CancellationStatus::Accepted)
+    );
+    let stop_unconfirmed = runtime.cancel(&claim, "operator stop").await.unwrap();
+    assert_eq!(
+        stop_unconfirmed.cancellation_status(),
+        Some(CancellationStatus::Accepted)
+    );
+    let stopped = runtime.cancel(&claim, "operator stop").await.unwrap();
+    assert_eq!(
+        stopped.cancellation_status(),
+        Some(CancellationStatus::StopConfirmed)
+    );
+    assert_eq!(stopped.settlement, Progress::Pending);
+    assert_eq!(
+        store.account(&account).await.unwrap().reserved,
+        descriptor.reserve
+    );
+
+    runtime.reconcile(&claim).await.unwrap();
+    runtime.reconcile(&claim).await.unwrap();
+    let settled = store.get(&run).await.unwrap();
+    assert_eq!(settled.settlement, Progress::Confirmed);
+    assert!(settled.completion.is_none());
+    let operation = store.operation(&run, "job").await.unwrap().unwrap();
+    assert!(operation.settled);
+    assert_eq!(operation.send_count, 1);
+    assert!(
+        matches!(operation.result, Some(ExternalResult::Applied { output, .. }) if output == json!({"records":2}))
+    );
+    let balance = store.account(&account).await.unwrap();
+    assert_eq!(
+        (balance.used, balance.reserved, balance.unknown),
+        (Amount::new(0, 3), Amount::default(), 0)
+    );
+    assert_eq!(
+        http.await
+            .unwrap()
+            .iter()
+            .map(|request| request.lines().next().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "POST /test HTTP/1.1",
+            "POST /test/job-1/stop HTTP/1.1",
+            "GET /test/job-1 HTTP/1.1",
+            "POST /test/job-1/stop HTTP/1.1",
+            "GET /test/job-1 HTTP/1.1",
+            "GET /test/job-1 HTTP/1.1"
+        ],
+    );
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
 async fn managed_background_reserves_before_submit_and_settles_only_once() {
     let _outcomes = runtrell::test_outcomes::guard();
     let store = Arc::new(runtrell::memory::MemoryStore::default());
@@ -2940,6 +3143,17 @@ fn responses_bound_tracks_prepared_history_and_stops_at_the_input_cap() {
 #[cfg(feature = "openai")]
 #[tokio::test]
 async fn responses_compacts_grown_file_history_then_writes_the_deliverable() {
+    responses_compaction_with_file_history(false).await;
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn truncated_http_body_after_compaction_holds_usage_without_dispatching_a_write() {
+    responses_compaction_with_file_history(true).await;
+}
+
+#[cfg(feature = "openai")]
+async fn responses_compaction_with_file_history(truncated: bool) {
     let _outcomes = runtrell::test_outcomes::guard();
     use runtrell::{
         data::{Access, DataStore, Namespace, StoragePolicy, WorkspaceStore},
@@ -2965,38 +3179,45 @@ async fn responses_compacts_grown_file_history_then_writes_the_deliverable() {
             "content":[{"type":"output_text","text":text}]})
     };
     let summary = "Read input/a.txt and input/b.txt. First found 17, second found 42. Next write work/result.txt with both findings.";
-    let (url, http) = raw_server_with_replies(
-        vec![
-            counted(100),
-            answer(
-                "resp_1",
-                function("files.read", "call_a", read("input/a.txt", 1)),
-                100,
+    let replies = vec![
+        counted(100),
+        answer(
+            "resp_1",
+            function("files.read", "call_a", read("input/a.txt", 1)),
+            100,
+        ),
+        counted(1200),
+        answer(
+            "resp_2",
+            function("files.read", "call_b", read("input/b.txt", 2)),
+            1200,
+        ),
+        counted(1900),
+        answer("resp_summary", message(summary), 1900),
+        counted(1250),
+        answer(
+            "resp_3",
+            function(
+                "files.write",
+                "call_save",
+                json!({"path":"work/result.txt","expected_revision":null,"text":"17 and 42"}),
             ),
-            counted(1200),
-            answer(
-                "resp_2",
-                function("files.read", "call_b", read("input/b.txt", 2)),
-                1200,
-            ),
-            counted(1900),
-            answer("resp_summary", message(summary), 1900),
-            counted(1250),
-            answer(
-                "resp_3",
-                function(
-                    "files.write",
-                    "call_save",
-                    json!({"path":"work/result.txt","expected_revision":null,"text":"17 and 42"}),
-                ),
-                1250,
-            ),
-            counted(1375),
-            answer("resp_4", message("{\"decision\":\"saved\"}"), 1375),
-        ],
-        10,
-    )
-    .await;
+            1250,
+        ),
+        counted(1375),
+        answer("resp_4", message("{\"decision\":\"saved\"}"), 1375),
+    ];
+    let expected_requests = if truncated { 8 } else { replies.len() };
+    let mut wire_replies: Vec<_> = replies
+        .into_iter()
+        .take(expected_requests)
+        .map(json_http_reply)
+        .collect();
+    if truncated {
+        // Close the connection before the advertised Content-Length is satisfied.
+        assert_eq!(wire_replies.last_mut().unwrap().pop(), Some('}'));
+    }
+    let (url, http) = raw_server_replies(wire_replies, expected_requests).await;
 
     let store = Arc::new(MemoryStore::default());
     let account = store
@@ -3071,6 +3292,69 @@ async fn responses_compacts_grown_file_history_then_writes_the_deliverable() {
         finalizer: Arc::new(DecisionFinalizer),
     };
     let result = runtime.drive(&claim).await.unwrap();
+    if truncated {
+        use runtrell::test_outcomes::{ExpectedOutcome, OutcomeException, expect};
+
+        assert_eq!(
+            result.state,
+            RunState::Waiting("external reconciliation".into())
+        );
+        assert!(result.completion.is_none());
+        assert_eq!(
+            result.checkpoint.unwrap().payload["context"]["summary"],
+            summary
+        );
+        let operations = store.list_operations(&run).await.unwrap();
+        let compaction = operations
+            .iter()
+            .find(|op| op.request.kind == OperationKind::Compaction)
+            .unwrap();
+        assert!(compaction.settled && compaction.send_count == 1);
+        assert!(
+            !operations
+                .iter()
+                .any(|op| op.request.target == "files.write")
+        );
+        let lost = operations
+            .iter()
+            .find(|op| {
+                op.result
+                    .as_ref()
+                    .is_some_and(|result| result.ambiguity().is_some())
+            })
+            .unwrap();
+        assert_eq!(lost.send_count, 1);
+        let balance = store.account(&account).await.unwrap();
+        assert_eq!(
+            (balance.reserved, balance.unknown),
+            (lost.request.reserve, 1)
+        );
+        expect(
+            &run,
+            ExpectedOutcome {
+                exceptions: vec![OutcomeException::unresolved(
+                    &lost.request.key,
+                    OperationKind::Model,
+                    AmbiguityReason::ResponseLost,
+                )],
+                terminal_unknown: true,
+                ..ExpectedOutcome::default()
+            },
+        );
+        let state = runtime.drive(&claim).await.unwrap().state;
+        let RunState::Terminal(Terminal::OutcomeUnknown(reason)) = state else {
+            panic!("expected unresolved response to terminate: {state:?}");
+        };
+        assert_eq!(reason, "ResponseLost");
+        let requests = http.await.unwrap();
+        assert_eq!(
+            requests.len(),
+            expected_requests,
+            "the partial response was resent"
+        );
+        assert!(requests.last().unwrap().contains(summary));
+        return;
+    }
     let requests = http.await.unwrap();
     let turns = store
         .list_operations(&run)
