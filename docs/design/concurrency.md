@@ -11,6 +11,9 @@ queueは全体・tenant上限、待機deadline、SchedulingPolicy(priority, weig
 障害retryはpolicyで最大attempt数、backoff、累積待機時間を設定し、provider rate limitを尊重する。Runのturn/tool回数の既定上限は置かない。hostの既定deadlineも設定しない。非同期jobはPendingを返しworker占有を解く。厳密なCPU/RAM/停止保証が必要なnative toolは適合ExecutionBackendへ配置する。
 モデルProviderの明示的な一時的失敗だけを新attemptで再試行する条件と既定値は[providers](providers.md#explicit-transient-http-failures)を正本とする。応答を失ったUnknownを同じ扱いにしない。Failedのusage Unknownは予約・operation slotに残り、次attemptの予算・容量を消費する。
 
+For scheduling after a lost model response, see
+[unknown outcome recovery](execution-boundary.md#recovering-an-unknown-model-outcome).
+
 ## 参照adapterの配置
 
 MemoryStoreのmutexは短いtransactionだけを保護し、モデル/toolのawait中には保持しない。独立したRunのI/O全体をglobalに直列化しない。実DB adapterではaccount祖先の安定したlock順、Run/operation CAS、共有slotのunique制約を実装し、複数processから試験する。

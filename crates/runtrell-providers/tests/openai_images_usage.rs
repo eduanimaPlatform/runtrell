@@ -200,6 +200,7 @@ fn img26_owner_recovery_prices_author_without_losing_known_image_cost() {
     let op = Operation {
         approvals: Vec::new(),
         retired: false,
+        superseded_by_outcome_retry: false,
         id: "svg-op".into(),
         run: cfg.run.clone(),
         request: runtrell::DispatchRequest::new(
@@ -337,6 +338,7 @@ fn img26_zero_cache_prices_image_and_author_evidence() {
     let op = Operation {
         approvals: Vec::new(),
         retired: false,
+        superseded_by_outcome_retry: false,
         id: "img26".into(),
         run: cfg.run.clone(),
         request: runtrell::DispatchRequest::new(

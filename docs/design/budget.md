@@ -199,13 +199,12 @@ contract](providers.md#explicit-transient-http-failures). Its unknown charge and
 a later successful attempt may finalize the business result while the failed attempt still needs
 owner settlement.
 
-A result that is **missing or incomplete** is not this case. A model reply flagged
-`complete: false`, or a model result with no input/output totals (for example a response lost in
-transit and saved as an empty reply), keeps the ordinary lookup/recovery path: the reopened Run
-looks it up, recovers the reply or ends `OutcomeUnknown`, never resends and holds the
-reservation. Tool results are the saved receipt itself, so a saved tool result is complete. While a lookup window is
-open the Run keeps its ordinary `external reconciliation` wait, because the adapter may still
-supply corrected measurements. There is no retry count: the state follows the evidence.
+A missing or incomplete model result follows the
+[unknown outcome recovery contract](execution-boundary.md#recovering-an-unknown-model-outcome).
+While retrieval remains possible, the Run waits for external reconciliation and
+keeps the original reservation. An additional model send, when eligible, uses
+its own reservation. Tool results are the saved receipt itself, so a saved tool
+result is complete.
 
 **Settling never resumes execution.** `settle_recovered` also leaves the Run under an operator hold: for a non-terminal Run it sets `Waiting(OPERATOR_ACTION_WAIT)` and clears the owner, so an old claim holder's next fence fails (`OwnershipLost`). While the hold stands, `claim` keeps the state, every new-work fence (`check(.., true)`, `begin`, `mark_sent`, `checkpoint`) returns `Closed`, `wait` cannot overwrite it, and `drive` returns the record without a lookup or send. Only the separate owner action `OperationStore::resume_held(run, expected_revision, command, now)` lifts it; the Run becomes `Queued` and a worker must claim it. A terminal Run is left as it is. The transactional checks and immutable retry contract are defined in [api.md](api.md#owner-command-receipts).
 

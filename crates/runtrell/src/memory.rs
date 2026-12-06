@@ -190,7 +190,9 @@ impl MemoryStore {
             if op.retired {
                 return Err(Error::Closed);
             }
-            if op.request.replay_scope() != Some(scope)
+            if op.superseded_by_outcome_retry
+                || op.request.outcome_retry
+                || op.request.replay_scope() != Some(scope)
                 || !op.request.recovery_until.is_some_and(|t| now < t)
             {
                 return Err(Error::UsageUnknown);
@@ -559,6 +561,7 @@ fn admit_child(
             id,
             run: c.run.clone(),
             retired: false,
+            superseded_by_outcome_retry: false,
             request,
             state: OperationState::Accepted,
             result: Some(ExternalResult::Accepted {
@@ -1064,6 +1067,9 @@ impl MemoryStore {
                 return Err(Error::UsageUnknown);
             }
             if op.send_count > 0 {
+                if op.request.outcome_retry || op.superseded_by_outcome_retry {
+                    return Err(Error::UsageUnknown);
+                }
                 if op.replay_proof_generation != Some(c.generation) {
                     return Err(Error::OwnershipLost);
                 }
@@ -1291,6 +1297,9 @@ impl OperationStore for MemoryStore {
             if request.attempt == 0 {
                 return Err(Error::Invalid("attempt starts at one".into()));
             }
+            if request.attempt == 1 && request.outcome_retry {
+                return Err(Error::Conflict);
+            }
             if request.attempt > 1 {
                 let previous = s
                     .operations
@@ -1301,18 +1310,13 @@ impl OperationStore for MemoryStore {
                             && op.request.attempt == request.attempt - 1
                     })
                     .ok_or(Error::Conflict)?;
-                if !matches!(
-                    previous.result,
-                    Some(ExternalResult::Failed {
-                        retry_after: Some(_),
-                        ..
-                    })
-                ) || previous.request.target != request.target
-                    || previous.request.version != request.version
-                    || previous.request.account_binding != request.account_binding
-                    || previous.request.provider_quota_group != request.provider_quota_group
-                {
-                    return Err(Error::Conflict);
+                previous.validate_successor(&request)?;
+                if request.outcome_retry {
+                    let id = previous.id.clone();
+                    s.operations
+                        .get_mut(&id)
+                        .unwrap()
+                        .superseded_by_outcome_retry = true;
                 }
             }
             budget_open(s, &r.spec.account)?;
@@ -1342,6 +1346,7 @@ impl OperationStore for MemoryStore {
                 id: id.clone(),
                 run: c.run.clone(),
                 retired: false,
+                superseded_by_outcome_retry: false,
                 request,
                 state: OperationState::Intent,
                 result: None,
@@ -1493,14 +1498,16 @@ impl OperationStore for MemoryStore {
             if amount.is_some() {
                 s.slots.remove(id);
             }
-            if let ExternalResult::Accepted { external_id } = result {
-                get_mut(s, &c.run)?.delivery = Delivery::Accepted(external_id);
-            } else if let ExternalResult::Applied {
-                external_id: Some(id),
-                ..
-            } = result
-            {
-                get_mut(s, &c.run)?.delivery = Delivery::Confirmed(id);
+            if !old.superseded_by_outcome_retry {
+                if let ExternalResult::Accepted { external_id } = result {
+                    get_mut(s, &c.run)?.delivery = Delivery::Accepted(external_id);
+                } else if let ExternalResult::Applied {
+                    external_id: Some(id),
+                    ..
+                } = result
+                {
+                    get_mut(s, &c.run)?.delivery = Delivery::Confirmed(id);
+                }
             }
             refresh_settlement(s, &c.run);
             Ok(if incomplete {

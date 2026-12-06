@@ -7,6 +7,16 @@ same transaction. Child admission uses the same parent lock and scopes identity
 to the current phase. The seal and final completion check descendant state
 under that parent lock before allowing the conversation to close. See [Intermediate finalization](completion.md#intermediate-finalization).
 
+## Model outcome recovery
+
+`PgStore::initialize` applies `0006_outcome_retry.sql` to schema version 9.
+The migration adds `attempts.superseded_by_outcome_retry`, which records that a
+separately reserved attempt can supply the logical result. The original attempt
+remains available for reconciliation. Read-only `PgStore::connect` checks for
+the column, so initialize the schema with an owner role before connecting
+workers. Transcript erasure and phase handoff still require complete settlement
+of the original attempt.
+
 ## Owner commands
 
 `initialize` applies `0001.sql`, then the additive `0002_owner_receipts.sql` and
@@ -78,13 +88,13 @@ RunStore / OperationStore / BudgetAuthority / Schedulerのtraitを維持し、�
 
 ## 接続専用入口（connect）と必要権限
 
-`connect(pool, schema, capacity)`が行うのは、(1) `schema_config`のversion=9とCapacityの照合、(2) 規定の17 tableと`attempts.recovery`・`attempts.approvals`・`runs.erasure`列の存在確認（catalogの`to_regclass`・`pg_attribute`）だけである。必要な列を欠く場合はNotFound。schema 9は空のschemaに作成する。結果は次のとおり。
+`connect(pool, schema, capacity)`が行うのは、(1) `schema_config`のversion=9とCapacityの照合、(2) 規定の17 tableと`attempts.recovery`・`attempts.approvals`・`attempts.superseded_by_outcome_retry`・`runs.erasure`列の存在確認（catalogの`to_regclass`・`pg_attribute`）だけである。必要な列を欠く場合はNotFound。schema 9は空のschemaに作成する。結果は次のとおり。
 
 | 状況 | 結果 |
 |---|---|
 | schemaまたはtable、`schema_config`行が無い | `NotFound` |
 | schemaへのUSAGE、または`schema_config`のSELECTが無い | `PermissionDenied` |
-| versionが4以外 | `Unsupported("postgres schema")` |
+| version differs from 9 | `Unsupported("postgres schema")` |
 | 渡したCapacityが保存済みと異なる | `Conflict` |
 | schema識別子が不正 | `Invalid`（SQL実行前） |
 
@@ -113,6 +123,7 @@ connect自体に必要な権限は次の2つだけで、CREATE・ALTER・ownersh
 | queue_tenants / queue_policy | tenant候補、前回tenantと優先連続数。dispatch順序だけの小さな正本 |
 | late_results | attempt/旧世代/worker/digestのappend-only観測、時刻、元result |
 | attempts.recovery | owner settlement（`settle_recovered`）の監査: 旧usage・価格根拠・新usage・額・時刻（JSONB、無ければNULL）。既存runtimeへは`initialize`が列だけを追加する（lockは列が無い時だけ） |
+| attempts.superseded_by_outcome_retry | Separates settlement of an unknown attempt from selection of the logical result. |
 
 単一の`records(kind,key,data)`台帳は廃止する。revision、generation、sequence、時刻、状態などをentityごとの列に分け、spec・checkpoint・message・request・result・Amountなどの構造化値にはJSONBを使う。tenant、受付key、session、親、ownerの検索列は同じ正本からのgenerated列であり、二重書込みしない。
 

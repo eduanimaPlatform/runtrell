@@ -137,6 +137,10 @@ impl<P: Policy> Policy for AcpPolicy<P> {
         self.inner.provider_quota_group(run, request)
     }
 
+    fn allow_model_outcome_retry(&self, run: &RunRecord, request: &crate::DispatchRequest) -> bool {
+        self.inner.allow_model_outcome_retry(run, request)
+    }
+
     fn observations(&self) -> Option<&ObservationStream> {
         Some(&self.context.observations)
     }

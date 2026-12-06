@@ -153,3 +153,155 @@ fn retry_bound_and_authorization_are_rechecked_after_restart() {
         }
     });
 }
+
+#[test]
+fn outcome_retry_is_fenced_once_and_preserves_both_reservations() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(async {
+        let s = MemoryStore::default();
+        let policy = AccountPolicy {
+            continue_with_unknown: true,
+            ..AccountPolicy::default()
+        };
+        let parent = s
+            .create_account_with_policy("t", Amount::new(80, 80), None, policy.clone())
+            .await
+            .unwrap();
+        let account = s
+            .create_account_with_policy("t", Amount::new(200, 200), Some(parent.clone()), policy)
+            .await
+            .unwrap();
+        let run = s
+            .start(RunSpec::new(
+                "t",
+                "outcome-retry",
+                account.clone(),
+                "answer",
+            ))
+            .await
+            .unwrap();
+        let first = s.claim(&run, "first", 0, 10).await.unwrap();
+        let mut original = DispatchRequest::new(
+            "model:0",
+            OperationKind::Model,
+            "fake",
+            json!({"model":"fake"}),
+            Amount::new(40, 40),
+        );
+        original.scope = Some("model-proof".into());
+        original.recovery_until = Some(100);
+        let op = s.begin(&first, original.clone(), 0).await.unwrap();
+        s.mark_sent(&first, &op.id, 1).await.unwrap();
+
+        let mut replacement = original.clone();
+        replacement.attempt = 2;
+        replacement.outcome_retry = true;
+        assert_eq!(
+            s.begin(&first, replacement.clone(), 1).await,
+            Err(Error::Conflict)
+        );
+
+        let second = s.claim(&run, "second", 10, 100).await.unwrap();
+        s.record(
+            &second,
+            &op.id,
+            ExternalResult::ambiguous(
+                AmbiguityEvidence::DispatchRecorded,
+                AmbiguityReason::RecoveryUnconfirmed,
+            ),
+            11,
+        )
+        .await
+        .unwrap();
+
+        let mut underquoted = replacement.clone();
+        underquoted.reserve = Amount::new(1, 1);
+        assert_eq!(
+            s.begin(&second, underquoted, 11).await,
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            s.begin(&first, replacement.clone(), 11).await,
+            Err(Error::OwnershipLost)
+        );
+
+        let (left, right) = tokio::join!(
+            s.begin(&second, replacement.clone(), 11),
+            s.begin(&second, replacement.clone(), 11),
+        );
+        let extra = left.unwrap();
+        assert_ne!(extra.id, op.id);
+        assert_eq!(extra.id, right.unwrap().id);
+        for id in [&account, &parent] {
+            let current = s.account(id).await.unwrap();
+            assert_eq!(current.reserved, Amount::new(80, 80));
+            assert_eq!(current.unknown, 1);
+        }
+        assert_eq!(
+            s.proven_unsent(&second, &op.id, "model-proof", 11).await,
+            Err(Error::UsageUnknown)
+        );
+        let (left, right) = tokio::join!(
+            s.mark_sent(&second, &extra.id, 12),
+            s.mark_sent(&second, &extra.id, 12),
+        );
+        assert!(matches!(
+            (left, right),
+            (Ok(()), Err(Error::Conflict)) | (Err(Error::Conflict), Ok(()))
+        ));
+        assert_eq!(
+            s.proven_unsent(&second, &extra.id, "model-proof", 12).await,
+            Err(Error::UsageUnknown)
+        );
+
+        s.record(
+            &second,
+            &extra.id,
+            ExternalResult::Failed {
+                repair_hint: None,
+                physical_evidence: None,
+                code: "TRANSIENT".into(),
+                usage: Usage::measured(3, 1, 4),
+                retry_after: Some(1),
+                provider_diagnostic: None,
+            },
+            13,
+        )
+        .await
+        .unwrap();
+
+        replacement.attempt = 3;
+        assert_eq!(
+            s.begin(&second, replacement.clone(), 14).await,
+            Err(Error::Conflict)
+        );
+        replacement.outcome_retry = false;
+        assert_eq!(
+            s.begin(&second, replacement, 14).await,
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            s.account(&parent).await.unwrap().reserved,
+            Amount::new(40, 40)
+        );
+        s.record(
+            &second,
+            &op.id,
+            ExternalResult::Applied {
+                physical_evidence: None,
+                output: json!({}),
+                usage: Usage::measured(3, 1, 4),
+                external_id: None,
+            },
+            14,
+        )
+        .await
+        .unwrap();
+        for id in [&account, &parent] {
+            let current = s.account(id).await.unwrap();
+            assert_eq!(current.reserved, Amount::new(0, 0));
+            assert_eq!(current.unknown, 0);
+            assert_eq!(current.used, Amount::new(8, 8));
+        }
+    });
+}

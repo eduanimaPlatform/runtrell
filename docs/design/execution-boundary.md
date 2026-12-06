@@ -15,6 +15,37 @@ NotFound再送は、同じscope・retention内の未実行保証がある場合�
 
 取消・期限後は新規送信を止める。lookup/record/settlement/cleanupは業務開始と別の継続経路。停止不能・未知料金・残diskは終端Runと独立して未完了を残す。保存失敗の注入はtransaction適用前に失敗させ、部分更新を残さない。MemoryStoreのclone共有はworker再生成を試験するだけでOS再起動を試験しない。
 
+## Recovering an unknown model outcome
+
+Use the saved result first. When an attempt has a retrievable provider response
+ID, poll that response at intervals within the recovery deadline. Verify its
+identity and usage before applying the result and settling the attempt. Pending
+and transient retrieval failures keep the attempt and its reservation intact.
+An authoritative proof that an attempt was unsent follows the existing
+proven-unsent recovery contract.
+
+If retrieval cannot resolve the outcome, the host may permit one additional
+physical send for a model call without application side effects through
+`Policy::allow_model_outcome_retry`, which defaults to false. A compaction
+model call is eligible under the same policy. Use the same logical operation
+and resume from its saved checkpoint. The additional send
+requires a distinct attempt, an independent reservation against every ancestor
+account, available capacity, time remaining, and a current uncancelled claim.
+Every account in the chain must permit spending while the original attempt
+remains unknown through `AccountPolicy::continue_with_unknown`. The original
+attempt retains its reservation.
+
+Record the additional attempt and its send authorization durably so concurrent
+resumes or a worker handoff cannot exceed the send limit. Fence result
+application so the logical operation advances once. Late evidence for the
+original attempt may settle its reservation without changing the result already
+adopted for the logical operation.
+
+Report a terminal outcome with the reason for stopping when the host has not
+authorized another send, a budget or deadline prevents dispatch, cancellation
+intervenes, or the additional send also has an unknown outcome. Keep unresolved
+usage available for operator settlement after termination.
+
 2b: copyの入力はWorkspaceSnapshot全体で固定する。回収mergeは現行snapshot完全一致と各file期待revisionの双方を検査し、write/deleteを1回commitする。保存済みデータを古いcopyで上書きしない。2dは[ExecutionBackend](execution.md)を追加。OS process backendと試験用FakeExecutionBackendを提供し、実隔離確認には実行環境制約がある。Artifact確定は現在のmanifest/hashとstore保存evidence・必要validator版をnamespace transactionで確認する。DataFinalizerのcompletion保存後、2aのRunStore.finalizeがRun終端を別に保存する。安定IDで再照会でき、業務owner反映の代わりにはしない。
 
 ## 検証不合格と修正（rt-3c）

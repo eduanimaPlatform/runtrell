@@ -433,6 +433,9 @@ impl<
             let r = bx(|| self.store.check(c, self.clock.now(), true)).await?;
             check_phase_dispatch(&r, &request)?;
             self.policy.authorize(&r, &request.target, permission)?;
+            if request.outcome_retry && !self.policy.allow_model_outcome_retry(&r, &request) {
+                return Err(Error::PermissionDenied);
+            }
             if request.attempt > 1 {
                 let previous = bx(|| self.store.operation(&c.run, &request.key))
                     .await?
@@ -443,11 +446,13 @@ impl<
                     return Err(Error::Conflict);
                 }
                 request.provider_quota_group = previous.request.provider_quota_group;
-                request.recovery_until =
-                    match (previous.request.recovery_until, request.recovery_until) {
-                        (Some(old), Some(new)) => Some(old.min(new)),
-                        (old, new) => old.or(new),
-                    };
+                if !request.outcome_retry {
+                    request.recovery_until =
+                        match (previous.request.recovery_until, request.recovery_until) {
+                            (Some(old), Some(new)) => Some(old.min(new)),
+                            (old, new) => old.or(new),
+                        };
+                }
             } else if let Some(group) = self.policy.provider_quota_group(&r, &request)? {
                 if request
                     .provider_quota_group
@@ -507,10 +512,10 @@ impl<
             if retry_deadline.is_some_and(|deadline| self.clock.now() >= deadline) {
                 return Err(Error::Invalid("RETRY_EXHAUSTED: total elapsed".into()));
             }
+            let shrink =
+                !request.outcome_retry && matches!(r.spec.budget, ReservationPolicy::Shrink { .. });
             match bx(|| self.store.begin(c, request, self.clock.now())).await {
-                Err(Error::ReservationDenied)
-                    if matches!(r.spec.budget, ReservationPolicy::Shrink { .. }) =>
-                {
+                Err(Error::ReservationDenied) if shrink => {
                     return Err(Error::Pending("budget requote".into()));
                 }
                 result => result?,
@@ -551,10 +556,40 @@ impl<
             // Fence after lookup even when no result was found.
             bx(|| self.store.check(c, self.clock.now(), false)).await?;
             self.remember_lookup_failure(c, &op, &found).await?;
+            let accepted_model = matches!(
+                op.request.kind,
+                OperationKind::Model | OperationKind::Compaction
+            ) && op.accepted_remote_id().is_some();
+            if accepted_model
+                && matches!(
+                    found,
+                    Lookup::Unavailable(LookupFailure::Rejected(404 | 410))
+                )
+                && op.result.as_ref().is_some_and(|result| {
+                    matches!(
+                        result,
+                        ExternalResult::Accepted { .. } | ExternalResult::Ambiguous(_)
+                    )
+                })
+            {
+                self.persist_result(
+                    c,
+                    &op,
+                    ExternalResult::ambiguous(
+                        AmbiguityEvidence::ReceiptObserved,
+                        AmbiguityReason::RecoveryUnconfirmed,
+                    ),
+                )
+                .await?;
+                return Err(Error::UsageUnknown);
+            }
             let known = [op.unsettled_result.as_ref(), op.result.as_ref()]
                 .into_iter()
                 .flatten()
-                .find(|result| result.ambiguity().is_none());
+                .find(|result| {
+                    result.ambiguity().is_none()
+                        && !(accepted_model && matches!(result, ExternalResult::Accepted { .. }))
+                });
             match (found, known) {
                 (Lookup::Found(result), _) if Self::can_adopt_lookup_result(&op, &result) => {
                     return self.persist_result(c, &op, result).await;
@@ -564,6 +599,9 @@ impl<
                         return Ok(result.clone());
                     }
                     return self.persist_result(c, &op, result.clone()).await;
+                }
+                (_, None) if accepted_model => {
+                    return Err(Error::Pending("external reconciliation".into()));
                 }
                 (Lookup::NotFound { scope }, None) => {
                     let r = bx(|| self.store.check(c, self.clock.now(), true)).await?;
@@ -602,6 +640,10 @@ impl<
         } else {
             r
         };
+        if op.request.outcome_retry && !self.policy.allow_model_outcome_retry(&r, &op.request) {
+            bx(|| self.store.abort_unsent(c, &op.id, self.clock.now())).await?;
+            return Err(Error::PermissionDenied);
+        }
         let repair_policy = self.checked_repair_policy(&r)?;
         let deadline = match (
             r.spec.deadline,
@@ -752,10 +794,13 @@ impl<
         }
     }
 
-    async fn require_settlement(&self, claim: &Claim, key: &str) -> Result<()> {
+    async fn require_settlement(&self, claim: &Claim, key: &str, attempt: u32) -> Result<()> {
         let operation = bx(|| self.store.operation(&claim.run, key))
             .await?
             .ok_or(Error::Conflict)?;
+        if operation.request.attempt != attempt {
+            return Err(Error::Conflict);
+        }
         if !operation.settled
             && !matches!(
                 operation.result,
@@ -835,11 +880,12 @@ impl<
         old: &Operation,
         policy: RetryPolicy,
     ) -> Result<DispatchRequest> {
-        if let Some(ExternalResult::Failed {
-            code,
-            retry_after: Some(delay),
-            ..
-        }) = &old.result
+        if !old.request.outcome_retry
+            && let Some(ExternalResult::Failed {
+                code,
+                retry_after: Some(delay),
+                ..
+            }) = &old.result
         {
             let first = bx(|| self.store.list_operations(&c.run))
                 .await?
@@ -949,7 +995,8 @@ impl<
             .await?
             .iter()
             .any(|op| {
-                op.stalled(now)
+                !op.superseded_by_outcome_retry
+                    && op.stalled(now)
                     && !(matches!(
                         op.request.kind,
                         OperationKind::Model | OperationKind::Compaction
@@ -1027,12 +1074,15 @@ impl<
 
     async fn unresolved_outcome(&self, c: &Claim) -> Result<Option<Terminal>> {
         let operations = bx(|| self.store.list_operations(&c.run)).await?;
-        let ambiguity = operations.iter().filter(|op| !op.retired).find_map(|op| {
-            op.unsettled_result
-                .as_ref()
-                .or(op.result.as_ref())
-                .and_then(ExternalResult::ambiguity)
-        });
+        let ambiguity = operations
+            .iter()
+            .filter(|op| !op.retired && !op.superseded_by_outcome_retry)
+            .find_map(|op| {
+                [op.result.as_ref(), op.unsettled_result.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .find_map(ExternalResult::ambiguity)
+            });
         Ok(ambiguity.map(|outcome| Terminal::OutcomeUnknown(format!("{:?}", outcome.reason()))))
     }
 
@@ -1520,6 +1570,124 @@ impl<
         Err(Error::Pending("validation repair".into()))
     }
 
+    // Lookup is part of dispatch. A second physical attempt is considered only
+    // after lookup could not recover the active attempt and its ambiguity is durable.
+    async fn dispatch_model(
+        &self,
+        claim: &Claim,
+        run: &RunRecord,
+        mut request: DispatchRequest,
+        mut prepared: Option<PreparedModelRequest>,
+    ) -> Result<ExternalResult> {
+        loop {
+            let input: ModelRequest =
+                serde_json::from_value(request.input.clone()).map_err(|_| Error::Conflict)?;
+            let lookup_input = PreparedModelRequest::for_lookup(input.clone())?;
+            let key = request.key.clone();
+            let extra = request.outcome_retry;
+            let attempt = request.attempt;
+            let outcome = bx(|| {
+                self.dispatch(
+                    claim,
+                    request,
+                    "model",
+                    |ctx| async move {
+                        let prepared = if let Some(prepared) = prepared {
+                            prepared
+                        } else {
+                            bx(|| self.model.prepare_request(run, input.clone())).await?
+                        };
+                        if prepared.request() != &input {
+                            return Err(Error::Conflict);
+                        }
+                        bx(|| self.model.invoke(&ctx, prepared)).await
+                    },
+                    |ctx| async move {
+                        let found = bx(|| self.model.lookup(&ctx, lookup_input)).await?;
+                        if let Lookup::NotFound { scope } = &found
+                            && ctx.recovery_proof.is_none()
+                            && self.model.recovery().as_ref().map(|r| &r.0) != Some(scope)
+                        {
+                            return Ok(Lookup::Unknown);
+                        }
+                        Ok(found)
+                    },
+                )
+            })
+            .await;
+            match outcome {
+                Ok(ExternalResult::Failed { ref code, .. }) if extra => {
+                    return bx(|| self.stop_outcome_recovery(claim, code)).await;
+                }
+                Ok(result) => {
+                    bx(|| self.require_settlement(claim, &key, attempt)).await?;
+                    return Ok(result);
+                }
+                Err(
+                    error @ (Error::BudgetAtLimit
+                    | Error::ReservationDenied
+                    | Error::Backpressure
+                    | Error::PermissionDenied
+                    | Error::Deadline
+                    | Error::Invalid(_)),
+                ) if extra => {
+                    let reason = error.to_string();
+                    return bx(|| self.stop_outcome_recovery(claim, &reason)).await;
+                }
+                Err(Error::UsageUnknown) => {
+                    let previous = bx(|| self.store.operation(&claim.run, &key))
+                        .await?
+                        .ok_or(Error::Conflict)?;
+                    if extra && (!previous.request.outcome_retry || !previous.unknown_usage) {
+                        return bx(|| {
+                            self.stop_outcome_recovery(claim, "usage policy blocked retry")
+                        })
+                        .await;
+                    }
+                    if previous.request.outcome_retry
+                        || !matches!(
+                            previous.request.kind,
+                            OperationKind::Model | OperationKind::Compaction
+                        )
+                        || previous
+                            .result
+                            .as_ref()
+                            .and_then(ExternalResult::ambiguity)
+                            .is_none()
+                    {
+                        return Err(Error::UsageUnknown);
+                    }
+                    let now = self.clock.now();
+                    request = previous.request;
+                    request.attempt = request.attempt.checked_add(1).ok_or(Error::Conflict)?;
+                    request.outcome_retry = true;
+                    request.recovery_proof = None;
+                    request.recovery_until = self
+                        .model
+                        .recovery()
+                        .map(|(_, retention)| now.saturating_add(retention));
+                    if !self.policy.allow_model_outcome_retry(run, &request) {
+                        return Err(Error::UsageUnknown);
+                    }
+                    prepared = None;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn stop_outcome_recovery(&self, claim: &Claim, reason: &str) -> Result<ExternalResult> {
+        bx(|| {
+            self.store.terminate(
+                claim,
+                Terminal::OutcomeUnknown(format!("model outcome recovery: {reason}")),
+                self.clock.now(),
+            )
+        })
+        .await?;
+        Err(Error::Closed)
+    }
+
     // Separate poll frames keep branch-local request preparation and decoding
     // from accumulating on the loop's stack while a child adapter is polled.
     async fn drive_model(
@@ -1749,41 +1917,8 @@ impl<
             dispatch.reserve = reserve;
             dispatch.input = serde_json::to_value(retry_request).unwrap();
         }
-        let invoke_request: ModelRequest = serde_json::from_value(dispatch.input.clone())
-            .map_err(|e| Error::Invalid(e.to_string()))?;
         let restricted = request.tools != descriptors || pending_ack(&current)?.is_some();
-        let lookup_request = PreparedModelRequest::for_lookup(invoke_request.clone())?;
-        let dispatch_key = dispatch.key.clone();
-        let result = bx(|| {
-            self.dispatch(
-                c,
-                dispatch,
-                "model",
-                |ctx| async move {
-                    let prepared = if let Some(prepared) = quoted_prepared {
-                        prepared
-                    } else {
-                        bx(|| self.model.prepare_request(&current, invoke_request.clone())).await?
-                    };
-                    if prepared.request() != &invoke_request {
-                        return Err(Error::Conflict);
-                    }
-                    bx(|| self.model.invoke(&ctx, prepared)).await
-                },
-                |ctx| async move {
-                    let found = bx(|| self.model.lookup(&ctx, lookup_request)).await?;
-                    if let Lookup::NotFound { scope } = &found
-                        && ctx.recovery_proof.is_none()
-                        && self.model.recovery().as_ref().map(|r| &r.0) != Some(scope)
-                    {
-                        return Ok(Lookup::Unknown);
-                    }
-                    Ok(found)
-                },
-            )
-        })
-        .await?;
-        self.require_settlement(c, &dispatch_key).await?;
+        let result = bx(|| self.dispatch_model(c, &current, dispatch, quoted_prepared)).await?;
         let output = completed(result)?;
         let reply: ModelReply =
             serde_json::from_value(output).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -2135,6 +2270,7 @@ impl<
             if let Some(op) = &old {
                 d = bx(|| self.next_attempt(c, op, descriptor.retry.clone())).await?;
             }
+            let attempt = d.attempt;
             let result = bx(|| {
                 self.dispatch(
                     c,
@@ -2145,7 +2281,7 @@ impl<
                 )
             })
             .await?;
-            self.require_settlement(c, &key).await?;
+            self.require_settlement(c, &key, attempt).await?;
             if let ExternalResult::Failed {
                 code,
                 usage,
@@ -2724,27 +2860,7 @@ impl<
             d.timeout = Some(limits.timeout);
             d
         };
-        let request: ModelRequest =
-            serde_json::from_value(d.input.clone()).map_err(|_| Error::Conflict)?;
-        let lookup = PreparedModelRequest::for_lookup(request.clone())?;
-        let result = bx(|| {
-            self.dispatch(
-                c,
-                d,
-                "model",
-                |ctx| async move {
-                    let prepared =
-                        bx(|| self.model.prepare_request(&current, request.clone())).await?;
-                    if prepared.request() != &request {
-                        return Err(Error::Conflict);
-                    }
-                    bx(|| self.model.invoke(&ctx, prepared)).await
-                },
-                |ctx| async move { bx(|| self.model.lookup(&ctx, lookup)).await },
-            )
-        })
-        .await?;
-        self.require_settlement(c, key).await?;
+        let result = bx(|| self.dispatch_model(c, &current, d, None)).await?;
         let reply: ModelReply = serde_json::from_value(completed(result)?)
             .map_err(|e| Error::Invalid(e.to_string()))?;
         bx(|| self.store.check(c, self.clock.now(), true)).await?;
