@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.13.0-rc.5 candidate
+## 0.13.0-rc.5
 
 - Let hosts opt into one separately reserved recovery send through
   `Policy::allow_model_outcome_retry` after model result lookup cannot resolve
