@@ -126,6 +126,7 @@ fn message(text: &str) -> Value {
 #[derive(Clone, Copy)]
 enum Scenario {
     Replay,
+    BackgroundImage,
     Revoked,
     Compact,
     CountLimit,
@@ -145,8 +146,13 @@ async fn run(scenario: Scenario, outputs: Vec<Vec<Value>>) -> RunResult {
     let mut responses = Vec::new();
     for (index, output) in outputs.into_iter().enumerate() {
         responses.push(json!({"object":"response.input_tokens","input_tokens":100}));
+        if index == 1 && matches!(scenario, Scenario::BackgroundImage) {
+            responses.push(json!({"id":"resp_1","model":"gpt-6.2-sol",
+                "object":"response","background":true,"status":"queued","service_tier":"default"}));
+        }
         responses.push(json!({"id":format!("resp_{index}"),"model":"gpt-6.2-sol",
             "status":"completed","service_tier":"default","output":output,
+            "object":"response","background":matches!(scenario, Scenario::BackgroundImage),
             "usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},
                      "output_tokens":8,"total_tokens":108}}));
     }
@@ -206,7 +212,7 @@ async fn run(scenario: Scenario, outputs: Vec<Vec<Value>>) -> RunResult {
     };
     let mut model = connect_model(
         "openai/gpt-6.2-sol",
-        None,
+        matches!(scenario, Scenario::BackgroundImage).then_some("standard-background"),
         Connection {
             run: handle.clone(),
             session: None,
@@ -257,7 +263,16 @@ async fn run(scenario: Scenario, outputs: Vec<Vec<Value>>) -> RunResult {
         validator: Arc::new(DecisionValidator::default()),
         finalizer: Arc::new(DecisionFinalizer),
     };
-    let run = runtime.drive(&claim).await.unwrap();
+    let mut run = runtime.drive(&claim).await.unwrap();
+    if matches!(scenario, Scenario::BackgroundImage) {
+        assert!(matches!(run.state, RunState::Waiting(_)));
+        let next = store
+            .claim(&handle, "replacement", claim.lease_until, 100_000)
+            .await
+            .unwrap();
+        runtime.clock.set(claim.lease_until);
+        run = runtime.drive(&next).await.unwrap();
+    }
     let requests = server
         .await
         .unwrap()
@@ -266,7 +281,11 @@ async fn run(scenario: Scenario, outputs: Vec<Vec<Value>>) -> RunResult {
             let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
             (
                 headers.lines().next().unwrap().into(),
-                serde_json::from_str(body).unwrap(),
+                if body.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(body).unwrap()
+                },
             )
         })
         .collect();
@@ -525,4 +544,34 @@ async fn retained_media_overflow_demotes_oldest_without_compaction_and_reopens_i
         assert_eq!(request.media_slots().unwrap()[2..], expected);
         assert_eq!(result.resolver.resolved.load(Ordering::SeqCst), 18);
     }
+}
+
+#[tokio::test]
+async fn background_responses_accept_inline_model_images() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let result = run(
+        Scenario::BackgroundImage,
+        vec![
+            vec![call("chart", "image", 0)],
+            vec![message("{\"decision\":\"answered\"}")],
+        ],
+    )
+    .await;
+    assert_eq!(result.run.state, RunState::Terminal(Terminal::Succeeded));
+    assert_eq!(result.requests.len(), 5);
+    assert!(result.requests[2].0.starts_with("POST /test/input_tokens "));
+    assert!(result.requests[3].0.starts_with("POST /test "));
+    assert!(result.requests[4].0.starts_with("GET /test/resp_1?"));
+    let sent = &result.requests[3].1;
+    assert_eq!(sent["background"], true);
+    assert_eq!(result.requests[2].1["input"], sent["input"]);
+    let image = media(sent["input"].as_array().unwrap());
+    assert_eq!(image.len(), 1);
+    assert_eq!(image[0]["type"], "input_image");
+    assert!(
+        image[0]["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
 }

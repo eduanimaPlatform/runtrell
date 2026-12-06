@@ -1623,10 +1623,19 @@ impl<
                     bx(|| self.require_settlement(claim, &key, attempt)).await?;
                     return Ok(result);
                 }
+                Err(error @ (Error::BudgetAtLimit | Error::ReservationDenied)) if extra => {
+                    bx(|| {
+                        self.store.terminate(
+                            claim,
+                            Terminal::BudgetReached(error.to_string()),
+                            self.clock.now(),
+                        )
+                    })
+                    .await?;
+                    return Err(Error::Closed);
+                }
                 Err(
-                    error @ (Error::BudgetAtLimit
-                    | Error::ReservationDenied
-                    | Error::Backpressure
+                    error @ (Error::Backpressure
                     | Error::PermissionDenied
                     | Error::Deadline
                     | Error::Invalid(_)),

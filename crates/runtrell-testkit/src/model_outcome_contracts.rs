@@ -276,11 +276,11 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
             false
         }
         RecoveryCase::Budget => {
-            let RunState::Terminal(Terminal::OutcomeUnknown(reason)) = &result.state else {
-                panic!("expected an unknown outcome with a budget reason");
+            let RunState::Terminal(Terminal::BudgetReached(reason)) = &result.state else {
+                panic!("expected a budget terminal for the extra attempt");
             };
             assert!(reason.contains("cannot safely reserve"));
-            true
+            false
         }
         RecoveryCase::Disabled | RecoveryCase::LostAgain => {
             assert!(matches!(
@@ -302,6 +302,22 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
                 OperationKind::Model,
                 OperationState::Sent,
             )]
+        }
+        RecoveryCase::Budget => {
+            assert_eq!(after.reserved, before.reserved);
+            assert!(!latest.settled);
+            let before_lookup = model.lookups.load(Ordering::SeqCst);
+            model.late_result.store(true, Ordering::SeqCst);
+            restarted.reconcile(&next).await.unwrap();
+            assert_eq!(model.lookups.load(Ordering::SeqCst), before_lookup + 1);
+            assert_eq!(model.calls.load(Ordering::SeqCst), 4);
+            assert_eq!(successor.get(&run).await.unwrap().state, result.state);
+            for id in [&account, &parent] {
+                let totals = successor.account(id).await.unwrap();
+                assert_eq!(totals.reserved, Amount::default());
+                assert_eq!(totals.used, Amount::new(16, 16));
+            }
+            vec![]
         }
         RecoveryCase::LostAgain => {
             assert_eq!(

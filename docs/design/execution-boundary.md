@@ -44,7 +44,10 @@ adopted for the logical operation.
 Report a terminal outcome with the reason for stopping when the host has not
 authorized another send, a budget or deadline prevents dispatch, cancellation
 intervenes, or the additional send also has an unknown outcome. Keep unresolved
-usage available for operator settlement after termination.
+usage available for operator settlement after termination. When the additional
+attempt cannot be reserved within the budget, report `BudgetReached`
+(`budget_reached` in the service status) and keep the original attempt available
+for usage lookup.
 
 2b: copyの入力はWorkspaceSnapshot全体で固定する。回収mergeは現行snapshot完全一致と各file期待revisionの双方を検査し、write/deleteを1回commitする。保存済みデータを古いcopyで上書きしない。2dは[ExecutionBackend](execution.md)を追加。OS process backendと試験用FakeExecutionBackendを提供し、実隔離確認には実行環境制約がある。Artifact確定は現在のmanifest/hashとstore保存evidence・必要validator版をnamespace transactionで確認する。DataFinalizerのcompletion保存後、2aのRunStore.finalizeがRun終端を別に保存する。安定IDで再照会でき、業務owner反映の代わりにはしない。
 
