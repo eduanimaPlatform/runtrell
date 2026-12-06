@@ -391,3 +391,11 @@ that these tests exercise. The pinned peers are
 | REC-05, OPS-02, ES-07 | [`loopback_host_tool_confirms_stop_before_collecting_and_settling_once`](../../crates/runtrell-providers/tests/http.rs) | A host Tool uses real loopback HTTP to launch, confirm remote stop, collect and settle the observed usage once. This covers the host Tool path. Provider-managed remote stop requires its own contract. |
 | REC-03, ES-02 | [`renewal_reports_pool_timeout_and_can_retry_before_expiry`](../../crates/runtrell-postgres/tests/storage_observation.rs) | A PostgreSQL pool timeout reaches the host as `TransientStorage`. The same generation renews within the confirmed lease. A closed pool returns `Storage`. |
 | F06, FORK-10, OPS-05 | [`test_manifest_matches_workspace_release` and lockfile checker tests](../../tools/test-check-consumer-pin.py) | The [adoption check](../adoption/consumer-compatibility.md) covers crate versions and Git resolution. Each consumer verifies workflow acceptance, duplicate implementation removal and the deployed artifact. |
+
+## rc.8 acceptance additions
+
+| Requirement | Test or check | Boundary |
+| --- | --- | --- |
+| REC-03, ES-01, ES-02, ES-10 | [Worker queue tests](../../crates/runtrell-postgres/tests/service_queue.rs) | The worker retries transient claim failures and retries transient renewal failures within the confirmed lease. The handler stops at expiry and a replacement can claim the Run. Permanent claim and renewal failures reach the worker caller. |
+| REC-07, ES-08 | [Transport failure tests](../../crates/runtrell-service/src/transport.rs) | Pool timeout and closed-pool failures produce different statuses and retry metadata in HTTP and gRPC. |
+| REC-07 | [Image tool tests](../../crates/runtrell-testkit/tests/images.rs) | Preparation distinguishes transient and permanent storage failures before provider dispatch. |

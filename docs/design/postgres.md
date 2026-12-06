@@ -79,9 +79,16 @@ Storage failure events are emitted at the PostgreSQL adapter boundary. Each even
 `Error::TransientStorage` identifies connection loss or temporary unavailability,
 pool acquisition timeout, lock unavailability, serialization failure, and deadlock.
 `Error::Storage` covers permanent or unclassified failures, including a closed
-pool, configuration errors, and constraint violations. During claim renewal a
-host may retry `TransientStorage` within the last confirmed lease deadline.
-Recheck ownership on each renewal. For other writes, classify replay safety
+pool, configuration errors, and constraint violations. The service worker keeps
+polling after transient claim acquisition failures and returns permanent failures
+to the host. Lease renewal retries transient failures with a short backoff bounded
+by the last confirmed lease deadline, including time spent waiting on storage. A
+successful renewal updates that deadline. At expiry the worker drops the handler
+future and makes no further renewal attempt. Takeover uses the persisted lease expiry, which can be later if renewal
+committed without confirmation. PostgreSQL preserves pending reconciliation and
+capacity accounting across the fenced takeover.
+A permanent storage error during renewal stops the handler and is returned to
+the host. For other writes, classify replay safety
 separately and look up the stable operation identity when the outcome is unknown.
 
 The ERROR event target is `runtrell_postgres::storage`, with the fixed message `storage failure` and fields `operation`, `sqlstate` (empty when unavailable), `class`, and `correlation_id` (UUID). Classes are limited to `constraint`, `data_exception`, `transaction`, `connection`, `database`, `pool`, `configuration`, `decode`, `serialization`, and `conversion`.

@@ -1312,7 +1312,7 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock> Tool
         }
         let request = match self.prepare(&run, &input).await {
             Ok(request) => request,
-            Err(Error::Storage | Error::TransientStorage | Error::Deadline | Error::Pending(_)) => {
+            Err(Error::TransientStorage | Error::Deadline | Error::Pending(_)) => {
                 return Ok(ExternalResult::retryable_not_sent());
             }
             Err(error) => return Err(error),
