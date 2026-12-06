@@ -11,7 +11,7 @@
       "zone_status": "unknown"
     }
   },
-  "catalog_revision": "2026-11-20.3",
+  "catalog_revision": "2026-12-06.1",
   "evidence": {
     "deepinfra-llama": {
       "checked_on": "2026-11-20",
@@ -84,7 +84,7 @@
       "url": "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
     },
     "openai-background": {
-      "checked_on": "2026-11-20",
+      "checked_on": "2026-12-06",
       "topic": "api",
       "url": "https://developers.openai.com/api/docs/guides/background"
     },
@@ -780,6 +780,45 @@
           },
           "evidence": [
             "gpt-6-luna"
+          ],
+          "limits": {
+            "attachment_bytes": 8388608,
+            "attachment_count": 4,
+            "context_tokens": 1050000,
+            "images_in": 4,
+            "max_output_tokens": 128000,
+            "request_bytes": 12582912,
+            "response_bytes": 8388608
+          },
+          "plan": "paid",
+          "profile": "openai-responses",
+          "request_model": "gpt-6-luna",
+          "requested_tier": "standard",
+          "residency": "global",
+          "status": "verified",
+          "usage_rule": "openai.responses@v1"
+        },
+        "standard-background": {
+          "background": true,
+          "bounds_rule": "openai.responses@v1",
+          "constrains": {
+            "retention_seconds": {
+              "max_exclusive": 1801,
+              "min": 1800
+            }
+          },
+          "effects": {
+            "default": {
+              "effective_tier": "standard",
+              "mode": "direct",
+              "prices": [
+                "gpt-6-luna"
+              ]
+            }
+          },
+          "evidence": [
+            "gpt-6-luna",
+            "openai-background"
           ],
           "limits": {
             "attachment_bytes": 8388608,

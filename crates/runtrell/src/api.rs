@@ -969,6 +969,9 @@ pub struct DispatchRequest {
     /// Absolute Unix milliseconds until which recovery may replay or look up this operation.
     pub recovery_until: Option<u64>,
     pub attempt: u32,
+    /// A separately reserved model attempt following a durably ambiguous send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outcome_retry: bool,
     /// Operation timeout in milliseconds, added to `Clock::now()` to form the
     /// operation deadline; `None` leaves only the Run deadline.
     pub timeout: Option<u64>,
@@ -1006,6 +1009,7 @@ impl DispatchRequest {
             scope: None,
             recovery_until: None,
             attempt: 1,
+            outcome_retry: false,
             timeout: Some(30_000),
         }
     }
@@ -1259,6 +1263,10 @@ pub struct Operation {
     /// Retired by an intermediate boundary. Only accounting evidence remains.
     #[serde(default)]
     pub retired: bool,
+    /// The logical model turn has a separately reserved replacement. This
+    /// attempt still retains its reservation and may receive settlement evidence.
+    #[serde(default)]
+    pub superseded_by_outcome_retry: bool,
     pub request: DispatchRequest,
     pub state: OperationState,
     pub result: Option<ExternalResult>,
@@ -1283,6 +1291,66 @@ pub struct Operation {
     pub recovery: Option<Box<SettlementRecord>>,
 }
 impl Operation {
+    pub(crate) fn accepted_remote_id(&self) -> Option<&str> {
+        [self.result.as_ref(), self.unsettled_result.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|result| match result {
+                ExternalResult::Accepted { external_id } => Some(external_id.as_str()),
+                _ => None,
+            })
+    }
+
+    /// Validates the predecessor of a new attempt inside the reservation transaction.
+    #[doc(hidden)]
+    pub fn validate_successor(&self, request: &DispatchRequest) -> Result<()> {
+        let original = &self.request;
+        if original.outcome_retry
+            || self.superseded_by_outcome_retry
+            || original.kind != request.kind
+            || original.target != request.target
+            || original.version != request.version
+            || original.account_binding != request.account_binding
+            || original.provider_quota_group != request.provider_quota_group
+        {
+            return Err(Error::Conflict);
+        }
+        if request.outcome_retry {
+            if !matches!(
+                original.kind,
+                OperationKind::Model | OperationKind::Compaction
+            ) || self.state != OperationState::Unknown
+                || self.send_count == 0
+                || self.settled
+                || !self.unknown_usage
+                || !matches!(self.result, Some(ExternalResult::Ambiguous(_)))
+                || matches!(
+                    self.unsettled_result,
+                    Some(ExternalResult::Applied { .. } | ExternalResult::Failed { .. })
+                )
+                || original.input != request.input
+                || original.reserve != request.reserve
+                || original.quantities != request.quantities
+                || original.price != request.price
+                || original.pricing != request.pricing
+                || original.scope != request.scope
+                || original.extension.is_some()
+                || request.extension.is_some()
+            {
+                return Err(Error::Conflict);
+            }
+        } else if !matches!(
+            self.result,
+            Some(ExternalResult::Failed {
+                retry_after: Some(_),
+                ..
+            })
+        ) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
     /// A reservation with no dispatch, replay or result evidence.
     pub fn is_unsent_intent(&self) -> bool {
         self.state == OperationState::Intent
@@ -1510,11 +1578,15 @@ impl ManagedSend {
         if op.settled {
             return None;
         }
-        let Some(ExternalResult::Accepted { external_id }) = &op.result else {
-            return None;
-        };
+        let id = match op.result.as_ref() {
+            Some(ExternalResult::Applied {
+                external_id: Some(id),
+                ..
+            }) => Some(id.as_str()),
+            _ => op.accepted_remote_id(),
+        }?;
         let mut grant = Self::new(claim, op)?;
-        grant.poll_id = Some(external_id.clone());
+        grant.poll_id = Some(id.to_owned());
         Some(grant)
     }
 
@@ -1750,6 +1822,11 @@ pub trait Policy: Send + Sync {
         _request: &DispatchRequest,
     ) -> Result<Option<String>> {
         Ok(None)
+    }
+    /// Allows one separately charged replacement of an unqueryable model call.
+    /// Opt in only for model requests without provider-side business effects.
+    fn allow_model_outcome_retry(&self, _run: &RunRecord, _request: &DispatchRequest) -> bool {
+        false
     }
     fn observations(&self) -> Option<&crate::ObservationStream> {
         None

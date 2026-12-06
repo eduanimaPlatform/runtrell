@@ -40,6 +40,10 @@ fn wire(model: &ResolvedModel) -> std::result::Result<Wire, ResolveError> {
 }
 
 /// Resolve a completion and connect its bundled adapter. Credentials are lazy.
+///
+/// For eligible OpenAI Responses models, select `Some("standard-background")`
+/// to opt this connection into temporary provider storage and retrieval by
+/// response ID. `None` selects the model's default catalog binding.
 pub fn connect_model(
     id: &str,
     binding: Option<&str>,

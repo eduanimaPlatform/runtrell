@@ -4,12 +4,13 @@ use serde_json::{Value, json};
 
 const SCHEMA: &str = include_str!("../../../catalog/models.schema.json");
 const SOURCE: &str = include_str!("../../../catalog/models.json");
+const CATALOG_DATE: &str = "2026-12-06";
 const EXAMPLE: &str = include_str!("../../runtrell/src/models/fixtures/pricing-example.json");
 
 #[test]
 fn approved_shapes_and_canonical_artifacts() {
     generate(EXAMPLE, SCHEMA, "2026-11-20").unwrap();
-    let (index, listing) = generate(SOURCE, SCHEMA, "2026-11-20").unwrap();
+    let (index, listing) = generate(SOURCE, SCHEMA, CATALOG_DATE).unwrap();
     assert_eq!(index, include_str!("../../runtrell/src/models/index.json"));
     assert_eq!(listing, include_str!("../../../catalog/README.md"));
 }
@@ -62,7 +63,7 @@ fn reject_nested_duplicate_keys_and_embedding_disguises() {
         let mut invalid = original.clone();
         *invalid.pointer_mut(path).unwrap() = value;
         assert!(
-            generate(&invalid.to_string(), SCHEMA, "2026-11-20").is_err(),
+            generate(&invalid.to_string(), SCHEMA, CATALOG_DATE).is_err(),
             "{path}"
         );
     }
@@ -72,7 +73,7 @@ fn reject_nested_duplicate_keys_and_embedding_disguises() {
         1,
     );
     assert!(
-        generate(&duplicate, SCHEMA, "2026-11-20")
+        generate(&duplicate, SCHEMA, CATALOG_DATE)
             .unwrap_err()
             .to_string()
             .contains("duplicate key")

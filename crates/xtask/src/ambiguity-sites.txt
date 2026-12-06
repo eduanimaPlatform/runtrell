@@ -6,6 +6,13 @@ crates/runtrell-providers/src/adapter.rs send_at_with_usage ResponseLost 1
 crates/runtrell-providers/src/adapter.rs send_at_with_usage ResponseDecode 1
 crates/runtrell/src/driver.rs dispatch InvocationInterrupted 1
 crates/runtrell/src/driver.rs record_unconfirmed RecoveryUnconfirmed 1
+# The accepted model response has a durable ID but retrieval returned 404 or 410.
+crates/runtrell/src/driver.rs dispatch RecoveryUnconfirmed 1
+# The first attempt remains unknown when the separately reserved recovery cannot finish.
+crates/runtrell/src/driver.rs stop_outcome_recovery TerminalOutcomeUnknown 1
+# Fixtures inject the original durable ambiguity and a lost replacement reply.
+crates/runtrell-postgres/tests/suite/retry.rs outcome_retry_is_fenced_once_and_preserves_both_reservations RecoveryUnconfirmed 1
+crates/runtrell-testkit/src/model_outcome_contracts.rs invoke ResponseLost 1
 crates/runtrell-testkit/src/lib.rs ambiguous_fixture InvocationInterrupted 1
 crates/runtrell-testkit/src/recovery_contracts.rs provider_diagnostic_survives_reopen ResponseLost 1
 crates/runtrell/tests/contracts.rs reservation_is_idempotent_and_unknown_is_not_zero RecoveryUnconfirmed 1

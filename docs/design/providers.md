@@ -233,8 +233,10 @@ and the actual HTTP status when received. `send` has unknown certainty even when
 local peer observed bytes; `response_read`, `response_decode`, and `http_error` have
 `sent` certainty. Attachment resolution failure is `pre_send` with
 `definitely_not_sent`. This evidence does not imply known usage or permission to
-retry. No lookup or idempotency guarantee is implemented: lookup always Unknown,
-recovery returns None, and only the documented explicit Responses errors are eligible for retries.
+retry. Synchronous bindings return Unknown from lookup and provide no
+idempotency guarantee. The [unknown outcome recovery contract](execution-boundary.md#recovering-an-unknown-model-outcome)
+and [explicit transient HTTP failures](#explicit-transient-http-failures)
+govern the driver's decision to send another attempt.
 
 The public `ExternalResult::provider_diagnostic()` and persisted
 `Operation::provider_diagnostic()` expose typed evidence. Failed image responses
@@ -268,15 +270,35 @@ credential, after constructing and checking the wire payload. The ledger
 recomputes the bill with the attempt's pinned snapshot. Replaying that receipt
 does not charge a second time.
 
-The opt-in `standard-background` binding for GPT-6.1 Terra sends
-`background: true` with the default completion window and reserves the
-full Standard request before submitting. OpenAI temporarily stores the
-response for polling. The background API exposes retrieval and cancellation for
-that response ID. Polling does not extend the request or buy more output. The driver stores the accepted response ID with its
-attempt. Reconciliation retrieves that ID on the same binding without
-submitting again. Polling errors keep the accepted ID and reservation.
-This binding accepts text and function calls with text results. Attachments
-and images are rejected during preflight.
+### OpenAI Responses execution mode
+
+The host chooses synchronous or managed background execution through the binding
+passed to `connect_model` for each connection. GPT-6 Luna and GPT-6.1 Terra
+offer `standard-background` alongside their default synchronous Standard
+binding. For example, use
+`connect_model("openai/gpt-6-luna", Some("standard-background"), connection)`
+to select managed background execution. The background bindings support text
+and function calls with text results. Preflight rejects attachments and image
+input for these bindings.
+
+Synchronous execution receives the response on the original request. Background
+execution sends `background: true` and uses OpenAI's temporary storage for
+polling even with `store: false`. Choose this mode only when the connection's
+data handling requirements permit provider-side response retention.
+
+Managed background execution reserves the full request before submitting. The
+driver persists the response ID as soon as the provider acknowledges the
+attempt. Reconciliation uses the same binding to GET that ID with the
+encrypted reasoning continuation included. It checks the response ID before
+accepting pending status, output or usage. Final usage is settled against
+the attempt's pinned price. Polling does not extend the request, buy more
+output, or send another POST. Transient polling errors retain the accepted ID
+and reservation. If retrieval returns HTTP 404 or 410, the attempt can enter
+unknown outcome recovery while retaining its response ID for later
+reconciliation. If the initial acknowledgment is lost before the ID is
+persisted, recovery follows the same contract as a synchronous call without a
+saved response.
+
 [OpenAI background mode](https://developers.openai.com/api/docs/guides/background).
 
 Tests use loopback fake HTTP only. No live-provider or hosted acceptance is claimed.

@@ -129,7 +129,7 @@ impl Wire {
                 self.usage(&mut body, case);
                 (200, body)
             }
-            OutcomeCase::InvalidSuccessUsage => {
+            OutcomeCase::MissingSuccessUsage | OutcomeCase::InvalidSuccessUsage => {
                 let mut body = match self {
                     Self::Responses => response("openai", "completed", false),
                     Self::Chat => response("openrouter", "stop", false),
@@ -147,7 +147,14 @@ impl Wire {
                         ]}}]})
                     }
                 };
-                self.usage(&mut body, case);
+                match case {
+                    OutcomeCase::InvalidSuccessUsage if self == Self::Responses => {
+                        self.usage(&mut body, OutcomeCase::FailureWithUsage);
+                        body["usage"]["total_tokens"] = json!(10);
+                    }
+                    OutcomeCase::InvalidSuccessUsage => self.usage(&mut body, case),
+                    _ => {}
+                }
                 (200, body)
             }
             case => {
@@ -323,7 +330,10 @@ fn assert_receipt(case: OutcomeCase, wire: Wire, receipt: &ExternalResult) {
             ),
             "{wire:?} {case:?}: {receipt:?}"
         );
-    } else if matches!(case, OutcomeCase::InvalidSuccessUsage) {
+    } else if matches!(
+        case,
+        OutcomeCase::MissingSuccessUsage | OutcomeCase::InvalidSuccessUsage
+    ) {
         assert!(
             matches!(receipt, ExternalResult::Applied { .. }),
             "{wire:?} {receipt:?}"
@@ -549,9 +559,9 @@ async fn contract<S: ControlStore>(store: Arc<S>, wire: Wire, kind: OperationKin
         let issue = match case {
             case if wire.unproven_rejection_usage(case) => Some(UsageIssue::Missing),
             OutcomeCase::FailureWithPartialUsage => Some(UsageIssue::Incomplete),
-            OutcomeCase::FailureWithoutUsage | OutcomeCase::TruncatedFailure => {
-                Some(UsageIssue::Missing)
-            }
+            OutcomeCase::FailureWithoutUsage
+            | OutcomeCase::MissingSuccessUsage
+            | OutcomeCase::TruncatedFailure => Some(UsageIssue::Missing),
             OutcomeCase::FailureWithInvalidUsage | OutcomeCase::InvalidSuccessUsage => {
                 Some(UsageIssue::Invalid)
             }
@@ -566,7 +576,10 @@ async fn contract<S: ControlStore>(store: Arc<S>, wire: Wire, kind: OperationKin
                 attempt: 1,
                 state: if reason == UsageIssue::OutcomeUnresolved {
                     OperationState::Unknown
-                } else if matches!(case, OutcomeCase::InvalidSuccessUsage) {
+                } else if matches!(
+                    case,
+                    OutcomeCase::MissingSuccessUsage | OutcomeCase::InvalidSuccessUsage
+                ) {
                     OperationState::Applied
                 } else {
                     OperationState::Failed
@@ -575,7 +588,9 @@ async fn contract<S: ControlStore>(store: Arc<S>, wire: Wire, kind: OperationKin
                 usage_issue: Some(reason),
                 unknown_usage: true,
                 unsettled: true,
-                operator_action: kind == OperationKind::Tool && ambiguity_reason(case).is_none(),
+                operator_action: (kind == OperationKind::Tool && ambiguity_reason(case).is_none())
+                    || (wire == Wire::Responses
+                        && matches!(case, OutcomeCase::InvalidSuccessUsage)),
             })
             .collect::<Vec<_>>();
         assert_no_unexpected_ambiguity(store.as_ref(), &run, &expected, false).await;

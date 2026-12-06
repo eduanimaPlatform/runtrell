@@ -725,11 +725,17 @@ impl Adapter {
         managed: &Managed,
         id: &str,
     ) -> std::result::Result<Value, LookupFailure> {
+        const POLL_INTERVAL: Duration = Duration::from_secs(1);
+        if let Some(deadline) = context.deadline {
+            let remaining =
+                Self::deadline_remaining(deadline).map_err(|_| LookupFailure::Transport)?;
+            if remaining <= POLL_INTERVAL {
+                return Err(LookupFailure::Transport);
+            }
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
         let ApiKey(key, _) =
             (managed.credentials)(managed.model.id()).map_err(|_| LookupFailure::Configuration)?;
-        let timeout = self
-            .request_timeout(context)
-            .map_err(|_| LookupFailure::Transport)?;
         if key.is_empty() || self.config.endpoint.contains(&key) || id.contains(&key) {
             return Err(LookupFailure::Configuration);
         }
@@ -741,9 +747,13 @@ impl Adapter {
         url.path_segments_mut()
             .map_err(|_| LookupFailure::Configuration)?
             .push(id);
+        let timeout = self
+            .request_timeout(context)
+            .map_err(|_| LookupFailure::Transport)?;
         let mut response = self
             .client
             .get(url)
+            .query(&[("include[]", "reasoning.encrypted_content")])
             .timeout(timeout)
             .header("authorization", authorization)
             .send()
@@ -1059,21 +1069,25 @@ impl Adapter {
         }
     }
 
+    fn deadline_remaining(deadline: u64) -> Result<Duration> {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|_| Error::Deadline)?
+            .as_millis();
+        // `deadline` is Unix milliseconds (Clock epoch).
+        let now = u64::try_from(now).map_err(|_| Error::Deadline)?;
+        let remaining = deadline
+            .checked_sub(now)
+            .filter(|remaining| *remaining != 0);
+        remaining.map(Duration::from_millis).ok_or(Error::Deadline)
+    }
+
     fn request_timeout(&self, context: &ToolContext) -> Result<Duration> {
-        let mut timeout = Duration::from_millis(self.config.capabilities.limits.timeout);
-        if let Some(deadline) = context.deadline {
-            let now = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_err(|_| Error::Deadline)?
-                .as_millis();
-            // `deadline` is Unix milliseconds (Clock epoch).
-            let now = u64::try_from(now).map_err(|_| Error::Deadline)?;
-            if deadline <= now {
-                return Err(Error::Deadline);
-            }
-            timeout = timeout.min(Duration::from_millis(deadline - now));
+        let timeout = Duration::from_millis(self.config.capabilities.limits.timeout);
+        match context.deadline {
+            Some(deadline) => Ok(timeout.min(Self::deadline_remaining(deadline)?)),
+            None => Ok(timeout),
         }
-        Ok(timeout)
     }
 
     /// Returns `Err` only before submitting the HTTP request.

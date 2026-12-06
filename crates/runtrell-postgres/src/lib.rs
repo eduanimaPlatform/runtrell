@@ -195,6 +195,13 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| storage("PgStore::initialize", e))?;
+        sqlx::raw_sql(
+            &include_str!("../migrations/0006_outcome_retry.sql")
+                .replace("{{schema}}", &store.schema),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| storage("PgStore::initialize", e))?;
         let config = capacity_value(&store.capacity);
         sqlx::query(&format!("INSERT INTO {}.schema_config(singleton,version,capacity) VALUES(true,{SCHEMA_VERSION},$1) ON CONFLICT DO NOTHING", store.schema))
             .bind(&config).execute(&mut *tx).await.map_err(|e| storage("PgStore::initialize", e))?;
@@ -268,8 +275,8 @@ impl PgStore {
             }
         }
         let has_attempt_columns: bool = sqlx::query_scalar(
-            "SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname IN ('recovery', 'approvals') AND NOT attisdropped",
+            "SELECT count(*) = 3 FROM pg_attribute WHERE attrelid = to_regclass($1) \
+             AND attname IN ('recovery', 'approvals', 'superseded_by_outcome_retry') AND NOT attisdropped",
         )
         .bind(format!("{}.attempts", store.schema))
         .fetch_one(&mut *tx)

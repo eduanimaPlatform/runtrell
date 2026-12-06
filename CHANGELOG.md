@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.13.0-rc.5 candidate
+
+- Let hosts opt into one separately reserved recovery send through
+  `Policy::allow_model_outcome_retry` after model result lookup cannot resolve
+  an unknown outcome. The original attempt keeps its reservation for later
+  settlement. Run `PgStore::initialize` before connecting workers to a
+  PostgreSQL schema that lacks the new attempt column.
+- **Breaking Rust API:** `DispatchRequest` and `Operation` include flags for
+  the replacement and superseded attempts. `DispatchRequest::new` initializes
+  an ordinary attempt.
+- Offer the OpenAI Responses `standard-background` binding for GPT-6 Luna.
+  Hosts select it per connection to retrieve an accepted response by ID.
+  The synchronous Standard binding remains available on the same model.
+
 ## 0.13.0-rc.4
 
 - Submit now requires a bounded immutable specification body with a host-defined

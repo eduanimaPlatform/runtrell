@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Credential-free host adapters; no private repositories or network access.
 pub mod driver_contracts;
+pub mod model_outcome_contracts;
 pub mod outcome_contracts;
 pub mod owner_contracts;
 pub mod phase_contracts;

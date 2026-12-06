@@ -316,6 +316,27 @@ statuses still apply to the full requirements.
 The Linux contracts job runs the ignored OCI process-loss test explicitly.
 The macOS Seatbelt job also runs the local storage and embedded reply fixtures.
 
+### Model outcome recovery acceptance
+
+These cases trace the
+[model recovery contract](execution-boundary.md#recovering-an-unknown-model-outcome)
+and the [OpenAI Responses execution modes](providers.md#openai-responses-execution-mode).
+The [Memory](../../crates/runtrell-testkit/tests/model_outcome.rs) and
+[PostgreSQL](../../crates/runtrell-postgres/tests/model_outcome.rs) entry
+points share the `model_outcome_recovery` contract. The
+[provider fixtures](../../crates/runtrell-providers/tests/http.rs) exercise the
+OpenAI wire behavior over loopback HTTP. `outcome_matrix_memory` and
+`outcome_matrix_postgres` cover classification.
+`managed_background_reserves_before_submit_and_settles_only_once` and
+`managed_background_resumes_on_an_independent_postgres_pool` cover retrieval.
+
+| Requirement | Scenario | Evidence to verify |
+| --- | --- | --- |
+| A09, A20, REC-03/04, OPS-07 | Worker loss after dispatch is recorded and before the model result is saved | The new worker observes `RecoveryUnconfirmed` on failed lookup. Prior tool operations remain applied and the original reservation remains held. |
+| REC-07, RES-03, OPS-02 | Transport and usage classification | Pre-send failure, possible write, lost or malformed response, and missing usage produce their respective outcomes. Only known usage can settle an attempt. |
+| REC-03/04, PAR-06, OPS-01 | Managed background retrieval across ownership change | One POST, durable response ID, interval polling, verified response identity, and one application and settlement of the final result. |
+| A06, REC-04/07, RES-02/03, OPS-02 | Retrieval unavailable | With host permission, distinct attempt IDs and reservations allow one additional send across concurrent resumes. Budget, deadline, cancellation, or another unknown outcome stops execution with a reason while the original reservation remains held. |
+
 ### Release candidate isolation results
 
 The generated table and earlier notes predate these results. CI run

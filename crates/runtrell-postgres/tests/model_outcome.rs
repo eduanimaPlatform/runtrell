@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+use runtrell::Capacity;
+use runtrell_postgres::PgStore;
+use runtrell_testkit::model_outcome_contracts::*;
+use sqlx::postgres::PgPoolOptions;
+use std::sync::Arc;
+
+#[tokio::test]
+async fn model_outcome_recovery() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
+    let schema = format!("model_outcome_{}", uuid::Uuid::new_v4().simple());
+    let connect = || async {
+        let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+        Arc::new(
+            PgStore::initialize(pool, &schema, Capacity::default())
+                .await
+                .unwrap(),
+        )
+    };
+    let first = connect().await;
+    let second = connect().await;
+    for case in [
+        RecoveryCase::Disabled,
+        RecoveryCase::Lookup,
+        RecoveryCase::Replace,
+        RecoveryCase::UnqueryableReceipt,
+        RecoveryCase::Budget,
+        RecoveryCase::Deadline,
+        RecoveryCase::Cancel,
+        RecoveryCase::LostAgain,
+    ] {
+        recover_model_outcome(first.clone(), second.clone(), case).await;
+    }
+}

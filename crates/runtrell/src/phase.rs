@@ -276,9 +276,19 @@ pub fn check_completion_operations(
                     ..
                 })
             );
+        let recovered_model_outcome = op.superseded_by_outcome_retry
+            && operations.values().any(|later| {
+                later.run == op.run
+                    && later.request.key == op.request.key
+                    && later.request.attempt == op.request.attempt.saturating_add(1)
+                    && later.request.outcome_retry
+                    && later.settled
+                    && later.state == OperationState::Applied
+            });
+        let unresolved = (!op.settled && !superseded_model_retry)
+            || matches!(op.state, OperationState::Unknown | OperationState::Accepted);
         if (run.spec.transcript == TranscriptPolicy::PurgeOnSuccess && !op.transcript_purge_ready())
-            || (!op.settled && !superseded_model_retry)
-            || matches!(op.state, OperationState::Unknown | OperationState::Accepted)
+            || (unresolved && !recovered_model_outcome)
         {
             return Err(Error::UsageUnknown);
         }

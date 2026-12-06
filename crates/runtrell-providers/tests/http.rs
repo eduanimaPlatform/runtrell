@@ -2546,13 +2546,15 @@ async fn managed_background_contract<S: ControlStore>(
 
     let pending = |status| {
         json!({"id":"resp_fixture","object":"response","background":true,
-        "model":"gpt-6.1-terra","status":status,"service_tier":"default"})
+        "model":"gpt-6-luna","status":status,"service_tier":"default"})
     };
     let mut terminal = pending("completed");
     terminal["output"] = json!([{"type":"message","role":"assistant","status":"completed",
         "content":[{"type":"output_text","text":"{\"decision\":\"answered\"}"}]}]);
     terminal["usage"] = json!({"input_tokens":100,"input_tokens_details":{"cached_tokens":0,
         "cache_write_tokens":0},"output_tokens":32,"total_tokens":132});
+    let mut wrong_id = terminal.clone();
+    wrong_id["id"] = json!("resp_unrelated");
     let (url, http) = sequence_server(vec![
         (
             200,
@@ -2562,6 +2564,7 @@ async fn managed_background_contract<S: ControlStore>(
         (200, "", pending("queued")),
         (401, "", json!({"error":{"code":"invalid_key"}})),
         (200, "", pending("in_progress")),
+        (200, "", wrong_id),
         (200, "", terminal),
     ])
     .await;
@@ -2587,7 +2590,7 @@ async fn managed_background_contract<S: ControlStore>(
     let clock = TestClock::default();
     clock.set(now);
     let mut model = connect_model(
-        "openai/gpt-6.1-terra",
+        "openai/gpt-6-luna",
         Some("standard-background"),
         Connection {
             run: run.clone(),
@@ -2626,14 +2629,22 @@ async fn managed_background_contract<S: ControlStore>(
     assert!(operation.request.reserve.tokens > 64);
     assert_eq!(operation.send_count, 1);
     let store = reopen.await;
+    let now = claim.lease_until;
+    runtime.clock.set(now);
+    let claim = store
+        .claim(&run, "replacement", now, 100_000)
+        .await
+        .unwrap();
     let runtime = Runtime {
         store: store.clone(),
         ..runtime
     };
+    let first_poll = std::time::Instant::now();
     assert!(matches!(
         runtime.drive(&claim).await.unwrap().state,
         RunState::Waiting(_)
     ));
+    assert!(first_poll.elapsed() >= Duration::from_secs(1));
     let after_lookup = store.list_operations(&run).await.unwrap().remove(0);
     assert_eq!(after_lookup.result, operation.result);
     assert_eq!(
@@ -2642,11 +2653,28 @@ async fn managed_background_contract<S: ControlStore>(
     );
     assert_eq!(after_lookup.usage_outcome(), UsageOutcome::Pending);
     assert!(!after_lookup.unknown_usage);
-    for _ in 0..3 {
-        if runtime.drive(&claim).await.unwrap().state == RunState::Terminal(Terminal::Succeeded) {
-            break;
-        }
-    }
+    assert!(matches!(
+        runtime.drive(&claim).await.unwrap().state,
+        RunState::Waiting(_)
+    ));
+    assert!(matches!(
+        runtime.drive(&claim).await.unwrap().state,
+        RunState::Waiting(_)
+    ));
+    let mismatched = store.list_operations(&run).await.unwrap().remove(0);
+    assert_eq!(mismatched.result, operation.result);
+    assert_eq!(
+        mismatched.lookup_failure,
+        Some(LookupFailure::IdentityMismatch)
+    );
+    assert_eq!(
+        store.account(&account).await.unwrap().used,
+        Amount::default()
+    );
+    assert_eq!(
+        runtime.drive(&claim).await.unwrap().state,
+        RunState::Terminal(Terminal::Succeeded)
+    );
     let operation = store.list_operations(&run).await.unwrap().remove(0);
     assert!(operation.settled);
     assert_eq!(operation.send_count, 1);
@@ -2666,19 +2694,18 @@ async fn managed_background_contract<S: ControlStore>(
     assert_eq!(totals.reserved, Amount::default());
 
     let requests = http.await.unwrap();
-    assert!((3..=5).contains(&requests.len()));
+    assert_eq!(requests.len(), 6);
     assert!(requests[0].starts_with("POST /test/input_tokens "));
     assert!(requests[1].starts_with("POST /test "));
     let sent: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(sent["background"], true);
+    assert_eq!(sent["store"], false);
     assert_eq!(sent["max_output_tokens"], 64);
     assert!(sent.get("prompt_cache_key").is_none());
     assert_eq!(sent["prompt_cache_options"], json!({"mode": "explicit"}));
-    assert!(
-        requests[2..]
-            .iter()
-            .all(|req| req.starts_with("GET /test/resp_fixture "))
-    );
+    assert!(requests[2..].iter().all(|req| {
+        req.starts_with("GET /test/resp_fixture?include%5B%5D=reasoning.encrypted_content ")
+    }));
 }
 
 #[cfg(feature = "openai")]
@@ -2724,6 +2751,8 @@ fn managed_responses_verifies_model_cache_ttl_and_price() {
             request.max_output = 64;
             let request = text(request);
             let body = model.0.body(&context.claim.run, &request).unwrap();
+            assert!(body.get("background").is_none());
+            assert_eq!(body["store"], false);
             assert_eq!(body["model"], name);
             assert_eq!(body["max_output_tokens"], 64);
             assert!(body.get("prompt_cache_key").is_none());

@@ -24,7 +24,11 @@ Policyは毎回現在の認可を検査する。SecretProviderは限定context�
 
 ## 使用量が精算できない操作（operator action）
 
-完全な結果を保存済みだが usage を精算できない操作は、予約と unknown を保持する。再照会しても同じ保存結果が返るため、lookup 窓（`recovery_until`、Unix ms）が尽きた操作（窓が無い操作は即時）が1つでもあり、直前の lookup で同じ証拠を確認できたとき、Run は `Waiting(OPERATOR_ACTION_WAIT)` に入り、以後 driver は lookup・provider 呼出し・書込みをせず待つ。結果が欠落/不完全な操作（`complete: false` の model 応答、input/output 合計の無い model 結果＝応答喪失）はこの対象外で、従来どおり再開時に lookup して回収または `OutcomeUnknown` に至る。回数上限は無く、状態は証拠に従う。owner は `OperationStore::settle_recovered` で元の操作を一度だけ冪等に精算する（旧値・価格根拠・新値を `Operation.recovery` に保存、再送0）。精算できない証拠は operator 対応のまま残る。精算（`settle_recovered`）は実行を再開しない: Run は operator hold（`Waiting(OPERATOR_ACTION_WAIT)`、owner 解除）に留まり、旧 claim の worker は次の fence で `OwnershipLost`、`claim` 自体は成功し得る（保守用。hold の状態は変えない）が、新規業務の検査（`check(.., true)`・`begin`・`mark_sent`・`checkpoint`）は `Closed` で拒否され、`drive` は lookup も送信もしない。再開は別の owner 操作 `OperationStore::resume_held` だけ。詳細は [budget](budget.md#price-lines-and-owner-settlement-recovery)、OpenAI Images の usage は [providers](providers.md#openai-images-usage-and-reservation)。
+完全な結果を保存済みだが usage を精算できない操作は、予約と unknown を保持する。再照会しても同じ保存結果が返るため、lookup 窓（`recovery_until`、Unix ms）が尽きた操作（窓が無い操作は即時）が1つでもあり、直前の lookup で同じ証拠を確認できたとき、Run は `Waiting(OPERATOR_ACTION_WAIT)` に入り、以後 driver は lookup・provider 呼出し・書込みをせず待つ。
+
+For a missing or incomplete model result, see [unknown outcome recovery](execution-boundary.md#recovering-an-unknown-model-outcome).
+
+owner は `OperationStore::settle_recovered` で元の操作を一度だけ冪等に精算する（旧値・価格根拠・新値を `Operation.recovery` に保存、再送0）。精算できない証拠は operator 対応のまま残る。精算（`settle_recovered`）は実行を再開しない: Run は operator hold（`Waiting(OPERATOR_ACTION_WAIT)`、owner 解除）に留まり、旧 claim の worker は次の fence で `OwnershipLost`、`claim` 自体は成功し得る（保守用。hold の状態は変えない）が、新規業務の検査（`check(.., true)`・`begin`・`mark_sent`・`checkpoint`）は `Closed` で拒否され、`drive` は lookup も送信もしない。再開は別の owner 操作 `OperationStore::resume_held` だけ。詳細は [budget](budget.md#price-lines-and-owner-settlement-recovery)、OpenAI Images の usage は [providers](providers.md#openai-images-usage-and-reservation)。
 
 ## 時刻と期間の単位
 
@@ -407,6 +411,12 @@ pub struct Usage {
     /// only when they deliberately keep a value unknown; it never turns unknown into 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_reason: Option<UnknownReason>,
+    /// Proof that this attempt incurred no provider or tool charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_billable: Option<NonBillableReason>,
+    /// A typed explanation when reported counters cannot be settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<UsageIssue>,
     /// Billing evidence supplied by a trusted verifier for this provider receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_allowance: Option<Box<crate::models::ProviderAllowanceEvidence>>,
@@ -488,6 +498,45 @@ pub trait Clock: Send + Sync {
 }
 pub trait Policy: Send + Sync {
     fn authorize(&self, run: &RunRecord, target: &str, permission: &str) -> Result<()>;
+    /// Selects the quota group for an authorized new operation, including an
+    /// image tool or model compaction. Hosts must route the actual provider
+    /// call within that group. Recovery and retries keep the stored group.
+    fn provider_quota_group(
+        &self,
+        _run: &RunRecord,
+        _request: &DispatchRequest,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// Allows one separately charged replacement of an unqueryable model call.
+    /// Opt in only for model requests without provider-side business effects.
+    fn allow_model_outcome_retry(&self, _run: &RunRecord, _request: &DispatchRequest) -> bool {
+        false
+    }
+    fn observations(&self) -> Option<&crate::ObservationStream> {
+        None
+    }
+    /// An optional local development debugger, scoped to its own launch.
+    fn debugger(&self) -> Option<&crate::dap::Control> {
+        None
+    }
+    /// An empty chain leaves the ordinary authorization decision in force.
+    fn approval_routes(
+        &self,
+        _run: &RunRecord,
+        _op: &Operation,
+        _permission: &str,
+    ) -> Vec<crate::ApprovalRoute> {
+        Vec::new()
+    }
+    /// Returning None signals a reviewer disconnect. Dropping the future closes
+    /// the request at the host. Its response must belong to this request ID.
+    fn review(
+        &self,
+        _request: crate::ApprovalRequest,
+    ) -> impl std::future::Future<Output = Option<crate::ApprovalDecision>> + Send {
+        async { None }
+    }
 }
 pub trait ModelPort: Send + Sync {
     fn supports_output_schema(&self) -> bool {
@@ -611,6 +660,11 @@ pub trait Tool: Send + Sync {
     fn operation_kind(&self) -> OperationKind {
         OperationKind::Tool
     }
+    /// Require a host approval chain before any new physical send.
+    fn requires_approval(&self) -> bool {
+        false
+    }
+
     /// Only declared adapters are prepared; ordinary local tools need no proof.
     fn requires_recovery_preparation(&self) -> bool {
         false
@@ -631,6 +685,13 @@ pub trait Tool: Send + Sync {
         async move { Ok(Progress::Unknown) }
     }
     fn descriptor(&self) -> ToolDescriptor;
+    /// Return a receipt for a known effect or rejection. The runtime classifies
+    /// `InvalidToolInput`, `PermissionDenied`, `NotFound`, `RequestByteLimit` and
+    /// `Unsupported` as pre-effect errors. Use those variants only when the
+    /// request has been rejected before execution.
+    ///
+    /// A transient pre-send fault can return `ExternalResult::retryable_not_sent`.
+    /// An effect that may have happened requires `ExternalResult::ambiguous`.
     fn invoke(
         &self,
         context: &ToolContext,
@@ -645,8 +706,9 @@ pub trait Tool: Send + Sync {
 /// Host supplies limits and business-specific diagnostic classification.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairPolicy {
+    /// Maximum repairs of rejected final submissions and completion-tool validation.
     pub max_repairs: Option<u64>,
-    /// Maximum repair time in milliseconds from the first repair.
+    /// Maximum validation repair time in milliseconds from the first validation repair.
     pub max_elapsed: Option<u64>,
     /// Stop on this many occurrences of the same observed failure, including cycles.
     /// `None` disables this stop; budget, deadline and cancellation remain active.
@@ -709,17 +771,6 @@ pub trait SecretProvider: Send + Sync {
         use_secret: impl FnOnce(&[u8]) -> Result<R> + Send,
     ) -> impl std::future::Future<Output = Result<R>> + Send;
 }
-pub trait Observer {
-    fn observe(&self, event: &Event);
-}
-#[derive(Clone, Debug)]
-pub struct Event {
-    pub run: RunHandle,
-    pub operation: Option<String>,
-    pub revision: u64,
-    pub code: String,
-}
-
 pub trait RunStore: Send + Sync {
     /// Support for the atomic seal/scrub and fenced phase handoff.
     fn supports_phases(&self) -> bool {
@@ -790,6 +841,14 @@ pub trait RunStore: Send + Sync {
         now: u64,
     ) -> impl std::future::Future<Output = Result<RunHandle>> + Send;
     fn get(&self, run: &RunHandle) -> impl std::future::Future<Output = Result<RunRecord>> + Send;
+    /// Look up a Run for an embedded protocol adapter. Stores that also admit
+    /// execution-service roots must return NotFound for those roots.
+    fn get_embedded(
+        &self,
+        handle: &RunHandle,
+    ) -> impl std::future::Future<Output = Result<RunRecord>> + Send {
+        self.get(handle)
+    }
     /// `now` is Unix milliseconds and `lease` is a nonzero duration in
     /// milliseconds; the owner is valid while `now < lease_until`.
     fn claim(
@@ -816,6 +875,14 @@ pub trait RunStore: Send + Sync {
         &self,
         run: &RunHandle,
         reason: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// The runtime's cancellation entry point. Check the owner and accept
+    /// cancellation atomically. Hosts with separate authority can use cancel.
+    fn cancel_claim(
+        &self,
+        claim: &Claim,
+        reason: &str,
+        now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
     fn terminate(
         &self,
@@ -881,6 +948,16 @@ pub trait BudgetAuthority: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Vec<Warning>>> + Send;
 }
 pub trait OperationStore: Send + Sync {
+    /// Atomic append or resolution under the operation and owner fence.
+    fn approval(
+        &self,
+        _claim: &Claim,
+        _operation: &str,
+        _update: crate::ApprovalUpdate,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<crate::ApprovalEntry>> + Send {
+        async { Err(Error::Unsupported("operation approval ledger".into())) }
+    }
     /// Persist a final adapter result under the current claim without settling.
     /// A complete saved result is immutable and can be recovered by a successor.
     /// Incomplete evidence retains reservations; stale observations never authorize
@@ -892,6 +969,14 @@ pub trait OperationStore: Send + Sync {
         result: ExternalResult,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Record a failed lookup under the active claim, without changing the receipt.
+    fn record_lookup_failure(
+        &self,
+        claim: &Claim,
+        id: &str,
+        failure: LookupFailure,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
     fn proven_unsent(
         &self,
         claim: &Claim,
@@ -900,7 +985,9 @@ pub trait OperationStore: Send + Sync {
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Atomically settle a cancelled, never-sent model or compaction intent,
-    /// an unsent retry intent, or an expired, unsent resource extension intent. Requires the current claim and no result or usage evidence. Keeps
+    /// an unsent retry, an expired resource extension, or an unsent intent whose
+    /// review closed without a usable permit. Requires the current claim and
+    /// no result or usage evidence. Keeps
     /// a failed no-send audit record and releases only this attempt's reservation
     /// and slot; a sent or observed attempt can never be aborted this way.
     fn abort_unsent(
@@ -928,6 +1015,16 @@ pub trait OperationStore: Send + Sync {
         run: &RunHandle,
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<Operation>>> + Send;
+    /// Consumes this specific permit with the send fence and budget check.
+    fn mark_approved_sent(
+        &self,
+        _claim: &Claim,
+        _operation: &str,
+        _approval: &str,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Err(Error::Unsupported("approved operation dispatch".into())) }
+    }
     /// Every send, including a proven-not-sent replay, requires a fresh fence.
     /// A resource extension may only be sent before the previous lease expires.
     fn mark_sent(
@@ -986,6 +1083,8 @@ pub trait OperationStore: Send + Sync {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotRequest {
+    /// Quota group shared across operation kinds, tenants and Runs.
+    pub provider_quota_group: Option<String>,
     pub key: String,
     pub tenant: String,
     pub run: String,
@@ -1002,11 +1101,18 @@ pub struct QueueEntry {
 }
 #[derive(Clone, Debug)]
 pub struct Capacity {
+    /// Store-wide concurrency for host-assigned provider quota groups.
+    /// An unconfigured group has zero capacity.
+    pub provider_quota: BTreeMap<String, usize>,
     pub global: BTreeMap<OperationKind, usize>,
     pub tenant: BTreeMap<OperationKind, usize>,
     pub run: BTreeMap<OperationKind, usize>,
     pub queue: usize,
     pub tenant_queue: usize,
+    /// Concurrent execution-service Runs per tenant and authenticated source.
+    pub service_source_runs: usize,
+    /// Concurrent execution-service Runs per tenant and authenticated principal.
+    pub service_principal_runs: usize,
 }
 impl Default for Capacity {
     fn default() -> Self {
@@ -1020,11 +1126,14 @@ impl Default for Capacity {
             (OperationKind::Compaction, 2),
         ]);
         Self {
+            provider_quota: BTreeMap::new(),
             global: limits.clone(),
             tenant: limits.clone(),
             run: limits,
             queue: 64,
             tenant_queue: 16,
+            service_source_runs: 8,
+            service_principal_runs: 8,
         }
     }
 }
