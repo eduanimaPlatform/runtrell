@@ -13,6 +13,9 @@ use tracing_subscriber::{
     prelude::*,
 };
 
+// Scoped tracing subscribers rebuild the shared callsite interest cache.
+static OBSERVATION_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
 impl<'a> MakeWriter<'a> for Log {
@@ -52,6 +55,7 @@ async fn pool() -> PgPool {
 
 #[tokio::test(flavor = "current_thread")]
 async fn storage_canary_constraint_failure_logs_safe_fields() {
+    let _observation = OBSERVATION_TEST.lock().await;
     let _outcomes = runtrell::test_outcomes::guard();
     let pool = pool().await;
     let schema = format!("storage_obs_{}", uuid::Uuid::new_v4().simple());
@@ -182,6 +186,7 @@ async fn storage_canary_constraint_failure_logs_safe_fields() {
 
 #[test]
 fn storage_canary_non_database_error_logs_class_without_payload() {
+    let _observation = OBSERVATION_TEST.blocking_lock();
     let _outcomes = runtrell::test_outcomes::guard();
     let canary = "secret-canary-config-41a70b";
     let log = Log::default();
@@ -223,6 +228,7 @@ fn storage_canary_non_database_error_logs_class_without_payload() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn storage_canary_host_filter_suppresses_sqlx_query_and_notice() {
+    let _observation = OBSERVATION_TEST.lock().await;
     let _outcomes = runtrell::test_outcomes::guard();
     let canary = "secret-canary-sqlx-notice-81e3a9";
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
@@ -269,4 +275,92 @@ async fn storage_canary_host_filter_suppresses_sqlx_query_and_notice() {
     assert!(output.contains("class=\"pool\""), "{output}");
     assert!(!output.contains(canary), "sqlx leaked canary: {output}");
     assert!(!output.contains("sqlx::"), "sqlx target leaked: {output}");
+}
+
+#[tokio::test]
+async fn storage_retry_class_distinguishes_postgres_failures() {
+    let _observation = OBSERVATION_TEST.lock().await;
+    let _outcomes = runtrell::test_outcomes::guard();
+    let pool = pool().await;
+    for (state, expected) in [
+        ("40001", Error::TransientStorage),
+        ("40P01", Error::TransientStorage),
+        ("08006", Error::TransientStorage),
+        ("57P01", Error::TransientStorage),
+        ("40003", Error::Storage),
+        ("42P01", Error::Storage),
+        ("28P01", Error::Storage),
+    ] {
+        let error = sqlx::query(&format!("DO $$ BEGIN RAISE SQLSTATE '{state}'; END $$"))
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            storage_error("test.retry_class", error),
+            expected,
+            "{state}"
+        );
+    }
+}
+
+#[test]
+fn storage_retry_class_distinguishes_pool_and_io_failures() {
+    let _observation = OBSERVATION_TEST.blocking_lock();
+    let _outcomes = runtrell::test_outcomes::guard();
+    use std::io::{Error as IoError, ErrorKind};
+    for (error, expected) in [
+        (sqlx::Error::PoolTimedOut, Error::TransientStorage),
+        (sqlx::Error::PoolClosed, Error::Storage),
+        (
+            sqlx::Error::Io(IoError::from(ErrorKind::ConnectionReset)),
+            Error::TransientStorage,
+        ),
+        (
+            sqlx::Error::Io(IoError::from(ErrorKind::PermissionDenied)),
+            Error::Storage,
+        ),
+    ] {
+        assert_eq!(storage_error("test.retry_class", error), expected);
+    }
+}
+
+#[tokio::test]
+async fn renewal_reports_pool_timeout_and_can_retry_before_expiry() {
+    let _observation = OBSERVATION_TEST.lock().await;
+    let _outcomes = runtrell::test_outcomes::guard();
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(1))
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = format!("storage_renew_{}", uuid::Uuid::new_v4().simple());
+    let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
+        .await
+        .unwrap();
+    let account = store
+        .create_account("t", runtrell::Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "renew", account, "input"))
+        .await
+        .unwrap();
+    let original = store.claim(&run, "worker", 0, 100).await.unwrap();
+
+    let connection = pool.acquire().await.unwrap();
+    assert_eq!(
+        store.renew(&original, 1, 100).await,
+        Err(Error::TransientStorage)
+    );
+    drop(connection);
+    let runtrell::RenewOutcome::Renewed(renewed) = store.renew(&original, 2, 100).await.unwrap()
+    else {
+        panic!("claim must remain held");
+    };
+    assert_eq!(renewed.generation, original.generation);
+    assert_eq!(renewed.lease_until, 102);
+    pool.close().await;
+    assert_eq!(store.renew(&renewed, 3, 100).await, Err(Error::Storage));
 }

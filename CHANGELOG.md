@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.0-rc.7
+
+- **Rust API:** PostgreSQL operations return `Error::TransientStorage` for
+  temporary failures. Hosts can retry claim renewal within the last confirmed
+  lease deadline and stop on permanent or unclassified failures.
+- Extend acceptance tests to cover shared Workspace and Artifact recovery after
+  an OCI process is killed, a truncated HTTP body after context compaction,
+  and stop, collection, and settlement through a host Tool.
+- Add a compatibility manifest and a Cargo lockfile pin check for adopters.
+- Rebaseline the catalog and execution-service acceptance trace at rc.6.
+
 ## 0.13.0-rc.6
 
 - Report `BudgetReached` (`budget_reached` in service status) when the

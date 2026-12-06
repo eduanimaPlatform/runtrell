@@ -52,8 +52,12 @@ pub enum Error {
     /// and storage failures must not enter the repair loop.
     #[error("invalid tool input at {path}: {hint}")]
     InvalidToolInput { path: String, hint: String },
+    /// A permanent or unclassified storage failure.
     #[error("storage failed")]
     Storage,
+    /// A temporary storage failure. Retry only operations that are safe to replay.
+    #[error("storage temporarily unavailable")]
+    TransientStorage,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Amount {
