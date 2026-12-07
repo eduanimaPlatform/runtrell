@@ -98,6 +98,74 @@ fn json_http_reply(body: Value) -> String {
         body.len()
     )
 }
+#[cfg(feature = "openai")]
+#[derive(Default)]
+struct ResponsesReplay {
+    required_reasoning: std::collections::HashMap<String, String>,
+}
+
+#[cfg(feature = "openai")]
+impl ResponsesReplay {
+    fn observe(&mut self, response: &str) {
+        let Some((_, body)) = response.split_once("\r\n\r\n") else {
+            return;
+        };
+        let Ok(body) = serde_json::from_str::<Value>(body) else {
+            return;
+        };
+        let mut reasoning = None;
+        for item in body["output"].as_array().into_iter().flatten() {
+            match (item["type"].as_str(), item["id"].as_str()) {
+                (Some("reasoning"), id) => reasoning = id,
+                (Some("function_call" | "message"), Some(id)) => {
+                    if let Some(reasoning) = reasoning {
+                        self.required_reasoning.insert(id.into(), reasoning.into());
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+
+    fn rejection(&self, request: &str) -> Option<String> {
+        if self.required_reasoning.is_empty()
+            || !(request.starts_with("POST /test ")
+                || request.starts_with("POST /test/input_tokens "))
+        {
+            return None;
+        }
+        let (_, body) = request.split_once("\r\n\r\n")?;
+        let body: Value = serde_json::from_str(body).ok()?;
+        let items = body["input"].as_array()?;
+        for item in items {
+            let Some(kind @ ("function_call" | "message")) = item["type"].as_str() else {
+                continue;
+            };
+            let Some(id) = item["id"].as_str() else {
+                continue;
+            };
+            let Some(reasoning) = self.required_reasoning.get(id) else {
+                continue;
+            };
+            if items
+                .iter()
+                .any(|item| item["type"] == "reasoning" && item["id"] == *reasoning)
+            {
+                continue;
+            }
+            let body = json!({"error":{
+                "message":format!("Item '{id}' of type '{kind}' was provided without its required 'reasoning' item: '{reasoning}'."),
+                "type":"invalid_request_error","param":"input","code":null
+            }}).to_string();
+            return Some(format!(
+                "HTTP/1.1 400 Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+        }
+        None
+    }
+}
+
 async fn raw_server_replies(
     responses: Vec<String>,
     minimum: usize,
@@ -106,6 +174,8 @@ async fn raw_server_replies(
     let url = format!("http://{}/test", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         let mut requests = Vec::new();
+        #[cfg(feature = "openai")]
+        let mut replay = ResponsesReplay::default();
         while let Ok(Ok((mut stream, _))) = tokio::time::timeout(
             if requests.is_empty() || requests.len() < minimum {
                 Duration::from_secs(5)
@@ -137,6 +207,15 @@ async fn raw_server_replies(
             }
             requests.push(String::from_utf8(bytes).unwrap());
             let response = &responses[(requests.len() - 1).min(responses.len() - 1)];
+            #[cfg(feature = "openai")]
+            let rejection = replay.rejection(requests.last().unwrap());
+            #[cfg(feature = "openai")]
+            let response = if let Some(rejection) = &rejection {
+                rejection
+            } else {
+                replay.observe(response);
+                response
+            };
             let _ = stream.write_all(response.as_bytes()).await;
         }
         requests
@@ -2772,6 +2851,49 @@ async fn managed_background_resumes_on_an_independent_postgres_pool() {
 
 #[cfg(feature = "openai")]
 #[tokio::test]
+async fn fake_responses_rejects_missing_reasoning_for_identified_items() {
+    let reasoning = json!({"type":"reasoning","id":"rs_fixture","summary":[]});
+    let call = json!({"type":"function_call","id":"fc_fixture","call_id":"first",
+        "name":"lookup","arguments":"{}","status":"completed"});
+    let message = json!({"type":"message","id":"msg_fixture","role":"assistant",
+        "content":[{"type":"output_text","text":"Checking."}],"status":"completed"});
+    let mut replies = vec![json!({"output":[reasoning, call, message]})];
+    replies.extend(std::iter::repeat_n(json!({}), 6));
+    let (url, server) = raw_server_with_replies(replies, 7).await;
+    let client = reqwest::Client::new();
+    let send = |url: String, input| {
+        client
+            .post(url)
+            .header("content-type", "application/json")
+            .body(json!({"input":input}).to_string())
+            .send()
+    };
+    assert_eq!(send(url.clone(), json!([])).await.unwrap().status(), 200);
+    for endpoint in [&url, &format!("{url}/input_tokens")] {
+        for item in [&call, &message] {
+            let response = send(endpoint.clone(), json!([item])).await.unwrap();
+            assert_eq!(response.status(), 400);
+            let kind = item["type"].as_str().unwrap();
+            let id = item["id"].as_str().unwrap();
+            let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+            assert_eq!(
+                body,
+                json!({"error":{
+                    "message":format!("Item '{id}' of type '{kind}' was provided without its required 'reasoning' item: 'rs_fixture'."),
+                    "type":"invalid_request_error","param":"input","code":null
+                }})
+            );
+        }
+        let response = send(endpoint.clone(), json!([reasoning, call, message]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    assert_eq!(server.await.unwrap().len(), 7);
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
 async fn fake_background_retrieval_rejects_encrypted_reasoning_include() {
     let (url, server) = sequence_server(vec![(200, "", json!({}))]).await;
     let response = reqwest::Client::new()
@@ -2885,9 +3007,9 @@ async fn managed_background_contract<S: ControlStore>(
     )
     .unwrap();
     model.0.config.endpoint = url;
-    let message = json!({"type":"message","role":"assistant","status":"completed",
+    let message = json!({"type":"message","role":"assistant",
         "content":[{"type":"output_text","text":"Checking."}]});
-    let call = json!({"type":"function_call","status":"completed","call_id":"call-1",
+    let call = json!({"type":"function_call","call_id":"call-1",
         "name":"lookup","arguments":"{\"q\":1}"});
     let mut next = tool_request();
     next.model = "gpt-6-luna".into();

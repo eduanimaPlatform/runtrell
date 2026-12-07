@@ -412,12 +412,24 @@ impl Adapter {
                 match self.wire {
                     Wire::Responses => {
                         let items = state.content.as_array().ok_or_else(invalid)?;
-                        messages.extend(
-                            items
-                                .iter()
-                                .filter(|item| !self.background() || item["type"] != "reasoning")
-                                .cloned(),
-                        );
+                        if self.background() {
+                            messages.extend(
+                                items
+                                    .iter()
+                                    .filter(|item| item["type"] != "reasoning")
+                                    .cloned()
+                                    .map(|mut item| {
+                                        // Provider IDs can require the reasoning item we skipped.
+                                        if let Some(fields) = item.as_object_mut() {
+                                            fields.remove("id");
+                                            fields.remove("status");
+                                        }
+                                        item
+                                    }),
+                            );
+                        } else {
+                            messages.extend(items.iter().cloned());
+                        }
                     }
                     _ if !state.content.is_null() => messages.push(state.content),
                     _ => (),
