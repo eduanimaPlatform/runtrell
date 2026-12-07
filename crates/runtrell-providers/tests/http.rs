@@ -177,7 +177,35 @@ async fn sequence_server(
                     }
                 }
             }
-            requests.push(String::from_utf8(bytes).unwrap());
+            let request = String::from_utf8(bytes).unwrap();
+            let target = request
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            let (status, headers, body) = if request.starts_with("GET ")
+                && target.starts_with("/test/resp_fixture?")
+                && reqwest::Url::parse(&format!("http://localhost{target}"))
+                    .unwrap()
+                    .query_pairs()
+                    .any(|(key, value)| {
+                        matches!(key.as_ref(), "include" | "include[]")
+                            && value == "reasoning.encrypted_content"
+                    }) {
+                (
+                    400,
+                    "",
+                    json!({"error":{
+                        "message":"Encrypted content cannot be requested for persisted responses.",
+                        "type":"invalid_request_error","param":"include","code":null
+                    }}),
+                )
+            } else {
+                (status, headers, body)
+            };
+            requests.push(request);
             let body = body.to_string();
             let response = format!(
                 "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
@@ -2707,7 +2735,7 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
 async fn managed_background_reserves_before_submit_and_settles_only_once() {
     let _outcomes = runtrell::test_outcomes::guard();
     let store = Arc::new(runtrell::memory::MemoryStore::default());
-    managed_background_contract(store.clone(), std::future::ready(store)).await;
+    managed_background_contract(store.clone(), std::future::ready(store), false).await;
 }
 
 #[cfg(feature = "openai")]
@@ -2727,21 +2755,55 @@ async fn managed_background_resumes_on_an_independent_postgres_pool() {
             .await
             .unwrap(),
     );
-    managed_background_contract(first, async {
-        let other_pool = PgPoolOptions::new().connect(&url).await.unwrap();
-        Arc::new(
-            PgStore::connect(other_pool, &schema, Capacity::default())
-                .await
-                .unwrap(),
-        )
-    })
+    managed_background_contract(
+        first,
+        async {
+            let other_pool = PgPoolOptions::new().connect(&url).await.unwrap();
+            Arc::new(
+                PgStore::connect(other_pool, &schema, Capacity::default())
+                    .await
+                    .unwrap(),
+            )
+        },
+        false,
+    )
     .await;
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn fake_background_retrieval_rejects_encrypted_reasoning_include() {
+    let (url, server) = sequence_server(vec![(200, "", json!({}))]).await;
+    let response = reqwest::Client::new()
+        .get(format!("{url}/resp_fixture"))
+        .query(&[("include[]", "reasoning.encrypted_content")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        serde_json::from_str::<Value>(&response.text().await.unwrap()).unwrap(),
+        json!({"error":{
+            "message":"Encrypted content cannot be requested for persisted responses.",
+            "type":"invalid_request_error","param":"include","code":null
+        }})
+    );
+    server.await.unwrap();
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn managed_background_permanent_poll_rejection_ends_attempt() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let store = Arc::new(runtrell::memory::MemoryStore::default());
+    managed_background_contract(store.clone(), std::future::ready(store), true).await;
 }
 
 #[cfg(feature = "openai")]
 async fn managed_background_contract<S: ControlStore>(
     store: Arc<S>,
     reopen: impl std::future::Future<Output = Arc<S>>,
+    reject_poll: bool,
 ) {
     use runtrell_testkit::{
         BusinessTool, DecisionFinalizer, DecisionValidator, FakePolicy, TestClock,
@@ -2758,19 +2820,31 @@ async fn managed_background_contract<S: ControlStore>(
         "cache_write_tokens":0},"output_tokens":32,"total_tokens":132});
     let mut wrong_id = terminal.clone();
     wrong_id["id"] = json!("resp_unrelated");
-    let (url, http) = sequence_server(vec![
+    let mut responses = vec![
         (
             200,
             "",
             json!({"object":"response.input_tokens","input_tokens":100}),
         ),
         (200, "", pending("queued")),
-        (401, "", json!({"error":{"code":"invalid_key"}})),
-        (200, "", pending("in_progress")),
-        (200, "", wrong_id),
-        (200, "", terminal),
-    ])
-    .await;
+    ];
+    if reject_poll {
+        responses.push((
+            400,
+            "",
+            json!({"error":{
+                "type":"invalid_request_error","code":"invalid_parameter","param":"include"
+            }}),
+        ));
+    } else {
+        responses.extend([
+            (503, "", json!({"error":{"code":"unavailable"}})),
+            (200, "", pending("in_progress")),
+            (200, "", wrong_id),
+            (200, "", terminal),
+        ]);
+    }
+    let (url, http) = sequence_server(responses).await;
 
     let account = store
         .create_account("tenant", Amount::new(10_000_000, 100_000_000), None)
@@ -2811,6 +2885,46 @@ async fn managed_background_contract<S: ControlStore>(
     )
     .unwrap();
     model.0.config.endpoint = url;
+    let message = json!({"type":"message","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":"Checking."}]});
+    let call = json!({"type":"function_call","status":"completed","call_id":"call-1",
+        "name":"lookup","arguments":"{\"q\":1}"});
+    let mut next = tool_request();
+    next.model = "gpt-6-luna".into();
+    next.max_output = 64;
+    next.messages.push(Message {
+        role: "provider".into(),
+        text: String::new(),
+        call_id: None,
+        tool: None,
+        data: json!({"continuation":{
+            "version":1,"run":run,"session":null,"endpoint":model.0.config.endpoint,
+            "model":"gpt-6-luna","wire":"Responses","response_id":"resp_fixture",
+            "content":[
+                {"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":null},
+                message,
+                call
+            ]
+        }}),
+    });
+    next.messages.push(Message {
+        role: "tool".into(),
+        text: "found".into(),
+        call_id: Some("call-1".into()),
+        tool: None,
+        data: Value::Null,
+    });
+    let body = model.0.body(&run, &text(next)).unwrap();
+    assert_eq!(
+        body["input"],
+        json!([
+            {"role":"user","content":[{"type":"input_text","text":"hello"}]},
+            message,
+            call,
+            {"type":"function_call_output","call_id":"call-1","output":"found"}
+        ])
+    );
+
     let runtime = Runtime {
         store: store.clone(),
         model,
@@ -2842,6 +2956,46 @@ async fn managed_background_contract<S: ControlStore>(
         store: store.clone(),
         ..runtime
     };
+    if reject_poll {
+        use runtrell::test_outcomes::{OutcomeException, expect_operations};
+        expect_operations(
+            &run,
+            vec![OutcomeException::unresolved_usage(
+                &operation.request.key,
+                OperationKind::Model,
+                OperationState::Failed,
+                UsageIssue::Missing,
+            )],
+        );
+        let record = runtime.drive(&claim).await.unwrap();
+        assert!(matches!(
+            record.state,
+            RunState::Terminal(Terminal::Failed(_))
+        ));
+        let attempt = store.list_operations(&run).await.unwrap().remove(0);
+        let Some(ExternalResult::Failed {
+            provider_diagnostic: Some(diagnostic),
+            ..
+        }) = attempt.result
+        else {
+            panic!("expected a persisted provider diagnostic");
+        };
+        assert_eq!(diagnostic.phase, ProviderFailurePhase::PollHttpError);
+        assert_eq!(diagnostic.http_status, Some(400));
+        assert_eq!(
+            diagnostic.provider_type.as_deref(),
+            Some("invalid_request_error")
+        );
+        assert_eq!(
+            diagnostic.provider_code.as_deref(),
+            Some("invalid_parameter")
+        );
+        assert_eq!(diagnostic.provider_param.as_deref(), Some("include"));
+        assert!(attempt.unknown_usage);
+        assert_eq!(attempt.send_count, 1);
+        assert_eq!(http.await.unwrap().len(), 3);
+        return;
+    }
     let first_poll = std::time::Instant::now();
     assert!(matches!(
         runtime.drive(&claim).await.unwrap().state,
@@ -2852,7 +3006,7 @@ async fn managed_background_contract<S: ControlStore>(
     assert_eq!(after_lookup.result, operation.result);
     assert_eq!(
         after_lookup.lookup_failure,
-        Some(LookupFailure::Rejected(401))
+        Some(LookupFailure::Rejected(503))
     );
     assert_eq!(after_lookup.usage_outcome(), UsageOutcome::Pending);
     assert!(!after_lookup.unknown_usage);
@@ -2903,12 +3057,15 @@ async fn managed_background_contract<S: ControlStore>(
     let sent: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(sent["background"], true);
     assert_eq!(sent["store"], false);
+    assert!(sent.get("include").is_none());
     assert_eq!(sent["max_output_tokens"], 64);
     assert!(sent.get("prompt_cache_key").is_none());
     assert_eq!(sent["prompt_cache_options"], json!({"mode": "explicit"}));
-    assert!(requests[2..].iter().all(|req| {
-        req.starts_with("GET /test/resp_fixture?include%5B%5D=reasoning.encrypted_content ")
-    }));
+    assert!(
+        requests[2..]
+            .iter()
+            .all(|req| { req.starts_with("GET /test/resp_fixture ") })
+    );
 }
 
 #[cfg(feature = "openai")]

@@ -291,16 +291,22 @@ data handling requirements permit provider-side response retention.
 
 Managed background execution reserves the full request before submitting. The
 driver persists the response ID as soon as the provider acknowledges the
-attempt. Reconciliation uses the same binding to GET that ID with the
-encrypted reasoning continuation included. It checks the response ID before
-accepting pending status, output or usage. Final usage is settled against
+attempt. Reconciliation uses the same binding to GET that ID without an `include`
+query. Background creation also omits `include`. Subsequent requests replay
+messages, function calls, and function outputs from the transcript. They skip
+reasoning items because temporary response storage does not guarantee a
+portable reasoning payload. The driver checks the response ID before accepting
+pending status, output or usage. Final usage is settled against
 the attempt's pinned price. Polling does not extend the request, buy more
 output, or send another POST. Transient polling errors retain the accepted ID
 and reservation. If retrieval returns HTTP 404 or 410, the attempt can enter
 unknown outcome recovery while retaining its response ID for later
-reconciliation. If the initial acknowledgment is lost before the ID is
-persisted, recovery follows the same contract as a synchronous call without a
-saved response.
+reconciliation. HTTP 408 and 429 remain eligible for polling retries. Other
+HTTP 4xx responses fail the attempt with a sanitized `poll_http_error`
+diagnostic. Usage remains unknown because rejection of retrieval does not
+establish whether the accepted request ran. If the initial acknowledgment is
+lost before the ID is persisted, recovery follows the same contract as a
+synchronous call without a saved response.
 
 [OpenAI background mode](https://developers.openai.com/api/docs/guides/background).
 
