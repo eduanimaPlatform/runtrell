@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.0-rc.12
+
+- Cut the PostgreSQL pool-return check to one statement while discarding
+  sessions with open or failed transactions.
+- Remove redundant PostgreSQL savepoints from store-owned transitions.
+  Host transactions and dispatch candidates retain their rollback boundaries.
+- Add an opt-in PostgreSQL service benchmark using a delayed fake model.
+
 ## 0.13.0-rc.11
 
 - Park service Runs in PostgreSQL when operation permits are exhausted. An

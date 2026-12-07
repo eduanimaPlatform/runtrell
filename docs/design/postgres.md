@@ -12,9 +12,15 @@ under that parent lock before allowing the conversation to close. See [Intermedi
 Create pools passed to the PostgreSQL adapter or execution service with
 `runtrell_postgres::pool_options()`, then apply the host's limits and connection
 settings. The release hook discards sessions that still have an open or
-failed transaction after pending SQLx work is flushed. Keep the release hook,
-reserve the `runtrell.pool_probe` setting for it, and leave new sessions idle
-after connection setup.
+failed transaction after pending SQLx work is flushed. The hook sends one
+standalone PostgreSQL `DO` statement in PL/pgSQL. The pool role needs the default
+`USAGE` privilege on that language. Keep the release hook and leave new
+sessions idle after connection setup.
+
+Standalone store transitions use their own transaction as the rollback
+boundary. Host-supplied transactions retain an operation savepoint. Service
+dispatch retains a savepoint per candidate so a rejected candidate releases
+its locks and provisional writes before dispatch considers the next one.
 
 ## Service capacity waits
 
@@ -411,3 +417,36 @@ authorization policy and use `Runtime::drive_claimed` for runtime steps. Return 
 `WorkerYield` only after checkpoint and workspace changes are durable and any
 outstanding external effects are recoverable. Acquire a `WorkerResources` permit
 for each memory-intensive stage and retain it until the stage actually ends.
+
+## Service benchmark
+
+On Linux, start an isolated PostgreSQL 18 server with
+`shared_preload_libraries=pg_stat_statements`. Use a disposable database whose
+role can install the extension. Build the release test and run it with one
+available CPU (CPU 0 in this example).
+
+```sh
+cargo test --release -p runtrell-postgres --locked --test service_queue --no-run
+RUNTRELL_TEST_DATABASE_URL=postgres://localhost/runtrell_bench \
+  taskset -c 0 cargo test --release -p runtrell-postgres --locked --test service_queue \
+  --config 'target."cfg(unix)".runner=["env"]' -- \
+  --exact benchmark::postgres_service_benchmark --ignored --nocapture
+```
+
+The default workload is 64 admitted Runs, one worker, a 100 ms fake model
+delay, a three-second lease, and one settled model operation per Run. Set `RUNTRELL_BENCH_RUNS` to
+change the workload. The timed window includes claims, lease renewal, model
+dispatch and settlement, completion, and worker handoff. The control pool has
+two connections and the handler pool has eight. Report several samples.
+
+To measure wire round trips, pass the emitted test executable to
+`python3 tools/postgres-service-round-trips.py /absolute/path/to/service_queue-HASH`.
+Use a disposable PostgreSQL URL with host `127.0.0.1`. This measures the
+server's `ReadyForQuery` replies for worker connections between counter
+snapshots. It includes driver exchanges such as prepares and checkout pings.
+Use the direct benchmark for timing comparisons since the proxy adds latency.
+
+`pg_stat_statements` measures database SQL calls. The WAL delta covers the disposable cluster, so keep other traffic off it. Final
+state and checkpoint sizes report stored payloads. SQLx acquire time includes
+waiting for an available connection and its checkout checks. Worker CPU time
+comes from the Linux scheduler for the single current-thread Tokio runtime.

@@ -30,35 +30,34 @@ use observation::storage_error as storage;
 /// Creates pool options that discard connections with abandoned transactions.
 ///
 /// Use these options for pools passed to [`PgStore::initialize`] or
-/// [`PgStore::connect`]. Do not replace the release hook or set the reserved
-/// `runtrell.pool_probe` session parameter. Connection setup hooks must leave
-/// new connections idle.
+/// [`PgStore::connect`]. Keep the release hook and the default `USAGE`
+/// privilege on PL/pgSQL. Connection setup hooks must leave new connections
+/// idle.
 pub fn pool_options() -> PgPoolOptions {
     PgPoolOptions::new().after_release(|conn, _| Box::pin(connection_is_idle(conn)))
 }
 
 async fn connection_is_idle(conn: &mut PgConnection) -> std::result::Result<bool, sqlx::Error> {
-    // The first query drains pending replies and any rollback queued by SQLx.
-    // Its local setting survives the statement only inside an explicit transaction.
-    let probe = sqlx::query("SELECT set_config('runtrell.pool_probe', 'active', true)")
-        .execute(&mut *conn)
-        .await;
-    if let Err(error) = probe {
-        if error
-            .as_database_error()
-            .and_then(|db| db.code())
-            .as_deref()
-            == Some("25P02")
+    // SQLx drains pending replies and queued rollbacks before sending this
+    // standalone command. PostgreSQL only permits transaction control inside
+    // DO when the command starts outside an explicit transaction.
+    let probe =
+        sqlx::Executor::execute(conn, "DO LANGUAGE plpgsql $$ BEGIN ROLLBACK; END $$").await;
+    match probe {
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(
+                error
+                    .as_database_error()
+                    .and_then(|db| db.code())
+                    .as_deref(),
+                Some("2D000" | "25P02")
+            ) =>
         {
-            return Ok(false);
+            Ok(false)
         }
-        return Err(error);
+        Err(error) => Err(error),
     }
-    sqlx::query_scalar(
-        "SELECT current_setting('runtrell.pool_probe', true) IS DISTINCT FROM 'active'",
-    )
-    .fetch_one(conn)
-    .await
 }
 
 #[derive(Clone)]
