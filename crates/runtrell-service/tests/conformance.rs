@@ -356,7 +356,10 @@ async fn assert_error(
 #[ignore = "subprocess fixture launched by durable_dual_transport_conformance"]
 async fn admission_response_loss_child() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
-    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let capacity = Capacity {
         queue: 1,
         tenant_queue: 1,
@@ -378,7 +381,10 @@ async fn admission_response_loss_child() {
 async fn durable_dual_transport_conformance() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
         .expect("use the disposable PostgreSQL test runner");
-    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = "execution_service_conformance";
     let capacity = Capacity {
         queue: 1,
@@ -414,9 +420,16 @@ async fn durable_dual_transport_conformance() {
         .status()
         .unwrap();
     assert_eq!(child.code(), Some(23));
-    let reopened = Store::connect(sqlx::PgPool::connect(&url).await.unwrap(), schema, capacity)
-        .await
-        .unwrap();
+    let reopened = Store::connect(
+        runtrell_postgres::pool_options()
+            .connect(&url)
+            .await
+            .unwrap(),
+        schema,
+        capacity,
+    )
+    .await
+    .unwrap();
     let service = Service::new(reopened, policy);
     let app = service.clone().http();
     let (mut client, server) = start_grpc(service).await;
@@ -964,17 +977,17 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
 
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
         .expect("use the disposable PostgreSQL test runner");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
         .unwrap();
-    let control_pool = sqlx::postgres::PgPoolOptions::new()
+    let control_pool = runtrell_postgres::pool_options()
         .max_connections(2)
         .connect(&url)
         .await
         .unwrap();
-    let handler_pool = sqlx::postgres::PgPoolOptions::new()
+    let handler_pool = runtrell_postgres::pool_options()
         .max_connections(2)
         .connect(&url)
         .await
@@ -1154,7 +1167,10 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
 async fn business_key_is_independent_of_service_receipts_and_embedded_admission() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
         .expect("use the disposable PostgreSQL test runner");
-    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = "execution_service_business_key";
     let capacity = Capacity::default();
     let store = Store::initialize(pool.clone(), schema, capacity.clone())

@@ -7,7 +7,7 @@ use runtrell::{
 };
 use runtrell_postgres::{PgStore, RunErasureState};
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -21,7 +21,7 @@ struct Env {
     data: DataStore,
 }
 async fn env() -> Env {
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(12)
         .connect(&std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("isolated test database"))
         .await
@@ -456,7 +456,10 @@ impl RunPayloadStore for CrashPayload {
 async fn crash_child() {
     let _outcomes = runtrell::test_outcomes::guard();
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = std::env::var("RT_ERASE_SCHEMA").unwrap();
     let store = PgStore::connect(pool, &schema, Capacity::default())
         .await

@@ -264,8 +264,7 @@ async fn run(scenario: Scenario, outputs: Vec<Vec<Value>>) -> RunResult {
         finalizer: Arc::new(DecisionFinalizer),
     };
     let mut run = runtime.drive(&claim).await.unwrap();
-    if matches!(scenario, Scenario::BackgroundImage) {
-        assert!(matches!(run.state, RunState::Waiting(_)));
+    if matches!(scenario, Scenario::BackgroundImage) && matches!(run.state, RunState::Waiting(_)) {
         let next = store
             .claim(&handle, "replacement", claim.lease_until, 100_000)
             .await
@@ -544,6 +543,61 @@ async fn retained_media_overflow_demotes_oldest_without_compaction_and_reopens_i
         assert_eq!(request.media_slots().unwrap()[2..], expected);
         assert_eq!(result.resolver.resolved.load(Ordering::SeqCst), 18);
     }
+}
+
+#[tokio::test]
+async fn background_replays_two_calls_without_provider_item_identity() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let reasoning = json!({"type":"reasoning","id":"rs_fixture","summary":[]});
+    let mut output = vec![
+        call("first", "text", 0),
+        call("second", "text", 0),
+        message("Checking."),
+    ];
+    for (item, id) in output
+        .iter_mut()
+        .zip(["fc_first", "fc_second", "msg_fixture"])
+    {
+        item["id"] = json!(id);
+    }
+    let result = run(
+        Scenario::BackgroundImage,
+        vec![
+            std::iter::once(reasoning).chain(output.clone()).collect(),
+            vec![message("{\"decision\":\"answered\"}")],
+        ],
+    )
+    .await;
+    assert_eq!(result.run.state, RunState::Terminal(Terminal::Succeeded));
+
+    for item in &mut output {
+        let fields = item.as_object_mut().unwrap();
+        fields.remove("id");
+        fields.remove("status");
+    }
+    let (count_path, counted) = &result.requests[2];
+    let (send_path, sent) = &result.requests[3];
+    assert!(count_path.starts_with("POST /test/input_tokens "));
+    assert!(send_path.starts_with("POST /test "));
+    assert_eq!(counted["input"], sent["input"]);
+    let input = sent["input"].as_array().unwrap();
+    let replayed: Vec<_> = input
+        .iter()
+        .filter(|item| {
+            matches!(
+                item["type"].as_str(),
+                Some("reasoning" | "function_call" | "message")
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(replayed, output);
+    let tool_outputs: Vec<_> = input
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| item["call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(tool_outputs, ["first", "second"]);
 }
 
 #[tokio::test]

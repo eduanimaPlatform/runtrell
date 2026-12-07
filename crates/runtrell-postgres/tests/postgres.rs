@@ -1,7 +1,6 @@
 use runtrell::test_outcomes::{OutcomeException, expect_operations};
 use runtrell::*;
 use runtrell_postgres::PgStore;
-use sqlx::postgres::PgPoolOptions;
 
 #[tokio::test]
 async fn file_execution_failures_are_model_repairable() {
@@ -42,7 +41,7 @@ async fn saved_file_failure_recovers_without_reexecution() {
     let _outcomes = runtrell::test_outcomes::guard();
     let (_, schema, store, _, _) = setup().await;
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -94,7 +93,7 @@ async fn driver_automatic_context_reopens_with_independent_pool() {
     let (pool, schema, store, _, _) = setup().await;
     let store = Arc::new(store);
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
-    let independent = PgPoolOptions::new()
+    let independent = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -113,7 +112,7 @@ async fn empty_database_initializes_and_reopens() {
     let _outcomes = runtrell::test_outcomes::guard();
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
         .expect("RUNTRELL_TEST_DATABASE_URL must name the dedicated disposable database");
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -135,7 +134,7 @@ async fn empty_database_initializes_and_reopens() {
 async fn setup() -> (sqlx::PgPool, String, PgStore, String, Claim) {
     let url =
         std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("RUNTRELL_TEST_DATABASE_URL required");
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(6)
         .connect(&url)
         .await
@@ -331,7 +330,7 @@ async fn independent_connections_compete_for_all_ancestor_balances() {
     let c1 = s.claim(&h1, "one", 0, 100).await.unwrap();
     let c2 = s.claim(&h2, "two", 0, 100).await.unwrap();
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
-    let second_pool = PgPoolOptions::new()
+    let second_pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -440,7 +439,10 @@ async fn queue_slots_fairness_and_cleanup_survive_all_connections_being_discarde
     drop(s);
     pool.close().await;
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
-    let new_pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let new_pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let s = PgStore::initialize(new_pool, &schema, Capacity::default())
         .await
         .unwrap();
@@ -484,7 +486,7 @@ async fn different_tokio_runtimes_share_one_durable_reservation_authority() {
                 .build()
                 .unwrap()
                 .block_on(async {
-                    let pool = PgPoolOptions::new()
+                    let pool = runtrell_postgres::pool_options()
                         .max_connections(1)
                         .connect(&url)
                         .await
@@ -690,7 +692,10 @@ async fn fresh_pool_and_agent_runtime_recover_lost_reply_without_second_model_se
     drop(rt);
     pool.close().await;
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
-    let new_pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let new_pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let store = Arc::new(
         PgStore::initialize(new_pool, &schema, Capacity::default())
             .await
@@ -934,7 +939,10 @@ async fn shared_provider_quota_spans_kinds_and_independent_stores() {
         .await
         .unwrap();
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
-    let other_pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let other_pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let second = PgStore::connect(other_pool, &schema, capacity)
         .await
         .unwrap();
@@ -1191,7 +1199,7 @@ async fn unrelated_run_update_finishes_while_another_run_row_is_locked() {
 async fn parallel_store() -> (sqlx::PgPool, String, PgStore) {
     let url =
         std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated test database required");
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(24)
         .connect(&url)
         .await
@@ -1601,7 +1609,7 @@ fn repair_checkpoint_reopens_with_independent_pool_and_runtime() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("disposable database required");
     let first = executor();
     let (h, account, checkpoint) = first.block_on(async {
-        let pool = PgPoolOptions::new()
+        let pool = runtrell_postgres::pool_options()
             .max_connections(4)
             .connect(&url)
             .await
@@ -1650,7 +1658,7 @@ fn repair_checkpoint_reopens_with_independent_pool_and_runtime() {
     drop(first);
     let second = executor();
     second.block_on(async {
-        let pool = PgPoolOptions::new()
+        let pool = runtrell_postgres::pool_options()
             .max_connections(4)
             .connect(&url)
             .await
@@ -1720,7 +1728,7 @@ fn json_syntax_repair_reopens_with_independent_pool_and_runtime() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("disposable database required");
     let first = executor();
     let (h, account, checkpoint) = first.block_on(async {
-        let pool = PgPoolOptions::new()
+        let pool = runtrell_postgres::pool_options()
             .max_connections(4)
             .connect(&url)
             .await
@@ -1783,7 +1791,7 @@ fn json_syntax_repair_reopens_with_independent_pool_and_runtime() {
     drop(first);
     let second = executor();
     second.block_on(async {
-        let pool = PgPoolOptions::new()
+        let pool = runtrell_postgres::pool_options()
             .max_connections(4)
             .connect(&url)
             .await
@@ -1943,4 +1951,72 @@ async fn approval_permit_is_durable_and_consumed_with_dispatch() {
         .unwrap();
     assert!(settled.settled);
     assert_eq!(settled.send_count, 1);
+}
+
+#[tokio::test]
+async fn abandoned_transactions_are_discarded_before_reads_and_writes() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = format!("abandoned_{}", uuid::Uuid::new_v4().simple());
+    let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
+        .await
+        .unwrap();
+    let account = store
+        .create_account("t", Amount::new(1000, 1000), None)
+        .await
+        .unwrap();
+    let spec = RunSpec::new("t", "existing", account.clone(), "input");
+    let existing = store.start(spec.clone()).await.unwrap();
+
+    for failed in [false, true] {
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+        let abandoned_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        if failed {
+            let error = sqlx::query("SELECT 1/0")
+                .execute(&mut *conn)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("22012")
+            );
+        }
+        drop(conn);
+
+        assert_eq!(
+            store.find_request(&spec).await.unwrap(),
+            Some(existing.clone())
+        );
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_ne!(pid, abandoned_pid, "read must use a fresh backend");
+    }
+
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN READ ONLY")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    let write = RunSpec::new("t", "new", account, "input");
+    let written = store.start(write.clone()).await.unwrap();
+    let observer = runtrell_postgres::pool_options()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let observer = PgStore::connect(observer, &schema, Capacity::default())
+        .await
+        .unwrap();
+    assert_eq!(observer.find_request(&write).await.unwrap(), Some(written));
 }

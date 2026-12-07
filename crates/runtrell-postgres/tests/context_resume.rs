@@ -3,7 +3,7 @@ use runtrell::{assembly::ValidationChain, *};
 use runtrell_postgres::PgStore;
 use runtrell_testkit::{BusinessTool, DecisionFinalizer, FakeModel, FakePolicy, TestClock};
 use serde_json::json;
-use sqlx::postgres::PgPoolOptions;
+
 use std::sync::Arc;
 
 async fn drive(store: Arc<PgStore>, claim: &Claim, answer: i32, now: u64) -> RunRecord {
@@ -31,7 +31,10 @@ async fn drive(store: Arc<PgStore>, claim: &Claim, answer: i32, now: u64) -> Run
 async fn context_prefix_survives_process_restart() {
     let _outcomes = runtrell::test_outcomes::guard();
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = format!("context_{}", uuid::Uuid::new_v4().simple());
     let store = Arc::new(
         PgStore::initialize(pool, &schema, Capacity::default())
@@ -102,7 +105,10 @@ async fn context_prefix_survives_process_restart() {
 async fn no_progress_survives_process_restart_and_compaction() {
     let _outcomes = runtrell::test_outcomes::guard();
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = format!("repair_{}", uuid::Uuid::new_v4().simple());
     let store = Arc::new(
         PgStore::initialize(pool, &schema, Capacity::default())
@@ -161,7 +167,10 @@ async fn resume_context_in_child_process() {
         return;
     };
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let store = Arc::new(
         PgStore::initialize(pool, &schema, Capacity::default())
             .await

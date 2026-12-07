@@ -327,7 +327,7 @@ async fn pg_img26_author_cost_settles_once_and_unknown_author_recovers_without_s
     use runtrell_testkit::FakeModel;
     let database =
         std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("Images 2.6 Pg acceptance never skips");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&database)
         .await

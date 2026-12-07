@@ -295,7 +295,10 @@ attempt. Reconciliation uses the same binding to GET that ID without an `include
 query. Background creation also omits `include`. Subsequent requests replay
 messages, function calls, and function outputs from the transcript. They skip
 reasoning items because temporary response storage does not guarantee a
-portable reasoning payload. The driver checks the response ID before accepting
+portable reasoning payload. Replayed provider items omit `id` and `status`
+so they do not refer back to discarded reasoning. Function calls retain
+`call_id` for matching tool outputs. Input-token counting uses the same
+continuation input as creation. The driver checks the response ID before accepting
 pending status, output or usage. Final usage is settled against
 the attempt's pinned price. Polling does not extend the request, buy more
 output, or send another POST. Transient polling errors retain the accepted ID

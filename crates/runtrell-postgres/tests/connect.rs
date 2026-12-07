@@ -6,10 +6,7 @@ mod support;
 use runtrell::*;
 use runtrell_postgres::PgStore;
 use serde_json::Value;
-use sqlx::{
-    PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{PgPool, postgres::PgConnectOptions};
 
 const SNAPSHOT: &str = "SELECT jsonb_build_object(\
     'config', (SELECT jsonb_agg(to_jsonb(c)) FROM {s}.schema_config c),\
@@ -32,7 +29,7 @@ impl Env {
     async fn new() -> Self {
         let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
         let options: PgConnectOptions = url.parse().unwrap();
-        let admin = PgPoolOptions::new()
+        let admin = runtrell_postgres::pool_options()
             .max_connections(4)
             .connect_with(options.clone())
             .await
@@ -62,7 +59,7 @@ impl Env {
             "CREATE ROLE {name} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD '{password}'"
         ))
         .await;
-        let pool = PgPoolOptions::new()
+        let pool = runtrell_postgres::pool_options()
             .max_connections(2)
             .connect_with(self.options.clone().username(&name).password(&password))
             .await

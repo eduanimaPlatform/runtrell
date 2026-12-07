@@ -8,7 +8,7 @@ use runtrell::data::{
 };
 use runtrell::*;
 use runtrell_postgres::PgStore;
-use sqlx::postgres::PgPoolOptions;
+
 use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -108,7 +108,7 @@ impl Drop for Container {
 
 async fn pool() -> sqlx::PgPool {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    PgPoolOptions::new()
+    runtrell_postgres::pool_options()
         .max_connections(2)
         .connect(&url)
         .await

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.13.0-rc.10
+
+- Strip provider item IDs and statuses from managed OpenAI Responses background
+  continuations before creation and input-token counting. Replayed messages and
+  tool calls keep their content, and tool outputs still match by `call_id`.
+  Background continuations carry no reasoning items. Synchronous Responses
+  continuations still replay encrypted reasoning.
+
+- Discard PostgreSQL connections returned with open or failed transactions
+  when using `runtrell_postgres::pool_options()`, including after cancellation
+  during transaction startup.
+- Set PostgreSQL read-only and snapshot isolation characteristics in the
+  opening `BEGIN` statement.
+
 ## 0.13.0-rc.9
 
 - Retrieve managed OpenAI Responses background results without requesting

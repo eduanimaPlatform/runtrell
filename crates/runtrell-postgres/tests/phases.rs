@@ -4,11 +4,11 @@ use runtrell::*;
 use runtrell_postgres::PgStore;
 use runtrell_testkit::{DecisionValidator, phase_contracts};
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use std::sync::Arc;
 
 async fn store() -> (PgPool, String, PgStore) {
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .connect(&std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("isolated test database"))
         .await
         .unwrap();

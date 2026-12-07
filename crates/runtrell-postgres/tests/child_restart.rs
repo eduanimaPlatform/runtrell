@@ -4,7 +4,7 @@ use runtrell_postgres::PgStore;
 use runtrell_testkit::{
     BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
 };
-use sqlx::postgres::PgPoolOptions;
+
 use std::io::{BufRead, BufReader};
 mod support;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ fn child_restart_across_processes() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let pool = PgPoolOptions::new()
+        let pool = runtrell_postgres::pool_options()
             .connect(
                 &std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required"),
             )

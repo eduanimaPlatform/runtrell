@@ -691,7 +691,10 @@ async fn outcome_matrix_memory() {
 async fn outcome_matrix_postgres() {
     let outcomes = runtrell::test_outcomes::guard();
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("disposable test database");
-    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema: String = sqlx::query_scalar(
         "SELECT 'outcome_contract_' || replace(gen_random_uuid()::text, '-', '')",
     )

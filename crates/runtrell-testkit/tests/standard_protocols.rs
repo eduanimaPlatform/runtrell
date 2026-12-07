@@ -9,11 +9,13 @@ use runtrell::{
 use runtrell_testkit::{BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, TestClock};
 use serde_json::{Value, json};
 use std::{
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
+    net::TcpListener,
     process::Command,
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -68,6 +70,7 @@ type RuntimeTurn = (
 enum ToolSetup {
     Local(RegisteredTool),
     Mcp(&'static str),
+    McpCancellation(SocketAddr),
 }
 
 struct Host {
@@ -88,7 +91,7 @@ impl SessionHost for Host {
         }
         match (&self.tool, request.mcp_servers.as_slice()) {
             (ToolSetup::Local(tool), []) => Ok(tool.clone()),
-            (ToolSetup::Mcp(mode), [McpServer::Stdio(server)])
+            (setup, [McpServer::Stdio(server)])
                 if server.name == "approved-status"
                     && server.command == std::path::Path::new("/approved/status")
                     && server.args.is_empty()
@@ -96,7 +99,17 @@ impl SessionHost for Host {
             {
                 // Resolve the approved descriptor to the fixture command
                 // selected by the host. The client never supplies the launcher.
-                Ok(RegisteredTool::new(mcp_tool(mode).await))
+                let connection = match setup {
+                    ToolSetup::Mcp(mode) => mcp_connection(mode).await,
+                    ToolSetup::McpCancellation(address) => {
+                        connect_mcp(modern_server("cancel", Some(*address))).await
+                    }
+                    ToolSetup::Local(_) => return Err(Error::PermissionDenied),
+                };
+                let tool = connection
+                    .bind_tool("remote.status", status_descriptor())
+                    .unwrap();
+                Ok(RegisteredTool::new(tool))
             }
             _ => Err(Error::PermissionDenied),
         }
@@ -527,8 +540,13 @@ async fn stdio_rejects_legacy_only_server_without_fallback() {
     ));
 }
 
-fn modern_server(mode: &str) -> Command {
-    let mut command = stdio_server(
+fn modern_server(mode: &str, control: Option<SocketAddr>) -> Command {
+    let mut command = Command::new(if control.is_some() {
+        "/bin/bash"
+    } else {
+        "/bin/sh"
+    });
+    command.env_clear().env("PATH", "/usr/bin:/bin").args(["-ec",
         r#"
         request() {
             read -r line
@@ -554,38 +572,43 @@ fn modern_server(mode: &str) -> Command {
         respond '{"resultType":"complete","tools":[{"name":"remote.status","description":"Status","inputSchema":{"type":"object"}}]}'
         request tools/call
         case "$line" in *'"name":"remote.status"'*'"arguments":{}'*) ;; *) exit 5;; esac
-        if [ "$MODE" = slow ]; then
-            while read -r line; do :; done
+        if [ "$MODE" = cancel ]; then
+            # Opening the control stream acknowledges receipt of tools/call.
+            exec 3<>"/dev/tcp/127.0.0.1/$CONTROL_PORT"
+            read -r release <&3
+            test "$release" = release
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"No tool result available"}}\n' "$id"
         else
             respond '{"resultType":"complete","content":[{"type":"text","text":"available"}]}'
             if [ "$MODE" = dynamic ]; then
                 printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":%s}}}\n' "$subscription"
             fi
-            while read -r line; do :; done
         fi
+        while read -r line; do :; done
     "#,
-    );
+    ]);
+    if let Some(address) = control {
+        command.env("CONTROL_PORT", address.port().to_string());
+    }
     command.env("MODE", mode);
     command
 }
 
 async fn mcp_connection(mode: &str) -> Arc<McpClient> {
-    let connection = Arc::new(
-        McpClient::connect_stdio(
-            if mode == "official" {
-                let path = std::env::var_os("RUNTRELL_MCP_PEER")
-                    .expect("build the mcp_stdio_peer example and set RUNTRELL_MCP_PEER");
-                let mut command = Command::new(path);
-                command.env_clear();
-                command
-            } else {
-                modern_server(mode)
-            },
-            TIMEOUT,
-        )
-        .await
-        .unwrap(),
-    );
+    let command = if mode == "official" {
+        let path = std::env::var_os("RUNTRELL_MCP_PEER")
+            .expect("build the mcp_stdio_peer example and set RUNTRELL_MCP_PEER");
+        let mut command = Command::new(path);
+        command.env_clear();
+        command
+    } else {
+        modern_server(mode, None)
+    };
+    connect_mcp(command).await
+}
+
+async fn connect_mcp(command: Command) -> Arc<McpClient> {
+    let connection = Arc::new(McpClient::connect_stdio(command, TIMEOUT).await.unwrap());
     assert_eq!(
         connection.tools().keys().collect::<Vec<_>>(),
         ["remote.status"]
@@ -597,13 +620,6 @@ fn status_descriptor() -> ToolDescriptor {
     let mut descriptor = BusinessTool::new("status").descriptor();
     descriptor.timeout = 3_000;
     descriptor
-}
-
-async fn mcp_tool(mode: &str) -> impl Tool {
-    mcp_connection(mode)
-        .await
-        .bind_tool("remote.status", status_descriptor())
-        .unwrap()
 }
 
 #[tokio::test]
@@ -669,14 +685,32 @@ async fn mcp_tool_is_never_sent_without_an_approval_route() {
 
 #[tokio::test]
 async fn acp_cancellation_of_mcp_send_does_not_claim_physical_stop() {
-    let (host, mut client, agent) = start(ToolSetup::Mcp("slow"), true).await;
+    let control = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (host, mut client, agent) = start(
+        ToolSetup::McpCancellation(control.local_addr().unwrap()),
+        true,
+    )
+    .await;
     let session = client.mcp_session(2).await;
     client.prompt(3, &session).await;
     let (permission, _) = client.permission().await;
     client.select(&permission, "allow-once").await;
     let dispatch = client.next().await;
     assert_eq!(dispatch["params"]["update"]["status"], "in_progress");
+    let (mut peer, _) = tokio::time::timeout(TIMEOUT, control.accept())
+        .await
+        .expect("the MCP peer must receive tools/call")
+        .unwrap();
     client.cancel(&session).await;
+    let run = host.runs.lock().unwrap()[0].clone();
+    tokio::time::timeout(TIMEOUT, async {
+        while host.store.get(&run).await.unwrap().cancel.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the runtime must persist cancellation while the MCP call is outstanding");
+    peer.write_all(b"release\n").await.unwrap();
     let (_, done) = client.until_response(3).await;
     assert_eq!(done["result"]["stopReason"], "cancelled", "{done}");
     assert_eq!(

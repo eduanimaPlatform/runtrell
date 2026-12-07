@@ -6,13 +6,13 @@ mod support;
 use runtrell::*;
 use runtrell_postgres::PgStore;
 use runtrell_testkit::settlement_contracts;
-use sqlx::postgres::PgPoolOptions;
+
 use std::sync::Arc;
 
 async fn two_stores() -> (Arc<PgStore>, Arc<PgStore>) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
     let schema = format!("settlement_{}", uuid::Uuid::new_v4().simple());
-    let first = PgPoolOptions::new()
+    let first = runtrell_postgres::pool_options()
         .max_connections(8)
         .connect(&url)
         .await
@@ -22,7 +22,7 @@ async fn two_stores() -> (Arc<PgStore>, Arc<PgStore>) {
             .await
             .unwrap(),
     );
-    let second = PgPoolOptions::new()
+    let second = runtrell_postgres::pool_options()
         .max_connections(8)
         .connect(&url)
         .await
@@ -67,7 +67,7 @@ fn initialize_adds_the_audit_column_to_an_existing_runtime_and_connect_requires_
         let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
         let (store, _) = two_stores().await;
         let _ = store;
-        let pool = PgPoolOptions::new()
+        let pool = runtrell_postgres::pool_options()
             .max_connections(2)
             .connect(&url)
             .await

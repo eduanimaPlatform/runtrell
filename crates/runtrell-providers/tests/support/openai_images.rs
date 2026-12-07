@@ -592,7 +592,7 @@ async fn pg_openai_image_failures_settle_or_hold_with_provider_evidence() {
     use runtrell_testkit::FakeModel;
     let database =
         std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("OpenAI Pg acceptance never skips");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&database)
         .await

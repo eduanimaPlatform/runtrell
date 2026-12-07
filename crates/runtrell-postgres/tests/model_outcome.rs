@@ -2,7 +2,7 @@
 use runtrell::Capacity;
 use runtrell_postgres::PgStore;
 use runtrell_testkit::model_outcome_contracts::*;
-use sqlx::postgres::PgPoolOptions;
+
 use std::sync::Arc;
 
 #[tokio::test]
@@ -11,7 +11,10 @@ async fn model_outcome_recovery() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
     let schema = format!("model_outcome_{}", uuid::Uuid::new_v4().simple());
     let connect = || async {
-        let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+        let pool = runtrell_postgres::pool_options()
+            .connect(&url)
+            .await
+            .unwrap();
         Arc::new(
             PgStore::initialize(pool, &schema, Capacity::default())
                 .await

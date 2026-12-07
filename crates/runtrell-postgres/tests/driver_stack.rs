@@ -2,7 +2,7 @@
 use runtrell::{Capacity, data::*};
 use runtrell_postgres::PgStore;
 use runtrell_testkit::{driver_contracts, image_contracts};
-use sqlx::postgres::PgPoolOptions;
+
 use std::{future::Future, sync::Arc};
 
 fn small_stack<F: Future<Output = ()>>(
@@ -23,13 +23,19 @@ fn small_stack<F: Future<Output = ()>>(
                 let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
                     .expect("small-stack Pg tests never skip");
                 let schema = format!("driver_stack_{}", uuid::Uuid::new_v4().simple());
-                let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+                let pool = runtrell_postgres::pool_options()
+                    .connect(&url)
+                    .await
+                    .unwrap();
                 let store = Arc::new(
                     PgStore::initialize(pool, &schema, Capacity::default())
                         .await
                         .unwrap(),
                 );
-                let independent = PgPoolOptions::new().connect(&url).await.unwrap();
+                let independent = runtrell_postgres::pool_options()
+                    .connect(&url)
+                    .await
+                    .unwrap();
                 let reopened = Arc::new(
                     PgStore::initialize(independent, &schema, Capacity::default())
                         .await

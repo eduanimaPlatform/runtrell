@@ -548,7 +548,7 @@ async fn pg_documents_checkpoint_history_and_response_loss_recovery() {
     };
     let database =
         std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("document Pg integration never skips");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&database)
         .await
@@ -642,7 +642,7 @@ async fn pg_documents_checkpoint_history_and_response_loss_recovery() {
                 assert!(!ops[0].settled);
                 drop(runtime);
                 drop(store);
-                let independent = sqlx::postgres::PgPoolOptions::new()
+                let independent = runtrell_postgres::pool_options()
                     .max_connections(4)
                     .connect(&database)
                     .await
@@ -828,7 +828,7 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
     use runtrell_postgres::PgStore;
     use runtrell_testkit::{DecisionFinalizer, DecisionValidator, FakePolicy, TestClock};
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("Pg tests never skip");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
