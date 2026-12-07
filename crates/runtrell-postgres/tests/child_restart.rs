@@ -151,7 +151,7 @@ fn child_restart_across_processes() {
                                 0,
                                 "worker exited before stop point"
                             );
-                            if let Some(receipt) = line.strip_prefix("RUNTRELL_CHILD_READY ") {
+                            if let Some((_, receipt)) = line.split_once("RUNTRELL_CHILD_READY ") {
                                 let id = receipt.trim();
                                 if id != "-" {
                                     let handle = RunHandle {

@@ -673,6 +673,27 @@ impl<
             }
             deadline = Some(deadline.map_or(retry_deadline, |current| current.min(retry_deadline)));
         }
+        let mut ctx = ctx;
+        ctx.deadline = deadline;
+        if (op.request.kind == OperationKind::Tool
+            || op.request.kind == OperationKind::Sandbox && op.request.scope.is_some())
+            && let Some(tool) = self.tools.iter().find(|tool| {
+                tool.descriptor().name == op.request.target && tool.requires_dispatch_preparation()
+            })
+        {
+            let preparation =
+                Box::pin(self.bounded(tool.prepare_dispatch(&ctx, &op.request.input), deadline))
+                    .await;
+            match preparation {
+                Some(Ok(())) => {}
+                Some(Err(Error::RequestByteLimit)) if op.is_unsent_intent() => {
+                    bx(|| self.store.abort_unsent(c, &op.id, self.clock.now())).await?;
+                    return Err(Error::RequestByteLimit);
+                }
+                Some(Err(error)) => return Err(error),
+                None => return Err(Error::Pending("tool preparation deadline".into())),
+            }
+        }
         let now = self.clock.now();
         if op.request.extension_expired(now) && !recovery {
             return bx(|| self.store.abort_unsent(c, &op.id, now)).await;
@@ -687,8 +708,6 @@ impl<
             return Err(error);
         }
         self.observe_dispatch(&op);
-        let mut ctx = ctx;
-        ctx.deadline = deadline;
         ctx.managed_send = ManagedSend::new(c, &op);
         let send = ctx.managed_send.clone();
         let mut started = false;

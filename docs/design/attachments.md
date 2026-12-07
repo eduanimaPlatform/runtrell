@@ -51,9 +51,10 @@ are distinct from potentially billable provider inference HTTP requests.
 
 `document.view` accepts an authorized attachment and an optional inclusive,
 one-based page range. For PDF, without a range it returns the page count only.
-With a range it saves a PDF subset as an Artifact and returns `attachments` for
-model history. Reopening the same fixed selection with the same content reuses
-its stored reference. It uses lopdf, rejects encrypted or malformed PDFs and
+With a range, a workspace or saved artifact source returns a fixed PDF
+selection in `attachments` for model history. Model preparation reconstructs
+the selection from the pinned source. Unlinked resolver sources use a staged
+artifact. It uses lopdf, rejects encrypted or malformed PDFs and
 out-of-range pages, and bounds input/output bytes and selected pages. The
 [document view transformation](document-view.md) retains visible annotations and
 form appearances/resources while disabling active content; XFA is rejected.

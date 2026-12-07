@@ -3,7 +3,7 @@ use crate::*;
 use sqlx::postgres::PgListener;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::{
-    sync::{Notify, Semaphore, watch},
+    sync::{Notify, watch},
     task::JoinSet,
     time::{Instant, sleep, sleep_until},
 };
@@ -15,39 +15,9 @@ pub struct WorkerYield {
     pub ready_at: u64,
 }
 
-/// Resources shared by all handlers in one worker process.
-#[derive(Clone)]
-pub struct WorkerResources {
-    memory_stages: Arc<Semaphore>,
-}
-
-impl WorkerResources {
-    /// Run one synchronous, memory-intensive stage on the blocking pool.
-    ///
-    /// Move owned input into the callback. Read external inputs before calling
-    /// this method and await provider or owner I/O after it returns. Keep the
-    /// callback free of external side effects. Waiting for a permit is
-    /// cancellable. Once submitted, the callback owns its permit and may finish
-    /// after its awaiting handler is cancelled. The permit is released before
-    /// the result can be used, including if the result is a future.
-    pub async fn with_memory_stage<T: Send + 'static>(
-        &self,
-        stage: impl FnOnce() -> T + Send + 'static,
-    ) -> T {
-        let permit = self
-            .memory_stages
-            .clone()
-            .acquire_many_owned(1)
-            .await
-            .expect("private semaphore remains open");
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            stage()
-        })
-        .await
-        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
-    }
-}
+pub use runtrell::preparation::{
+    MemoryBudget as WorkerResources, MemoryRequestTooLarge, MemoryReservation,
+};
 
 /// Host-selected bounds for one worker sharing a store with other processes.
 pub struct WorkerLimits {
@@ -56,6 +26,9 @@ pub struct WorkerLimits {
     /// Maximum simultaneous synchronous memory stages across those Runs.
     /// The maximum accepted value is `tokio::sync::Semaphore::MAX_PERMITS`.
     pub memory_stages: NonZeroUsize,
+    /// Total bytes available to explicit memory reservations in this worker.
+    /// Limited to the smaller of `u32::MAX` and `Semaphore::MAX_PERMITS`.
+    pub memory_budget_bytes: NonZeroUsize,
     /// Interval for rescanning even when there is no wake signal.
     pub poll: Duration,
     /// Generation-checked lease duration in milliseconds (at least three).
@@ -94,12 +67,7 @@ pub async fn run_worker(
     if worker.is_empty() || limits.poll.is_zero() || limits.lease_ms < 3 {
         return Err(Error::Invalid("worker settings".into()));
     }
-    if limits.memory_stages.get() > Semaphore::MAX_PERMITS {
-        return Err(Error::Invalid("worker memory stage limit".into()));
-    }
-    let resources = WorkerResources {
-        memory_stages: Arc::new(Semaphore::new(limits.memory_stages.get())),
-    };
+    let resources = WorkerResources::new(limits.memory_stages, limits.memory_budget_bytes)?;
     let service_ready = Arc::new(Notify::new());
     let mut listener = JoinSet::new();
     listener.spawn(listen_for_service_ready(
@@ -264,5 +232,68 @@ async fn renew_until_released(
             Err(Error::TransientStorage) => next = Instant::now() + backoff,
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn byte_reservations_reject_oversize_and_wait_for_capacity() {
+        let resources =
+            WorkerResources::new(NonZeroUsize::MIN, NonZeroUsize::new(10).unwrap()).unwrap();
+        assert!(matches!(
+            resources
+                .reserve_memory(NonZeroUsize::new(11).unwrap())
+                .await,
+            Err(MemoryRequestTooLarge {
+                requested: 11,
+                budget: 10
+            })
+        ));
+        let reservation = resources
+            .reserve_memory(NonZeroUsize::new(6).unwrap())
+            .await
+            .unwrap();
+        let waiting = resources.reserve_memory(NonZeroUsize::new(5).unwrap());
+        tokio::pin!(waiting);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                waiting.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+        drop(reservation);
+        assert!(waiting.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_cannot_release_running_stage_bytes() {
+        let resources = WorkerResources::new(NonZeroUsize::MIN, NonZeroUsize::MIN).unwrap();
+        let reservation = resources.reserve_memory(NonZeroUsize::MIN).await.unwrap();
+        let (started, start) = tokio::sync::oneshot::channel();
+        let (finish, finished) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            reservation
+                .run_blocking(move || {
+                    started.send(()).unwrap();
+                    finished.recv().unwrap();
+                })
+                .await;
+        });
+        start.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let waiting = resources.reserve_memory(NonZeroUsize::MIN);
+        tokio::pin!(waiting);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                waiting.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+        finish.send(()).unwrap();
+        assert!(waiting.await.is_ok());
     }
 }

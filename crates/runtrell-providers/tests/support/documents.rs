@@ -129,6 +129,14 @@ async fn document_errors_debug_trace_and_provider_echoes_are_redacted() {
         let mut body = response("gemini", "completed", false);
         use base64::Engine;
         body["candidates"][0]["content"]["parts"] = json!([{"text":if url { SECRET_URL.to_owned() } else { format!("{} {}",String::from_utf8_lossy(PAYLOAD),base64::engine::general_purpose::STANDARD.encode(PAYLOAD)) }}]);
+        // Opaque continuation data can echo a secret in keys as well as values.
+        let secret = if url {
+            SECRET_URL.to_owned()
+        } else {
+            base64::engine::general_purpose::STANDARD.encode(PAYLOAD)
+        };
+        body["candidates"][0]["content"]["parts"][0]["metadata"] =
+            json!({(format!("before-{secret}-after")): [format!("before-{secret}-after")]});
         let (endpoint, http) = server(200, "", body).await;
         let mut c = config(endpoint);
         c.capabilities.documents.pdf = DocumentTransports {
@@ -142,6 +150,13 @@ async fn document_errors_debug_trace_and_provider_echoes_are_redacted() {
         }));
         let model = Gemini::new(c.clone()).unwrap();
         let result = model.invoke(&context(), text(declared())).await.unwrap();
+        let ExternalResult::Applied { output, .. } = &result else {
+            panic!("expected successful document response");
+        };
+        assert_eq!(
+            output.pointer("/metadata/continuation/content/parts/0/metadata"),
+            Some(&json!({"before-[REDACTED]-after":["before-[REDACTED]-after"]})),
+        );
         let output = format!("{result:?}");
         if url {
             assert!(!output.contains(SECRET_URL));
@@ -833,7 +848,35 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
         .connect(&url)
         .await
         .unwrap();
+    struct ReviewPolicy {
+        approved: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Policy for ReviewPolicy {
+        fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn approval_routes(&self, _: &RunRecord, op: &Operation, _: &str) -> Vec<ApprovalRoute> {
+            if op.request.target == "document.view" {
+                vec![ApprovalRoute {
+                    name: "document-review".into(),
+                    timeout_ms: 5_000,
+                    escalate_on_timeout: false,
+                }]
+            } else {
+                vec![]
+            }
+        }
+
+        async fn review(&self, request: ApprovalRequest) -> Option<ApprovalDecision> {
+            assert_eq!(request.target, "document.view");
+            self.approved.store(true, Ordering::SeqCst);
+            Some(ApprovalDecision::AllowOnce)
+        }
+    }
     struct PdfResolver {
+        approved: Arc<std::sync::atomic::AtomicBool>,
+        hold: std::sync::atomic::AtomicBool,
         calls: AtomicUsize,
     }
     impl AttachmentResolver for PdfResolver {
@@ -852,6 +895,10 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
             input: &'a ExternalAttachment,
         ) -> ResolveFuture<'a> {
             Box::pin(async move {
+                assert!(self.approved.load(Ordering::SeqCst));
+                if self.hold.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(ResolvedAttachment::bytes(input.clone(), pdf()))
             })
@@ -926,7 +973,10 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
             Attachment::Stored(reference)
         };
         let input = json!({"attachment":attachment,"pages":{"first":2,"last":2}});
+        let approved = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let external = Arc::new(PdfResolver {
+            approved: approved.clone(),
+            hold: std::sync::atomic::AtomicBool::new(false),
             calls: AtomicUsize::new(0),
         });
         let make_resolver = || ImageResolver {
@@ -981,7 +1031,7 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
                 .select(StandardTool::DocumentView)
                 .build()
                 .unwrap(),
-            policy: FakePolicy::default(),
+            policy: ReviewPolicy { approved },
             clock: clock.clone(),
             validator: Arc::new(DecisionValidator::default()),
             finalizer: Arc::new(DecisionFinalizer),
@@ -1036,10 +1086,20 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
                 .await
                 .unwrap();
         }
-        assert!(matches!(
-            tool().lookup(&ctx, input.clone()).await.unwrap(),
-            Lookup::Found(_)
-        ));
+        let Lookup::Found(ExternalResult::Applied {
+            output: prepared, ..
+        }) = tool().lookup(&ctx, input.clone()).await.unwrap()
+        else {
+            panic!("saved document result");
+        };
+        if source != "external" {
+            let selected: Attachment =
+                serde_json::from_value(prepared["attachments"][0].clone()).unwrap();
+            assert!(matches!(
+                selected,
+                Attachment::Stored(ImageReference::PdfSelection { .. })
+            ));
+        }
         assert_eq!(
             external.calls.load(Ordering::SeqCst),
             usize::from(source == "external")
@@ -1048,6 +1108,10 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
             let inspect = json!({"attachment":attachment,"pages":null});
             let mut inspect_context = ctx.clone();
             inspect_context.operation = "inspect-pages".into();
+            tool()
+                .prepare_dispatch(&inspect_context, &inspect)
+                .await
+                .unwrap();
             let ExternalResult::Applied { output, .. } =
                 tool().invoke(&inspect_context, inspect).await.unwrap()
             else {
@@ -1056,7 +1120,42 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
             assert_eq!(output["page_count"], 3);
             assert!(output.get("attachments").is_none());
         }
-        let invalid = json!({"attachment":Attachment::Stored(ImageReference::Workspace { namespace:access.namespace().clone(),file:FileVersion {path:"bad.txt".into(),revision:1,hash:content_digest(b"bad"),bytes:3},mime_type:"text/plain".into() }),"pages":null});
+        if source == "artifact" {
+            let outside_pdf = json!({"attachment":attachment,"pages":{"first":4,"last":4}});
+            let mut rejection = ctx.clone();
+            rejection.operation = "select-outside-pdf".into();
+            tool()
+                .prepare_dispatch(&rejection, &outside_pdf)
+                .await
+                .unwrap();
+            assert!(matches!(
+                tool().invoke(&rejection, outside_pdf).await.unwrap(),
+                ExternalResult::Failed { code, repair_hint: Some(_), .. }
+                    if code == "TOOL_INPUT_INVALID"
+            ));
+        }
+        if source == "external" {
+            let mut blocked = ctx.clone();
+            blocked.operation = "timed-out-preparation".into();
+            blocked.deadline = Some(now + 10);
+            external.hold.store(true, Ordering::SeqCst);
+            assert!(matches!(
+                tool().prepare_dispatch(&blocked, &input).await,
+                Err(Error::Pending(_))
+            ));
+            assert_eq!(
+                tool().lookup(&blocked, input.clone()).await.unwrap(),
+                Lookup::Pending
+            );
+            external.hold.store(false, Ordering::SeqCst);
+            blocked.deadline = None;
+            tool().prepare_dispatch(&blocked, &input).await.unwrap();
+            assert!(matches!(
+                tool().lookup(&blocked, input.clone()).await.unwrap(),
+                Lookup::Found(ExternalResult::Applied { .. })
+            ));
+        }
+        let invalid = json!({"attachment":Attachment::Stored(ImageReference::Workspace { namespace:access.namespace().clone(),file:FileVersion {path:"bad.txt".into(),revision:1,hash:content_digest(b"bad"),bytes:3,media_type:None},mime_type:"text/plain".into() }),"pages":null});
         let png = runtrell_testkit::image_contracts::png();
         let staged = data
             .stage_named(
@@ -1073,7 +1172,16 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
         let image = data.save(&access, staged, now).await.unwrap();
         let mut image_context = ctx.clone();
         image_context.operation = "view-image".into();
-        let ExternalResult::Applied { output,.. } = tool().invoke(&image_context,json!({"attachment":Attachment::Stored(ImageReference::Artifact(image)),"pages":{"first":1,"last":1}})).await.unwrap() else { panic!("PNG selection") };
+        let image_input = json!({"attachment":Attachment::Stored(ImageReference::Artifact(image)),"pages":{"first":1,"last":1}});
+        tool()
+            .prepare_dispatch(&image_context, &image_input)
+            .await
+            .unwrap();
+        let ExternalResult::Applied { output, .. } =
+            tool().invoke(&image_context, image_input).await.unwrap()
+        else {
+            panic!("PNG selection")
+        };
         assert_eq!(output["page_count"], 1);
         assert_eq!(output["image_inputs"].as_array().unwrap().len(), 1);
         assert!(matches!(
@@ -1085,10 +1193,10 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
         let denied = tool();
         denied.resolver.policy.revoked.store(true, Ordering::SeqCst);
         let calls = external.calls.load(Ordering::SeqCst);
-        assert_eq!(
-            denied.lookup(&ctx, input.clone()).await.unwrap_err(),
-            Error::PermissionDenied
-        );
+        assert!(matches!(
+            denied.lookup(&ctx, input.clone()).await.unwrap(),
+            Lookup::Found(ExternalResult::Failed { code, .. }) if code == "PERMISSION_DENIED"
+        ));
         assert_eq!(external.calls.load(Ordering::SeqCst), calls);
     }
 }

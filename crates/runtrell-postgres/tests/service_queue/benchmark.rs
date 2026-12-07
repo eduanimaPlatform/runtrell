@@ -224,6 +224,7 @@ async fn postgres_service_benchmark() {
             WorkerLimits {
                 runs,
                 memory_stages: NonZeroUsize::MIN,
+                memory_budget_bytes: NonZeroUsize::MIN,
                 poll: Duration::from_millis(100),
                 lease_ms: 3_000,
                 drain: Duration::from_secs(15),

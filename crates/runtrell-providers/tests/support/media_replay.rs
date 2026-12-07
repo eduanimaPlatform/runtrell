@@ -278,6 +278,14 @@ async fn run(scenario: Scenario, outputs: Vec<Vec<Value>>) -> RunResult {
         .into_iter()
         .map(|wire| {
             let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
+            if headers.starts_with("POST ") {
+                let length = headers.lines().find_map(|line| {
+                    let (name, length) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| length.trim().parse::<usize>().unwrap())
+                });
+                assert_eq!(length, Some(body.len()));
+            }
             (
                 headers.lines().next().unwrap().into(),
                 if body.is_empty() {
@@ -305,7 +313,20 @@ fn prompts(result: &RunResult) -> Vec<&Vec<Value>> {
         .map(|[(count_path, counted), (send_path, sent)]| {
             assert!(count_path.starts_with("POST /test/input_tokens "));
             assert!(send_path.starts_with("POST /test "));
-            assert_eq!(counted["input"], sent["input"]);
+            let fields = [
+                "input",
+                "model",
+                "parallel_tool_calls",
+                "reasoning",
+                "text",
+                "tools",
+                "truncation",
+            ];
+            let expected: serde_json::Map<_, _> = fields
+                .into_iter()
+                .filter_map(|key| Some((key.to_owned(), sent.get(key)?.clone())))
+                .collect();
+            assert_eq!(counted, &Value::Object(expected));
             sent["input"].as_array().unwrap()
         })
         .collect()

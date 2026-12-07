@@ -1,4 +1,4 @@
-# runtrell API（2a control schema 1 / data schema 3）
+# Runtrell API (control schema 1, data schema 4)
 
 依存は host → `runtrell` → `runtrell-protocol`。fake host → `runtrell-testkit` → `runtrell`。新規コードはApache-2.0。crate名は実行機構、判断protocol、試験接続の責務を示す作業名で、registry名の取得を意味しない。protocolの型はruntime APIで再exportしない。
 

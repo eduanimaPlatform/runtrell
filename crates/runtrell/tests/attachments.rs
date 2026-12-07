@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use runtrell::{attachments::*, data::content_digest, document_view::select_pdf};
+use runtrell::{Error, attachments::*, data::content_digest, document_view::select_pdf};
 
 #[test]
 fn bytes_validate_content_version_and_range() {
@@ -261,6 +261,7 @@ fn lookup_identity_cannot_silently_send_without_declared_local_payload() {
             revision: 1,
             hash: content_digest(b"abc"),
             bytes: 3,
+            media_type: None,
         },
         mime_type: "application/pdf".into(),
     };
@@ -277,5 +278,125 @@ fn lookup_identity_cannot_silently_send_without_declared_local_payload() {
     assert_eq!(
         lookup.validate_for_send().unwrap_err(),
         Error::Invalid("MODEL_INPUT_NOT_PREPARED".into())
+    );
+}
+
+#[test]
+fn pdf_rejects_streams_expanding_beyond_the_view_budget() {
+    let mut doc = lopdf::Document::load_mem(&pdf_with_nested_catalog_array(1)).unwrap();
+    let mut stream = lopdf::Stream::new(lopdf::Dictionary::new(), vec![0; 17 * 1024 * 1024]);
+    stream.compress().unwrap();
+    let image = doc.add_object(stream);
+    let page = *doc.get_pages().values().next().unwrap();
+    doc.get_dictionary_mut(page)
+        .unwrap()
+        .set("Contents", lopdf::Object::Reference(image));
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    assert!(bytes.len() < 1024 * 1024);
+    assert_eq!(
+        select_pdf(&bytes, None, 1, 1024 * 1024),
+        Err(Error::RequestByteLimit)
+    );
+}
+
+#[test]
+fn pdf_rejects_object_stream_expanding_beyond_the_view_budget() {
+    let mut doc = lopdf::Document::load_mem(&pdf_with_nested_catalog_array(1)).unwrap();
+    let large = doc.add_object(lopdf::Object::string_literal(vec![b'x'; 17 * 1024 * 1024]));
+    let page = *doc.get_pages().values().next().unwrap();
+    doc.get_dictionary_mut(page)
+        .unwrap()
+        .set("TestPayload", lopdf::Object::Reference(large));
+    let mut bytes = Vec::new();
+    doc.save_modern(&mut bytes).unwrap();
+    assert!(bytes.windows(7).any(|window| window == b"/ObjStm"));
+    assert!(bytes.len() < 1024 * 1024);
+    assert_eq!(
+        select_pdf(&bytes, None, 1, 1024 * 1024),
+        Err(Error::RequestByteLimit)
+    );
+}
+
+#[test]
+fn pdf_loads_modern_object_streams_within_the_view_budget() {
+    let mut doc = lopdf::Document::load_mem(&pdf_with_nested_catalog_array(1)).unwrap();
+    let mut bytes = Vec::new();
+    doc.save_modern(&mut bytes).unwrap();
+    assert!(bytes.windows(7).any(|window| window == b"/ObjStm"));
+    assert_eq!(select_pdf(&bytes, None, 1, 1024 * 1024), Ok((1, None)));
+}
+
+#[test]
+fn pdf_shares_the_decode_budget_between_object_and_page_streams() {
+    let mut doc = lopdf::Document::load_mem(&pdf_with_nested_catalog_array(1)).unwrap();
+    let page = *doc.get_pages().values().next().unwrap();
+    let payload = doc.add_object(lopdf::Object::string_literal(vec![b'x'; 9 * 1024 * 1024]));
+    doc.get_dictionary_mut(page)
+        .unwrap()
+        .set("TestPayload", lopdf::Object::Reference(payload));
+
+    let mut object_only = Vec::new();
+    doc.clone().save_modern(&mut object_only).unwrap();
+    assert_eq!(
+        select_pdf(&object_only, None, 1, 1024 * 1024),
+        Ok((1, None))
+    );
+
+    let mut stream = lopdf::Stream::new(lopdf::Dictionary::new(), vec![b' '; 9 * 1024 * 1024]);
+    stream.compress().unwrap();
+    let contents = doc.add_object(stream);
+    doc.get_dictionary_mut(page)
+        .unwrap()
+        .set("Contents", lopdf::Object::Reference(contents));
+    let mut combined = Vec::new();
+    doc.save_modern(&mut combined).unwrap();
+    assert_eq!(
+        select_pdf(&combined, None, 1, 1024 * 1024),
+        Err(Error::RequestByteLimit)
+    );
+}
+
+#[test]
+fn pdf_rejects_cross_reference_stream_expanding_beyond_the_view_budget() {
+    use std::io::Write;
+
+    let mut bytes = pdf_with_nested_catalog_array(1);
+    let xref_offset = bytes
+        .windows(5)
+        .position(|window| window == b"xref\n")
+        .unwrap();
+    bytes.truncate(xref_offset);
+    let mut entries = vec![0; 17 * 1024 * 1024];
+    for id in 1..=3 {
+        let header = format!("{id} 0 obj");
+        let offset = bytes
+            .windows(header.len())
+            .position(|window| window == header.as_bytes())
+            .unwrap();
+        let entry = &mut entries[id * 5..][..5];
+        entry[0] = 1;
+        entry[1..].copy_from_slice(&(offset as u32).to_be_bytes());
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&entries).unwrap();
+    let encoded = encoder.finish().unwrap();
+    write!(
+        bytes,
+        "4 0 obj\n<< /Type /XRef /Size 4 /Root 1 0 R /W [1 4 0] /Filter /FlateDecode /Length {} >>\nstream\n",
+        encoded.len()
+    )
+    .unwrap();
+    bytes.extend_from_slice(&encoded);
+    write!(
+        bytes,
+        "\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF"
+    )
+    .unwrap();
+
+    assert!(bytes.len() < 1024 * 1024);
+    assert_eq!(
+        select_pdf(&bytes, None, 1, 1024 * 1024),
+        Err(Error::RequestByteLimit)
     );
 }

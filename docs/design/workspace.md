@@ -1,4 +1,4 @@
-# Workspace・Artifact・検証・context（data schema 3）
+# Workspace・Artifact・検証・context(data schema 4)
 
 2aの未実装WorkspaceStore/ArtifactStoreを、actor（tenant/Run/Agent）に結び付くAccessで置き換える。RunStore/OperationStore/BudgetAuthority/Schedulerのtraitは変更しない。所有者以外は既定拒否。子Runの共有は信頼済みhostがRunRecord.parentを照合して版付きgrantを発行する。共有は読取/更新を分け、更新後の再共有を必要とする。
 
@@ -14,7 +14,16 @@ contextは開始revision/high-waterを固定し、構造化した目的・制約
 
 論理pathはportable ASCII（英大小文字・数字・`._-/`）を受け付け、空component・`.`・`..`・絶対path・backslashを拒否する。manifest内のfile/親directoryについて大小文字だけ異なる別名も拒否し、`Cargo.toml`等の普通の大文字名は利用できる。同一fileへの複数exact-replaceは各digestを開始内容へ照合し、staging上で順番に置換して1commitする。
 
-local rootはhost専有の既存directoryを設定する。root自体にもsymlinkを許さないので、macOSの`/var`経由はhostが実pathを選ぶ。論理fileはOSのpathへ直接露出せず、将来のcopy/mountの実体化はExecutionBackendの責務。保存状態はRun単位のJSON envelopeであり、各Agentのnamespace stateと大きいblobを同じ状態file内に保持する。namespaceの論理digestは参照用に維持し、物理保存keyはRunHandleから導出する。local rootには`.run-envelope-v1` markerを置く。markerのない非空rootや不正なmarkerを拒否し、旧namespace保存を見落としたままRun消去を成功扱いしない。初期化は`.layout-lock`の排他lock下で行う。旧local rootの自動読替え・移行は行わず、新規の空rootを使う。範囲APIの返却は有限だがdiskの部分read最適化やthroughput/SLOを保証しない。host processのSIGKILL中に残る未commitの`stage-*`は正本として読まない。Run lock取得時に孤立した一時stateファイルを回収する。電源断試験は未提供であり、保存済みとの報告には含めない。
+Configure a dedicated local root using its resolved path. The backend rejects
+symlinks in the root path. The logical path is independent of the operating
+system path. The Run JSON envelope contains each agent's namespace state,
+including inline bodies and metadata for external bodies. Its physical key
+is derived from the Run handle. The local root requires a valid
+`.run-envelope-v1` marker. Initialization takes the `.layout-lock`; use a fresh
+root when changing an incompatible layout. The Run lock permits cleanup of
+abandoned `stage-*` state files without exposing unpublished state. The local
+backend reads the complete metadata envelope. External body ranges are fetched
+from the attached body source.
 
 retentionは2a Clockと同じUnix millisecond（`ClassPolicy.retention`は期間で既定86_400_000 = 1日、`retention_until`・staging `expires_at`は`now + retention`のsaturating加算）。削除は`now >= retention_until`で可能になり、Final確定済みはFinal policyのretentionをさらに加えた時刻以降（既定で保存時刻から合計約2日）。fake clockの境界試験は`crates/runtrell/tests/data.rs`。class cleanupは保持中staging・保持中/確定済みblobが残ればPending。確定済みblobはFinal policyも適用した個別deleteを使う。Workspace/Checkpointの全体削除にはowner、期待revision、明示retain境界が必要。Run終端を自動削除許可にしない。context圧縮は明示`Runtime::compact_context`と通常loopの自動接続を提供する。hostがRunSpec.compactionで閾値を設定し、ModelPort.compaction_limitsでモデルを選ぶ。通常loopの原履歴・summary・採用済みモデル入力は同じRunのcheckpointに保存し、再開でも復元する。protocolのtool処理は保持し、summaryを別Runへコピーしない。
 
@@ -80,13 +89,21 @@ PgはControlStoreであり、この試験でもfile bytesはDataStore::memoryが
 JSON SchemaはDraft 2020-12を共通実装で検証する。formatを検証し未知formatを拒否、参照は文書内fragmentのみ。未知keyword、別draft、外部参照、未対応vocabularyは構成エラーとする。診断のpathはinstance JSON Pointer、schema_pathはschema JSON Pointerを表す。業務基準・修正可否の具体的なcodeはhostが供給する。
 
 
-namespaceの保存互換性識別子は`schema=3`。実装commitとは独立して照合する。未知/旧形式は拒否し、暗黙の移行や旧経路は持たない。ControlStoreのwire/checkpoint schema=1と、checkpoint内のrepair schema=1は別の識別子である。StagedのID・所有者・bytes・class・期限をnamespaceへ保存し、`staged`で再取得、`save`で同一IDの保存を再試行する。`cleanup_staging`は期限到達した未公開データだけを所有者権限で削除する。Local一時stateファイルの寿命はtransaction lockに結び付き、次のlock取得者が孤立ファイルを回収する。Saved/Finalizedの正本markerには触れない。
+Namespace data schema 4 records each staged item's owner, ID, body descriptor,
+class and expiry. `staged` reopens a token and `save` retries publication under
+the same ID. Explicit staging cleanup removes expired unpublished metadata.
+Hosts coordinate object-store cleanup with the metadata lifecycle, including
+keeping live operation receipts available across worker loss.
 
-`NamespaceBackend`の参照実装経路はblobも含むRun全体を一つのopaque JSONとしてCASするため、大容量の分離object store最適化はしない。Run消去ではこのenvelopeを空のnamespace集合とdurable tombstoneに置き換え、以後の通常transactionをClosedで拒否する。CAS競合時は旧版を公開できず、応答喪失後はtombstoneを再照会して消去を再試行できる。blobを分離するadapterはWorkspaceStore/ArtifactStore/StandardToolStore/EvidenceStoreを直接実装できる。その場合、先に所有付きstaging/blobを保存し、hashを確認してから版付きmanifestへ参照をCAS公開し、証跡保存後に確定markerをCAS公開する。各段階の安定IDで再開し、公開済みmarkerから参照されるblobをGCしない。複数サービスの原子commitを仮定しない。共通suiteの停止/部分upload試験はこの契約のfake検証であり、実サービスの耐久性や性能はadapter側の受入試験を要する。
+`NamespaceBackend` uses CAS on the opaque Run envelope. A separate body source
+can hold original and generated bodies. A Run erasure publishes an empty
+namespace set and durable tombstone. Later data transactions return `Closed`.
+A lost acknowledgement can be reconciled by observing or retrying the
+tombstone. An object put and the metadata CAS have separate commit boundaries.
 
 外部`NamespaceBackend`は保存済みkeyを列挙できない。Run envelope形式の導入時は旧namespace形式のkeyと隔離した新規backend prefixまたは空のbackendを必須とする。旧prefixをそのまま接続すると旧本文を発見・消去できないため、運用上禁止する。payloadにはRun envelope schemaを含め、異なる形式は拒否する。
 
-## 安定IDのraw-byte保存（rt-3f、data schema 3）
+## 安定IDのraw-byte保存（rt-3f）
 
 `ArtifactStore::stage_named`はhost指定の`ArtifactSpec`（namespace内の非空ID、media type、DataClass）と任意のraw bytesを受け、`save`でSavedを公開する。WorkspaceStoreとの組合せはStandardToolStoreで利用できる。IDはOS pathとして扱わない。同ID・同bytes・同media type・同classのstage再試行は元のstagingを返し、save再試行は元のArtifactRefを返す。bytesまたはmetadataが異なればConflict。再試行で期限・manifest・revisionは更新しない。保存済みIDへのstageも可能で、続くsaveは既存Artifactを返す。ランダムIDのstage/putはapplication/octet-stream、store_outputはapplication/jsonを使う。
 
@@ -94,7 +111,9 @@ namespaceの保存互換性識別子は`schema=3`。実装commitとは独立し�
 
 stage応答後・save応答後のclient停止と再openでは永続状態から同じIDを再開する。外部CASの応答喪失でも同IDを再送できる。保存完了と耐久性の範囲は既存backend契約どおり。未公開stagingの期限後GC・明示削除後にはIDの記録を保持しないため、永久の重複排除ではない。Memoryの再openは共有状態の再接続でありprocess耐久ではない。Local/fake外部storeの共通suiteはclient再openを試す。追加のLocal子process試験はstage/save応答直後にデストラクタなしでprocessを終了して別processから復元する。SIGKILL・電源断の試験ではない。PostgreSQL adapterは制御台帳専用でArtifact保存を提供しない。
 
-media typeをStaged/ArtifactRefへ必須保存するためnamespace schemaを3へ更新する。旧schemaの暗黙移行・互換fallbackは追加しない。control/checkpointのschemaは変更しない。
+Schema 3 introduced explicit media types in `Staged` and `ArtifactRef`.
+Schema 4 retains these fields and can persist external body metadata. The
+control and checkpoint schema versions are independent.
 
 ## rt-5：コード実行への限定copy
 
@@ -105,3 +124,45 @@ ExecutionToolの入力`files`は正確な論理pathの集合であり、未指�
 `document.view` can open a logical Workspace file at its listed revision.
 Its ordinary tool result supplies a fixed reference for authorized model input.
 See [document views](document-view.md) for the input shape and media handling.
+
+
+## External bodies (data schema 4)
+
+A host can retain immutable input versions in its file service and link them
+with `DataStore::link_external`. The namespace stores the opaque version ID,
+byte length, SHA-256 and media type. The Run, agent, logical path and revision
+remain the workspace authorization and concurrency boundary. Register the source
+using `DataStore::with_body_source`. A host authenticates the original version
+and checks its actor's access before linking. Model input cannot create links.
+
+Implement `BodySource::read_range` using the trusted `Access::actor()` and
+`Access::namespace()` to authorize the exact version at the file service on
+each call. Handle a zero-based, end-exclusive byte interval and return exactly
+that interval with a bounded response and deadline. Use `PermissionDenied` for
+denial, `NotFound` for an absent version, `Conflict` for a version or integrity
+mismatch, and `Storage` for transport or service failures. A source never
+receives provider credentials or model-chosen URLs.
+
+A verified open loads authorized metadata once, then incrementally hashes
+bounded source ranges before exposing any bytes. A standalone bounded range
+retains only the requested interval while verifying the full immutable
+version. Snapshots and namespace authorization do not call the body source.
+
+Attaching a body source sets the inline cap to the configured maximum range
+length by default. Override it with `DataStore::with_inline_body_limit`. New
+workspace writes above the cap need a link. Larger artifacts spill into the
+same object store. Implement
+`BodySource::put` as an idempotent immutable write for the version ID
+Runtrell supplies. `Staged::body` may be inline or external. Small
+checkpoint receipts use their separate class capacity. If a host implements
+`BodySource::delete`, it should invoke it only after checking that staged
+and saved metadata no longer reference the derived version. Reclaim
+unreferenced puts with host-side lifecycle management, including puts whose
+namespace CAS failed. Linking, unlinking and erasing run metadata do not
+delete the host's original file versions. Text search and exact replacement
+operate on inline workspace entries.
+
+Create a fresh namespace store for schema 4 and relink originals before
+starting new Runs. Schema 3 metadata is rejected. The PostgreSQL control and
+queue SQL schema remains 10. Neither the range source nor a PostgreSQL body
+table is required for hosts using inline storage only.

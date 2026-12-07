@@ -4,9 +4,25 @@ use crate::{
     *,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
 use runtrell::{attachments::*, *};
 use serde_json::json;
-use std::time::{Duration, SystemTime};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, VecDeque},
+    ops::Range,
+    time::{Duration, SystemTime},
+};
+
+pub(crate) const RESPONSES_INPUT_KEYS: [&str; 7] = [
+    "input",
+    "model",
+    "parallel_tool_calls",
+    "reasoning",
+    "text",
+    "tools",
+    "truncation",
+];
 
 const MAX_URL_BYTES: usize = 8192;
 fn invalid() -> Error {
@@ -106,7 +122,7 @@ impl Adapter {
         &self,
         request: &PreparedModelRequest,
         body: &Value,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut media_bytes = self.document_bound(request)?;
         for image in &request.images {
             let inline = usize::try_from(image.bytes())
@@ -119,21 +135,18 @@ impl Adapter {
                 .and_then(|n| n.checked_add(512))
                 .ok_or_else(invalid)?;
         }
-        if serde_json::to_vec(body)
+        serde_json::to_vec(body)
             .map_err(|_| invalid())?
             .len()
             .checked_add(media_bytes)
-            .is_none_or(|n| n > self.config.max_request_bytes)
-        {
-            return Err(Error::RequestByteLimit);
-        }
-        Ok(())
+            .filter(|n| *n <= self.config.max_request_bytes)
+            .ok_or(Error::RequestByteLimit)
     }
-    pub(crate) async fn resolve_documents(
+    pub(crate) async fn resolve_documents<'a>(
         &self,
         context: &ToolContext,
-        request: &PreparedModelRequest,
-    ) -> Result<Vec<ResolvedAttachment>> {
+        request: &'a PreparedModelRequest,
+    ) -> Result<Vec<Cow<'a, ResolvedAttachment>>> {
         if request.attachments().is_empty() {
             return Ok(vec![]);
         }
@@ -157,15 +170,16 @@ impl Adapter {
             for attachment in request.attachments() {
                 let input = attachment.declaration();
                 let result = match attachment {
-                    Attachment::External(_) => self
-                        .config
-                        .attachment_resolver
-                        .as_ref()
-                        .ok_or_else(invalid)?
-                        .resolve(context, &self.config.endpoint, &input)
-                        .await
-                        .map_err(|_| Error::Invalid("ATTACHMENT_RESOLUTION".into()))?,
-                    Attachment::Stored(_) => stored.next().ok_or_else(invalid)?.clone(),
+                    Attachment::External(_) => Cow::Owned(
+                        self.config
+                            .attachment_resolver
+                            .as_ref()
+                            .ok_or_else(invalid)?
+                            .resolve(context, &self.config.endpoint, &input)
+                            .await
+                            .map_err(|_| Error::Invalid("ATTACHMENT_RESOLUTION".into()))?,
+                    ),
+                    Attachment::Stored(_) => Cow::Borrowed(stored.next().ok_or_else(invalid)?),
                 };
                 result.validate(&input)?;
                 let support = self.document_transports(&input)?;
@@ -214,103 +228,301 @@ impl Adapter {
         }
         Ok(())
     }
-    pub(crate) fn media_item(
-        &self,
-        request: &PreparedModelRequest,
-        group: &[MediaInput],
-        resolved: Option<&[ResolvedAttachment]>,
-    ) -> Result<Value> {
-        let parts = if let Some(resolved) = resolved {
-            group.iter().map(|input| match *input {
-                MediaInput::Image(index) => {
-                    let image = request.resolved_images().get(index).ok_or_else(invalid)?;
-                    image.validate(&self.config.image_limits)?;
-                    Ok(self.inline_media(image.mime_type(), image.data_base64()))
-                }
-                MediaInput::Attachment(index) => {
-                    let declaration = request.attachments()[index].declaration();
-                    let attachment = resolved.get(index).ok_or_else(invalid)?;
-                    Ok(match attachment.data() {
-                        AttachmentData::Bytes(bytes) => {
-                            self.inline_media(&declaration.mime_type, &STANDARD.encode(bytes))
-                        }
-                        AttachmentData::Url(url) => match self.wire {
-                            Wire::Responses if declaration.mime_type == "application/pdf" => {
-                                json!({"type":"input_file","file_url":url})
-                            }
-                            Wire::Responses => json!({"type":"input_image","image_url":url}),
-                            Wire::GenerateContent => json!({"fileData":{"mimeType":declaration.mime_type,"fileUri":url}}),
-                            Wire::Chat => return Err(invalid()),
-                        },
-                    })
-                }
-            }).collect::<Result<Vec<_>>>()?
-        } else {
-            vec![Value::Null; group.len()]
-        };
-        Ok(match self.wire {
+    pub(crate) fn media_item(&self, group: &[MediaInput]) -> Value {
+        let parts = vec![Value::Null; group.len()];
+        match self.wire {
             Wire::Responses | Wire::Chat => json!({"role":"user","content":parts}),
             Wire::GenerateContent => json!({"role":"user","parts":parts}),
-        })
-    }
-
-    fn inline_media(&self, mime: &str, encoded: &str) -> Value {
-        let data_url = || format!("data:{mime};base64,{encoded}");
-        match self.wire {
-            Wire::Responses if mime == "application/pdf" => {
-                json!({"type":"input_file","filename":"document.pdf","file_data":data_url()})
-            }
-            Wire::Responses => json!({"type":"input_image","image_url":data_url()}),
-            Wire::Chat => json!({"type":"image_url","image_url":{"url":data_url()}}),
-            Wire::GenerateContent => json!({"inlineData":{"mimeType":mime,"data":encoded}}),
         }
     }
 }
 
-/// Do not persist locators/payloads echoed by a provider, including opaque state.
-pub(crate) fn redact_echoes(value: &mut Value, resolved: &[ResolvedAttachment]) {
-    if resolved.is_empty() {
-        return;
-    }
-    let mut secrets = Vec::new();
-    for input in resolved {
-        match input.data() {
-            AttachmentData::Url(url) => secrets.push(url.clone()),
-            AttachmentData::Bytes(bytes) => {
-                secrets.push(STANDARD.encode(bytes));
-                if let Ok(text) = std::str::from_utf8(bytes) {
-                    secrets.push(text.into());
-                }
-            }
+pub(crate) type MediaGroups = BTreeMap<usize, Vec<MediaInput>>;
+
+pub(crate) struct WireMedia<'a> {
+    pub(crate) request: &'a PreparedModelRequest,
+    pub(crate) attachments: &'a [Cow<'a, ResolvedAttachment>],
+    pub(crate) groups: &'a MediaGroups,
+    pub(crate) limits: &'a ImageLimits,
+}
+
+pub(crate) struct EncodedBody<'a> {
+    json: Bytes,
+    attachments: &'a [Cow<'a, ResolvedAttachment>],
+    suffix: Option<Bytes>,
+    attachment_spans: Vec<Option<Range<usize>>>,
+}
+
+impl<'a> EncodedBody<'a> {
+    pub(crate) fn encode(
+        body: &Value,
+        count_input: bool,
+        wire: Wire,
+        capacity: usize,
+        media: Option<&WireMedia<'a>>,
+    ) -> Result<Self> {
+        if let Some(media) = media {
+            media.validate_images()?;
         }
-    }
-    fn redact(value: &mut Value, secrets: &[String]) {
-        let clean = |s: &str| {
-            secrets
-                .iter()
-                .filter(|s| !s.is_empty())
-                .fold(s.to_owned(), |text, secret| {
-                    text.replace(secret, "[REDACTED]")
-                })
+        let mut out = Vec::with_capacity(capacity);
+        let mut attachment_spans = vec![None; media.map_or(0, |media| media.attachments.len())];
+        let messages_key = match wire {
+            Wire::Responses => "input",
+            Wire::GenerateContent => "contents",
+            Wire::Chat => "messages",
         };
-        match value {
-            Value::String(s) => *s = clean(s),
-            Value::Array(items) => {
-                for item in items {
-                    redact(item, secrets);
+        let fields = body.as_object().ok_or_else(invalid)?;
+        let in_count = |key: &str| RESPONSES_INPUT_KEYS.contains(&key);
+        out.push(b'{');
+        for (index, (key, field)) in fields
+            .iter()
+            .filter(|(key, _)| !count_input || in_count(key))
+            .enumerate()
+        {
+            comma(&mut out, index);
+            write_json(&mut out, key)?;
+            out.push(b':');
+            match media.filter(|media| key == messages_key && !media.groups.is_empty()) {
+                Some(media) => {
+                    media.write_messages(&mut out, wire, field, &mut attachment_spans)?
                 }
+                None => write_json(&mut out, field)?,
             }
-            Value::Object(items) => {
-                *items = std::mem::take(items)
-                    .into_iter()
-                    .map(|(key, mut value)| {
-                        redact(&mut value, secrets);
-                        (clean(&key), value)
-                    })
-                    .collect();
+        }
+        out.push(b'}');
+
+        // Responses input counting consumes a complete JSON object. Inference
+        // reuses that object up to its closing brace and appends the send fields.
+        let mut suffix = Vec::new();
+        if count_input {
+            let has_count_fields = out.len() > 2;
+            for (index, (key, field)) in fields.iter().filter(|(key, _)| !in_count(key)).enumerate()
+            {
+                if has_count_fields || index != 0 {
+                    suffix.push(b',');
+                }
+                write_json(&mut suffix, key)?;
+                suffix.push(b':');
+                write_json(&mut suffix, field)?;
             }
-            _ => (),
+        }
+        let suffix = if suffix.is_empty() {
+            None
+        } else {
+            suffix.push(b'}');
+            Some(suffix.into())
+        };
+        Ok(Self {
+            json: out.into(),
+            attachments: media.map_or(&[], |media| media.attachments),
+            suffix,
+            attachment_spans,
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.json.len() + self.suffix.as_ref().map_or(0, |suffix| suffix.len() - 1)
+    }
+
+    pub(crate) fn count_body(&self) -> Bytes {
+        self.json.clone()
+    }
+
+    pub(crate) fn take_send_frames(&mut self) -> VecDeque<Bytes> {
+        let json = if self.attachment_spans.iter().any(Option::is_some) {
+            self.json.clone()
+        } else {
+            std::mem::take(&mut self.json)
+        };
+        match self.suffix.take() {
+            Some(suffix) => VecDeque::from([json.slice(..json.len() - 1), suffix]),
+            None => VecDeque::from([json]),
         }
     }
-    redact(value, &secrets);
+
+    /// Redact attachment locators and payloads even in opaque continuation state.
+    pub(crate) fn redact_echoes(&self, value: &mut Value) {
+        let mut secrets = Vec::new();
+        for (input, span) in self.attachments.iter().zip(&self.attachment_spans) {
+            match input.data() {
+                AttachmentData::Url(url) => secrets.push(Cow::Borrowed(url.as_str())),
+                AttachmentData::Bytes(bytes) => {
+                    let encoded = match span {
+                        Some(span) => Cow::Borrowed(
+                            std::str::from_utf8(&self.json[span.clone()]).expect("base64 is ASCII"),
+                        ),
+                        // Keep redaction for resolved attachments that did not get a wire slot.
+                        None => Cow::Owned(STANDARD.encode(bytes)),
+                    };
+                    secrets.push(encoded);
+                    if let Ok(text) = std::str::from_utf8(bytes) {
+                        secrets.push(Cow::Borrowed(text));
+                    }
+                }
+            }
+        }
+        if !secrets.is_empty() {
+            redact(value, &secrets);
+        }
+    }
+}
+
+impl WireMedia<'_> {
+    fn validate_images(&self) -> Result<()> {
+        for input in self.groups.values().flatten() {
+            if let MediaInput::Image(index) = *input {
+                self.request
+                    .resolved_images()
+                    .get(index)
+                    .ok_or_else(invalid)?
+                    .validate(self.limits)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_messages(
+        &self,
+        out: &mut Vec<u8>,
+        wire: Wire,
+        field: &Value,
+        spans: &mut [Option<Range<usize>>],
+    ) -> Result<()> {
+        out.push(b'[');
+        for (index, item) in field.as_array().ok_or_else(invalid)?.iter().enumerate() {
+            comma(out, index);
+            let Some(group) = self.groups.get(&index) else {
+                write_json(out, item)?;
+                continue;
+            };
+            out.extend_from_slice(match wire {
+                Wire::GenerateContent => br#"{"parts":["#,
+                _ => br#"{"content":["#,
+            });
+            for (index, input) in group.iter().enumerate() {
+                comma(out, index);
+                self.write_part(out, wire, *input, spans)?;
+            }
+            out.extend_from_slice(br#"],"role":"user"}"#);
+        }
+        out.push(b']');
+        Ok(())
+    }
+
+    fn write_part(
+        &self,
+        out: &mut Vec<u8>,
+        wire: Wire,
+        input: MediaInput,
+        spans: &mut [Option<Range<usize>>],
+    ) -> Result<()> {
+        let index = match input {
+            MediaInput::Image(index) => {
+                let image = self
+                    .request
+                    .resolved_images()
+                    .get(index)
+                    .ok_or_else(invalid)?;
+                start_inline(out, wire, image.mime_type());
+                out.extend_from_slice(image.data_base64().as_bytes());
+                return end_inline(out, wire, image.mime_type());
+            }
+            MediaInput::Attachment(index) => index,
+        };
+        let mime = self.request.attachments()[index].declaration().mime_type;
+        match self.attachments.get(index).ok_or_else(invalid)?.data() {
+            AttachmentData::Bytes(bytes) => {
+                start_inline(out, wire, &mime);
+                let start = out.len();
+                out.resize(start + bytes.len().div_ceil(3) * 4, 0);
+                STANDARD
+                    .encode_slice(bytes, &mut out[start..])
+                    .map_err(|_| invalid())?;
+                spans[index] = Some(start..out.len());
+                end_inline(out, wire, &mime)?;
+            }
+            AttachmentData::Url(url) => {
+                let part = match wire {
+                    Wire::Responses if mime == "application/pdf" => {
+                        json!({"type":"input_file","file_url":url})
+                    }
+                    Wire::Responses => json!({"type":"input_image","image_url":url}),
+                    Wire::GenerateContent => json!({"fileData":{"mimeType":mime,"fileUri":url}}),
+                    Wire::Chat => return Err(invalid()),
+                };
+                write_json(out, &part)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn comma(out: &mut Vec<u8>, index: usize) {
+    if index != 0 {
+        out.push(b',');
+    }
+}
+
+fn write_json<T: serde::Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) -> Result<()> {
+    serde_json::to_writer(out, value).map_err(|_| invalid())
+}
+
+// The validated MIME types and standard base64 alphabet are JSON-safe ASCII.
+fn start_inline(out: &mut Vec<u8>, wire: Wire, mime: &str) {
+    out.extend_from_slice(match wire {
+        Wire::Responses if mime == "application/pdf" => br#"{"file_data":"data:"#,
+        Wire::Responses => br#"{"image_url":"data:"#,
+        Wire::Chat => br#"{"image_url":{"url":"data:"#,
+        Wire::GenerateContent => br#"{"inlineData":{"data":""#,
+    });
+    if wire != Wire::GenerateContent {
+        out.extend_from_slice(mime.as_bytes());
+        out.extend_from_slice(b";base64,");
+    }
+}
+
+fn end_inline(out: &mut Vec<u8>, wire: Wire, mime: &str) -> Result<()> {
+    let tail: &[u8] = match wire {
+        Wire::Responses if mime == "application/pdf" => {
+            br#"","filename":"document.pdf","type":"input_file"}"#
+        }
+        Wire::Responses => br#"","type":"input_image"}"#,
+        Wire::Chat => br#""},"type":"image_url"}"#,
+        Wire::GenerateContent => {
+            out.extend_from_slice(br#"","mimeType":"#);
+            write_json(out, mime)?;
+            b"}}"
+        }
+    };
+    out.extend_from_slice(tail);
+    Ok(())
+}
+
+fn redact(value: &mut Value, secrets: &[Cow<'_, str>]) {
+    let clean = |s: &mut String| {
+        for secret in secrets.iter().filter(|s| !s.is_empty()) {
+            if secret.len() <= s.len() && s.contains(secret.as_ref()) {
+                *s = s.replace(secret.as_ref(), "[REDACTED]");
+            }
+        }
+    };
+    match value {
+        Value::String(s) => clean(s),
+        Value::Array(items) => {
+            for item in items {
+                redact(item, secrets);
+            }
+        }
+        Value::Object(items) => {
+            *items = std::mem::take(items)
+                .into_iter()
+                .map(|(mut key, mut value)| {
+                    redact(&mut value, secrets);
+                    clean(&mut key);
+                    (key, value)
+                })
+                .collect();
+        }
+        _ => (),
+    }
 }

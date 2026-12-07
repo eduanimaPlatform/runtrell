@@ -119,6 +119,16 @@ impl Tool for ConfiguredTool {
     ) -> Result<Option<RecoveryProof>> {
         self.inner.prepare_recovery(c, v).await
     }
+    fn requires_dispatch_preparation(&self) -> bool {
+        self.inner.requires_dispatch_preparation()
+    }
+    async fn prepare_dispatch(
+        &self,
+        context: &ToolContext,
+        input: &serde_json::Value,
+    ) -> Result<()> {
+        self.inner.prepare_dispatch(context, input).await
+    }
     fn descriptor(&self) -> ToolDescriptor {
         self.descriptor.clone()
     }

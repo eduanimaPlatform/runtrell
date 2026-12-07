@@ -1081,6 +1081,7 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
             WorkerLimits {
                 runs: NonZeroUsize::MIN,
                 memory_stages: NonZeroUsize::MIN,
+                memory_budget_bytes: NonZeroUsize::MIN,
                 poll: Duration::from_millis(10),
                 lease_ms: 10_000,
                 drain: Duration::from_secs(5),

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.13.0-rc.13
+
+- Reduce peak allocations when sending inline documents and images. Provider
+  requests borrow stored attachments, serialize base64 into the request body,
+  and reuse those bytes for token counting and attachment echo redaction.
+- Bound structural PDF stream decoding before page selection.
+- `document.view` stores its page selection as a checkpoint receipt keyed by
+  operation and attempt, so a timed-out preparation is re-prepared or reused
+  instead of re-reading the source, and the next model step rebuilds the
+  selection after re-authorizing it.
+- Await the transaction rollback when queue insertion fails on a capacity
+  error, so the connection returns to the pool clean.
+- **Breaking workspace data format:** Start with workspace schema 4 and link
+  immutable host file versions for large workspace files. PostgreSQL control
+  and queue tables remain at schema 10.
+- **Breaking Rust API:** Configure `WorkerLimits.memory_budget_bytes` per worker.
+  Handlers can reserve a byte weight before loading input and retain it while
+  preparing and consuming that input. Requests exceeding the worker budget
+  return a typed error. A running blocking callback retains its reservation if
+  its handler is cancelled.
+
 ## 0.13.0-rc.12
 
 - Cut the PostgreSQL pool-return check to one statement while discarding

@@ -34,4 +34,37 @@ The tool authorizes the path and pins the file from the authorized Workspace
 snapshot. A logical raster returns the ordinary `image_inputs` result using
 that fixed reference. History retains the result under the standard attachment
 contract. The source file supplies the image bytes directly. Logical PDF views
-use the same bounded page selection and artifact storage as other PDF views.
+and stored PDF artifacts produce a `PdfSelection`. The result records the fixed
+source, inclusive page range, expected length and SHA-256. During model
+preparation, the runtime reauthorizes the source, reads it, rebuilds the
+selection and checks its length and hash. Keep the pinned workspace revision or
+artifact available until its last use. External `AttachmentResolver` inputs
+can be linked as workspace references for the same behavior. Unlinked
+resolver inputs publish their selected PDF as a staged artifact.
+
+Pass the worker resources to the data store with
+`DataStore::with_preparation_budget(resources.clone())`. The byte weight is
+eight times the declared PDF bytes plus 16 MiB. A weight that cannot fit is
+rejected before reading. The reservation extends across input acquisition and
+blocking preparation. The default budget permits one synchronous stage with
+256 MiB of byte capacity. The transformer bounds input and output length,
+object count, direct-object nesting and the decoded size of supported
+streams. Its expansion budget is the larger of 16 MiB and four times the
+input length. Before loading the PDF with lopdf, the transformer checks
+cross-reference and object streams with the same budget used by the
+document-graph checks. Structural streams require a direct length and either
+plain content or a single Flate filter without decode parameters. In PDFs
+with cross-reference streams, other streams also need direct lengths so
+resolving a length cannot trigger an unchecked container decode.
+
+The Runtime prepares the local result after applying its approval policy and
+before recording the send. It stores the metadata result as a single durable
+checkpoint receipt bound to the operation ID, attempt and input. A preparation
+timeout leaves an unsent intent, so retry can reuse the receipt or prepare
+again. Invocation and reconciliation read the receipt and check live
+authorization before exposing its result. Keep checkpoint receipts available
+until the operation has settled.
+
+Hosts that call the tool directly supply the same operation context and input
+to `Tool::prepare_dispatch` before `Tool::invoke`. Host approval applies before
+the preparation call.
