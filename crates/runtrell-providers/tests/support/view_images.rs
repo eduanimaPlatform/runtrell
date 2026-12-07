@@ -98,6 +98,7 @@ async fn jpeg_webp_document_views_reach_each_image_adapter_and_invalid_bytes_are
                 recovery_proof: None,
             };
             let input = json!({"attachment":Attachment::Stored(ImageReference::Workspace {namespace:access.namespace().clone(),file,mime_type:mime.clone()}),"pages":null});
+            tool.prepare_dispatch(&ctx, &input).await.unwrap();
             let ExternalResult::Applied { output, .. } =
                 tool.invoke(&ctx, input.clone()).await.unwrap()
             else {
@@ -108,6 +109,9 @@ async fn jpeg_webp_document_views_reach_each_image_adapter_and_invalid_bytes_are
             let workspace_input = json!({
                 "workspace":{"path":"image","revision":input["attachment"]["Stored"]["Workspace"]["file"]["revision"],"mime_type":mime},
             });
+            tool.prepare_dispatch(&workspace_ctx, &workspace_input)
+                .await
+                .unwrap();
             let ExternalResult::Applied {
                 output: workspace_output,
                 ..
@@ -217,15 +221,19 @@ async fn jpeg_webp_document_views_reach_each_image_adapter_and_invalid_bytes_are
                 .unwrap();
             let mut bad_ctx = ctx.clone();
             bad_ctx.operation = "invalid-image".into();
-            assert!(
-                matches!(tool.invoke(&bad_ctx,json!({"attachment":Attachment::Stored(ImageReference::Workspace {namespace:access.namespace().clone(),file:invalid,mime_type:mime}),"pages":null})).await,Err(Error::Invalid(code)) if code=="IMAGE_FORMAT")
-            );
+            let invalid_input = json!({"attachment":Attachment::Stored(ImageReference::Workspace {namespace:access.namespace().clone(),file:invalid,mime_type:mime}),"pages":null});
+            assert!(matches!(
+                tool.prepare_dispatch(&bad_ctx, &invalid_input).await,
+                Err(Error::Invalid(code)) if code == "IMAGE_FORMAT"
+            ));
             let mut bad_range = input;
             bad_range["pages"] = json!({"first":2,"last":2});
             bad_ctx.operation = "invalid-range".into();
+            tool.prepare_dispatch(&bad_ctx, &bad_range).await.unwrap();
             assert!(matches!(
-                tool.invoke(&bad_ctx, bad_range).await,
-                Err(Error::InvalidToolInput { path, .. }) if path == "/pages"
+                tool.invoke(&bad_ctx, bad_range).await.unwrap(),
+                ExternalResult::Failed { code, repair_hint: Some(hint), .. }
+                    if code == "TOOL_INPUT_INVALID" && hint.starts_with("/pages:")
             ));
         }
     }

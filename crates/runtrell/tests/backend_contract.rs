@@ -617,7 +617,7 @@ async fn stable_raw_bytes_checks_tokens_and_metadata_before_publication() {
             s.save(&a, staged.clone(), 0).await.unwrap();
         }
         let mut forged = staged.clone();
-        forged.bytes = b"forged".to_vec();
+        forged.body = StoredBody::Inline(b"forged".to_vec());
         assert_eq!(s.save(&a, forged, 0).await, Err(Error::Conflict));
         let mut forged = staged.clone();
         forged.media_type = "image/png".into();
@@ -689,7 +689,10 @@ async fn local_stable_raw_bytes_survive_process_exit_at_stage_and_save() {
                 s.artifact(&a, &spec.id).await,
                 Err(Error::NotFound)
             ));
-            assert_eq!(s.staged(&a, &spec.id).unwrap().bytes, b"\0\xffresult");
+            assert_eq!(
+                s.staged(&a, &spec.id).unwrap().body,
+                StoredBody::Inline(b"\0\xffresult".to_vec())
+            );
             None
         };
         let staged = ArtifactStore::stage_named(&s, &a, spec.clone(), b"\0\xffresult", 10)

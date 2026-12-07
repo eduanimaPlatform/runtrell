@@ -83,6 +83,7 @@ impl Attachment {
                 version: match reference {
                     ImageReference::Artifact(a) => a.revision.to_string(),
                     ImageReference::Workspace { file, .. } => file.revision.to_string(),
+                    ImageReference::PdfSelection { source, .. } => source.revision().to_string(),
                 },
                 pages: None,
                 mime_type: reference.mime().into(),

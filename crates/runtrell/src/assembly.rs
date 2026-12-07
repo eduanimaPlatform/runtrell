@@ -21,6 +21,8 @@ trait ErasedTool: Send + Sync {
         c: &'a PreparationContext,
         v: &'a Value,
     ) -> Call<'a, Option<RecoveryProof>>;
+    fn requires_dispatch_preparation(&self) -> bool;
+    fn prepare_dispatch<'a>(&'a self, c: &'a ToolContext, v: &'a Value) -> Call<'a, ()>;
     fn invoke<'a>(&'a self, c: &'a ToolContext, v: Value) -> Call<'a, ExternalResult>;
     fn lookup<'a>(&'a self, c: &'a ToolContext, v: Value) -> Call<'a, Lookup>;
     fn cancel<'a>(&'a self, c: &'a ToolContext, v: Value) -> Call<'a, Progress>;
@@ -58,8 +60,14 @@ impl<T: Tool> ErasedTool for Erase<T> {
     ) -> Call<'a, Option<RecoveryProof>> {
         Box::pin(self.0.prepare_recovery(c, v))
     }
+    fn requires_dispatch_preparation(&self) -> bool {
+        self.0.requires_dispatch_preparation()
+    }
     fn descriptor(&self) -> ToolDescriptor {
         self.0.descriptor()
+    }
+    fn prepare_dispatch<'a>(&'a self, c: &'a ToolContext, v: &'a Value) -> Call<'a, ()> {
+        Box::pin(self.0.prepare_dispatch(c, v))
     }
     fn invoke<'a>(&'a self, c: &'a ToolContext, v: Value) -> Call<'a, ExternalResult> {
         Box::pin(self.0.invoke(c, v))
@@ -111,8 +119,14 @@ impl Tool for RegisteredTool {
     ) -> Result<Option<RecoveryProof>> {
         self.0.prepare_recovery(c, v).await
     }
+    fn requires_dispatch_preparation(&self) -> bool {
+        self.0.requires_dispatch_preparation()
+    }
     fn descriptor(&self) -> ToolDescriptor {
         self.0.descriptor()
+    }
+    async fn prepare_dispatch(&self, c: &ToolContext, v: &Value) -> Result<()> {
+        self.0.prepare_dispatch(c, v).await
     }
     async fn invoke(&self, c: &ToolContext, v: Value) -> Result<ExternalResult> {
         self.0.invoke(c, v).await

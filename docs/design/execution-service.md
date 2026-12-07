@@ -54,13 +54,17 @@ Reserve a local execution slot before selecting eligible work. Use shared Postgr
 Bound Run, model, tool, Sandbox, blocking and memory-intensive stages and database pools. Keep capacity for lease renewal, cancellation and recovery during saturation. Hold resource permits until actual work ends and release DB connections during external waits. The host assigns an opaque provider quota group for each operation that consumes a shared provider quota, including model calls, compaction and tools that call an image provider. Configure the concurrent limits in `Capacity.provider_quota`. Use the same group across operation kinds, Runs, tenants and workers that share that quota. Every store connection to a schema must use the same capacity configuration. A supplied group without a positive limit has no available slots. Operations with no assigned group consume only their normal operation capacity. Assign the group through runtime policy or on a host-owned dispatch request. Keep credential routing consistent with the group recorded on the operation during retries and recovery. A durably recorded completed provider send releases its concurrency permits. Unknown usage retains its budget reservation. Sandbox and ChildRun lifetime permits follow their resource completion and cleanup contracts. Never use a secret as a group identifier. Reserve hierarchical budget and record stable operation intent before dispatch. Follow [execution boundary](execution-boundary.md) for ambiguous outcomes.
 
 Set `WorkerLimits.runs` to the number of claimed Runs that one worker can
-drive concurrently and `WorkerLimits.memory_stages` to the local limit for
-synchronous memory-heavy phases. In a `RunHandler`, call
-`resources.with_memory_stage(move || prepare_state(input)).await` around
-synchronous work such as state assembly, decoding or tool-output processing.
-The callback runs on the blocking pool and keeps its permit until it exits,
-including when an already-running stage outlives its handler. Move owned inputs or shared handles into the callback, and await database,
-provider and owner I/O outside it. Account for one additional PostgreSQL
+drive concurrently, `WorkerLimits.memory_stages` to the number of synchronous
+memory-heavy callbacks, and `WorkerLimits.memory_budget_bytes` to the total
+byte weight available for explicit reservations. Before reading large inputs,
+call `resources.reserve_memory(weight).await` using trusted size metadata and
+account for temporary decoded data and output in that weight. A request above
+the full budget returns `MemoryRequestTooLarge` immediately. Retain the
+reservation through async input reads and while consuming prepared output. Use
+`reservation.run_blocking(move || prepare_state(input)).await` for synchronous
+work. The reservation is returned with the result. The callback holds it until it exits, including
+when the handler is cancelled. Use `with_memory_stage` for count-only phases.
+Account for one additional PostgreSQL
 listener connection per worker. Set the worker's Run slots for I/O-bound
 concurrency and size the PostgreSQL control and handler pools independently. For higher shared concurrency, set
 the applicable `Capacity.global`, `tenant`, `run`, and `provider_quota`

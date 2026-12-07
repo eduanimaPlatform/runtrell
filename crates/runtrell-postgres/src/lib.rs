@@ -21,7 +21,10 @@ mod owner;
 mod service;
 pub use service::ServiceMetrics;
 mod worker;
-pub use worker::{RunHandler, WorkerLimits, WorkerResources, WorkerYield, run_worker};
+pub use worker::{
+    MemoryRequestTooLarge, MemoryReservation, RunHandler, WorkerLimits, WorkerResources,
+    WorkerYield, run_worker,
+};
 mod persistence;
 pub use erasure::RunErasureState;
 pub use observation::storage_error;

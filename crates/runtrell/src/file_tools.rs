@@ -601,6 +601,16 @@ impl<T: Tool, S: StandardToolStore> Tool for StoredOutputTool<T, S> {
         self.inner.prepare_recovery(context, input).await
     }
 
+    fn requires_dispatch_preparation(&self) -> bool {
+        self.inner.requires_dispatch_preparation()
+    }
+    async fn prepare_dispatch(
+        &self,
+        context: &ToolContext,
+        input: &serde_json::Value,
+    ) -> Result<()> {
+        self.inner.prepare_dispatch(context, input).await
+    }
     fn descriptor(&self) -> ToolDescriptor {
         let mut d = self.inner.descriptor();
         d.version = format!("{}:stored-output-2:{}", d.version, self.inline_limit);

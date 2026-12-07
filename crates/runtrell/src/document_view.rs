@@ -3,7 +3,7 @@
 use crate::{attachments::*, data::*, images::*, *};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 // Keep visible annotations and their appearance resources. Form field trees
 // are restricted to widgets on selected pages so discarded pages cannot leak
@@ -182,6 +182,101 @@ fn invalid_page_range() -> Error {
     }
 }
 
+struct BoundedPdfOutput {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedPdfOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+            self.exceeded = true;
+            return Err(std::io::Error::other("PDF output exceeds its byte limit"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+const MIN_PDF_DECODE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PDF_OBJECTS: usize = 65_536;
+const MAX_PDF_DEPTH: usize = 64;
+
+mod pdf_scan;
+
+fn flate_size(bytes: &[u8], remaining: u64) -> Result<u64> {
+    use std::io::Read;
+
+    std::io::copy(
+        &mut flate2::read::ZlibDecoder::new(bytes).take(remaining.saturating_add(1)),
+        &mut std::io::sink(),
+    )
+    .map_err(|_| Error::Invalid("DOCUMENT_STREAM".into()))
+}
+
+fn validate_pdf_objects(doc: &lopdf::Document, mut remaining: u64) -> Result<()> {
+    use lopdf::Object;
+
+    if doc.objects.len().max(doc.reference_table.entries.len()) > MAX_PDF_OBJECTS
+        || doc.max_id as usize > MAX_PDF_OBJECTS
+    {
+        return Err(Error::RequestByteLimit);
+    }
+    let mut stack: Vec<_> = doc.objects.values().map(|object| (object, 0)).collect();
+    stack.extend(doc.trailer.iter().map(|(_, item)| (item, 0)));
+    while let Some((object, depth)) = stack.pop() {
+        if depth > MAX_PDF_DEPTH {
+            return Err(Error::RequestByteLimit);
+        }
+        let children = match object {
+            Object::Array(items) => {
+                stack.extend(items.iter().map(|item| (item, depth + 1)));
+                continue;
+            }
+            Object::Dictionary(dict) => dict,
+            Object::Stream(stream) => {
+                // The raw structural streams have already consumed their budget.
+                if stream.dict.has_type(b"ObjStm") || stream.dict.has_type(b"XRef") {
+                    stack.extend(stream.dict.iter().map(|(_, item)| (item, depth + 1)));
+                    continue;
+                }
+                let filters = stream.filters();
+                let size = match filters.as_deref() {
+                    Ok([b"FlateDecode"]) => flate_size(&stream.content, remaining)?,
+                    Ok([b"DCTDecode"]) | Ok([b"JPXDecode"]) => {
+                        let pixels = |key: &[u8]| {
+                            stream
+                                .dict
+                                .get(key)
+                                .and_then(Object::as_i64)
+                                .ok()
+                                .and_then(|value| u64::try_from(value).ok())
+                                .filter(|value| *value > 0)
+                                .ok_or_else(|| Error::Invalid("DOCUMENT_IMAGE_DIMENSIONS".into()))
+                        };
+                        pixels(b"Width")?
+                            .saturating_mul(pixels(b"Height")?)
+                            .saturating_mul(8)
+                    }
+                    Ok([]) => stream.content.len() as u64,
+                    Err(_) if !stream.dict.has(b"Filter") => stream.content.len() as u64,
+                    _ => return Err(Error::Unsupported("document_stream_filter".into())),
+                };
+                remaining = remaining.checked_sub(size).ok_or(Error::RequestByteLimit)?;
+                &stream.dict
+            }
+            _ => continue,
+        };
+        stack.extend(children.iter().map(|(_, item)| (item, depth + 1)));
+    }
+    Ok(())
+}
+
 /// Parses and subsets with lopdf; None only inspects page count.
 pub fn select_pdf(
     bytes: &[u8],
@@ -192,11 +287,11 @@ pub fn select_pdf(
     if bytes.len() > max_bytes {
         return Err(Error::Invalid("DOCUMENT_BYTES_LIMIT".into()));
     }
+    let decode_limit = bytes.len().saturating_mul(4).max(MIN_PDF_DECODE_BYTES);
+    let remaining = pdf_scan::preflight(bytes, decode_limit as u64)?;
     let mut doc =
         lopdf::Document::load_mem(bytes).map_err(|_| Error::Invalid("DOCUMENT_PDF".into()))?;
-    if doc.is_encrypted() {
-        return Err(Error::Unsupported("encrypted_pdf".into()));
-    }
+    validate_pdf_objects(&doc, remaining)?;
     let pages = doc.get_pages();
     let count =
         u32::try_from(pages.len()).map_err(|_| Error::Invalid("DOCUMENT_PAGE_COUNT".into()))?;
@@ -306,12 +401,19 @@ pub fn select_pdf(
         .map_err(|_| Error::Invalid("DOCUMENT_PDF".into()))?
         .clone();
     doc.prune_objects();
-    let mut output = Vec::new();
-    doc.save_to(&mut output)
-        .map_err(|_| Error::Invalid("DOCUMENT_PDF".into()))?;
-    if output.len() > max_bytes {
-        return Err(Error::Invalid("DOCUMENT_BYTES_LIMIT".into()));
+    let mut output = BoundedPdfOutput {
+        bytes: Vec::new(),
+        limit: max_bytes,
+        exceeded: false,
+    };
+    if doc.save_to(&mut output).is_err() {
+        return Err(if output.exceeded {
+            Error::RequestByteLimit
+        } else {
+            Error::Invalid("DOCUMENT_PDF_OUTPUT".into())
+        });
     }
+    let output = output.bytes;
     Ok((count, Some(output)))
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -357,11 +459,31 @@ pub struct DocumentView<S, P, R, C> {
     pub output_access: Access,
     pub limits: DocumentViewLimits,
 }
-#[derive(Serialize, Deserialize)]
-struct Receipt {
-    binding: String,
-    output: Value,
+// Account for the source, lopdf's object graph and copied streams, and output.
+fn pdf_weight(bytes: u64) -> Result<NonZeroUsize> {
+    usize::try_from(bytes)
+        .ok()
+        .and_then(|bytes| bytes.checked_mul(8))
+        .and_then(|bytes| bytes.checked_add(MIN_PDF_DECODE_BYTES))
+        .and_then(NonZeroUsize::new)
+        .ok_or(Error::RequestByteLimit)
 }
+
+pub(crate) async fn reserve_pdf(
+    budget: &preparation::MemoryBudget,
+    bytes: u64,
+) -> Result<preparation::MemoryReservation> {
+    budget
+        .reserve_memory(pdf_weight(bytes)?)
+        .await
+        .map_err(|_| Error::RequestByteLimit)
+}
+#[derive(Serialize, Deserialize)]
+struct PageRejection {
+    path: String,
+    hint: String,
+}
+
 impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, R, C> {
     fn input(&self, input: Value) -> Result<DocumentViewInput> {
         let input: DocumentViewInput = serde_json::from_value(input)
@@ -381,6 +503,18 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
             return Err(Error::Unsupported("document_view_mime".into()));
         }
         input.attachment.validate()?;
+        if target.mime_type == "application/pdf"
+            && pdf_weight(target.bytes)?.get()
+                > self.resolver.store.preparation_budget().capacity_bytes()
+        {
+            return Err(Error::RequestByteLimit);
+        }
+        if matches!(
+            input.attachment,
+            Attachment::Stored(ImageReference::PdfSelection { .. })
+        ) {
+            return Err(Error::Unsupported("nested document selection".into()));
+        }
         if matches!(input.attachment, Attachment::External(_)) && self.external.is_none() {
             return Err(Error::Unsupported("document_view_external_resolver".into()));
         }
@@ -418,6 +552,16 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
             .into_iter()
             .find(|file| file.path == path && file.revision == revision)
             .ok_or(Error::Conflict)?;
+        if file
+            .media_type
+            .as_deref()
+            .is_some_and(|stored| stored != mime_type)
+        {
+            return Err(Error::InvalidToolInput {
+                path: "/workspace/mime_type".into(),
+                hint: "Use the media type recorded for this file version.".into(),
+            });
+        }
         let attachment = Attachment::Stored(ImageReference::Workspace {
             namespace: snapshot.namespace,
             file,
@@ -512,35 +656,202 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
             self.output_access.namespace()
         ]))
     }
-    async fn stored(&self, c: &ToolContext, input: &Value) -> Result<Lookup> {
+
+    async fn prepared_result(
+        &self,
+        c: &ToolContext,
+        input: &Value,
+    ) -> Result<Option<ExternalResult>> {
+        if c.claim.run != self.output_access.actor().owner
+            || c.permission != "document.view"
+            || c.account_binding != "documents"
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let run = self.runs.get(&c.claim.run).await?;
+        let receipt = match self
+            .resolver
+            .store
+            .staged(
+                &self.output_access,
+                &format!("document-result-{}", self.binding(c, input)),
+            )
+            .await
+        {
+            Ok(receipt) => receipt,
+            Err(Error::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let StoredBody::Inline(bytes) = receipt.body else {
+            return Err(Error::Storage);
+        };
+        let output: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
+        let source = self.input(output["source"].clone())?;
+        self.authorize(&run, &source, "document.view")?;
+        if input.get("workspace").is_some()
+            && let Attachment::Stored(ImageReference::Workspace { file, .. }) = &source.attachment
+        {
+            self.resolver
+                .policy
+                .authorize(&run, &file.path, "document.view")?;
+        }
+        if let Attachment::External(target) = &source.attachment {
+            self.external
+                .as_ref()
+                .ok_or(Error::PermissionDenied)?
+                .authorize(c, "document.view", target)
+                .map_err(|_| Error::PermissionDenied)?;
+        }
+        self.authorize_result(&run, &output).await?;
+        if let Some(rejection) = output.get("invalid_input") {
+            let PageRejection { path, hint } =
+                serde_json::from_value(rejection.clone()).map_err(|_| Error::Storage)?;
+            return Ok(Some(ExternalResult::Failed {
+                code: "TOOL_INPUT_INVALID".into(),
+                repair_hint: Some(format!("{path}: {hint}")),
+                physical_evidence: None,
+                usage: Usage::non_billable(NonBillableReason::RejectedBeforeExecution),
+                retry_after: None,
+                provider_diagnostic: None,
+            }));
+        }
+        Ok(Some(applied(output)))
+    }
+
+    async fn evaluate(&self, c: &ToolContext, input: &Value) -> Result<Value> {
         let run = self.runs.get(&c.claim.run).await?;
         let parsed = self.resolve_input(&run, input).await?;
         let run = self.bound(c, &parsed).await?;
         if input.get("workspace").is_some()
             && let Some(output) = self.workspace_image(&run, &parsed).await?
         {
-            return Ok(Lookup::Found(applied(output)));
+            return Ok(output);
         }
-        let binding = self.binding(c, input);
-        let staged = match self
-            .resolver
-            .store
-            .staged(&self.output_access, &format!("document-result-{binding}"))
-            .await
-        {
-            Ok(s) => s,
-            Err(Error::NotFound) => return Ok(Lookup::Unknown),
-            Err(e) => return Err(e),
+        let target = parsed.attachment.declaration();
+        let reservation = if target.mime_type == "application/pdf" {
+            Some(reserve_pdf(self.resolver.store.preparation_budget(), target.bytes).await?)
+        } else {
+            None
         };
-        if staged.expires_at <= self.clock.now() {
-            return Ok(Lookup::Unknown);
+        let bytes = match &parsed.attachment {
+            Attachment::Stored(reference) => {
+                self.resolver
+                    .read_reference_reserved(
+                        &run,
+                        reference,
+                        "attachment.resolve",
+                        self.limits.max_bytes,
+                        reservation.clone(),
+                    )
+                    .await?
+            }
+            Attachment::External(_) => {
+                let result = self
+                    .external
+                    .as_ref()
+                    .ok_or(Error::PermissionDenied)?
+                    .resolve(c, "document.view", &target)
+                    .await
+                    .map_err(|_| Error::Invalid("ATTACHMENT_RESOLUTION".into()))?;
+                result.validate(&target)?;
+                match result.data() {
+                    AttachmentData::Bytes(bytes) => bytes.clone(),
+                    AttachmentData::Url(_) => {
+                        return Err(Error::Unsupported("document_view_requires_bytes".into()));
+                    }
+                }
+            }
+        };
+        let (_reservation, count, selected, selected_hash) = if let Some(reservation) = reservation
+        {
+            let pages = parsed.pages.clone();
+            let max_pages = self.limits.max_selected_pages;
+            let max_bytes = self.limits.max_bytes;
+            let (reservation, selection) = reservation
+                .run_blocking(move || {
+                    let (count, selected) =
+                        select_pdf(&bytes, pages.as_ref(), max_pages, max_bytes)?;
+                    let hash = selected.as_deref().map(content_digest);
+                    Ok::<_, Error>((count, selected, hash))
+                })
+                .await;
+            let (count, selected, hash) = selection?;
+            (Some(reservation), count, selected, hash)
+        } else {
+            self.resolver.limits.inspect(&target.mime_type, &bytes)?;
+            if parsed
+                .pages
+                .as_ref()
+                .is_some_and(|r| r.first != 1 || r.last != 1)
+            {
+                return Err(invalid_page_range());
+            }
+            (None, 1, Some(bytes), None)
+        };
+        let mut output = json!({"page_count":count,"source":parsed});
+        if let Some(selected) = selected {
+            let current = self.bound(c, &parsed).await?;
+            self.resolver
+                .policy
+                .authorize(&current, "document.view", "attachment.save")?;
+            let selection_source = if target.mime_type == "application/pdf" {
+                match &parsed.attachment {
+                    Attachment::Stored(ImageReference::Workspace {
+                        namespace, file, ..
+                    }) => Some(PdfSelectionSource::Workspace {
+                        namespace: namespace.clone(),
+                        file: file.clone(),
+                    }),
+                    Attachment::Stored(ImageReference::Artifact(artifact)) => {
+                        Some(PdfSelectionSource::Artifact(artifact.clone()))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let reference = match (&parsed.attachment, &parsed.pages, selection_source) {
+                (_, Some(pages), Some(source)) => ImageReference::PdfSelection {
+                    source,
+                    pages: pages.clone(),
+                    hash: selected_hash.ok_or(Error::Storage)?,
+                    bytes: selected.len() as u64,
+                },
+                (Attachment::Stored(reference), _, _) if target.mime_type.starts_with("image/") => {
+                    reference.clone()
+                }
+                _ => {
+                    let hash = selected_hash.unwrap_or_else(|| content_digest(&selected));
+                    let selection = digest(&json!([parsed, hash]));
+                    let staged = self
+                        .resolver
+                        .store
+                        .stage_named(
+                            &self.output_access,
+                            ArtifactSpec {
+                                id: format!("document-view-{selection}"),
+                                media_type: target.mime_type.clone(),
+                                class: DataClass::Intermediate,
+                            },
+                            &selected,
+                            self.clock.now(),
+                        )
+                        .await?;
+                    ImageReference::Artifact(
+                        self.resolver
+                            .store
+                            .save(&self.output_access, staged, self.clock.now())
+                            .await?,
+                    )
+                }
+            };
+            if target.mime_type.starts_with("image/") {
+                output["image_inputs"] = json!([reference]);
+            } else {
+                output["attachments"] = json!([Attachment::Stored(reference)]);
+            }
         }
-        let receipt: Receipt = serde_json::from_slice(&staged.bytes).map_err(|_| Error::Storage)?;
-        if receipt.binding != binding {
-            return Err(Error::Conflict);
-        }
-        self.authorize_result(&run, &receipt.output).await?;
-        Ok(Lookup::Found(applied(receipt.output)))
+        Ok(output)
     }
 }
 fn applied(output: Value) -> ExternalResult {
@@ -573,7 +884,7 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> Tool for DocumentVi
         ToolDescriptor {
             name: "document.view".into(),
             version: format!(
-                "document-view-4:{}",
+                "document-view-5:{}",
                 digest(&json!([
                     self.limits,
                     self.output_access.namespace(),
@@ -613,6 +924,54 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> Tool for DocumentVi
             },
         }
     }
+    fn requires_dispatch_preparation(&self) -> bool {
+        true
+    }
+
+    async fn prepare_dispatch(&self, c: &ToolContext, input: &Value) -> Result<()> {
+        if self.prepared_result(c, input).await?.is_some() {
+            return Ok(());
+        }
+        let run = self.runs.get(&c.claim.run).await?;
+        let now = self.clock.now();
+        let timeout = c.deadline.map_or(self.limits.timeout, |deadline| {
+            self.limits.timeout.min(deadline.saturating_sub(now))
+        });
+        if timeout == 0 {
+            return Err(Error::Pending("document preparation deadline".into()));
+        }
+        let prepare = async {
+            match self.evaluate(c, input).await {
+                Err(Error::InvalidToolInput { path, hint }) => {
+                    let source = self.resolve_input(&run, input).await?;
+                    Ok(json!({"source":source,"invalid_input":PageRejection { path, hint }}))
+                }
+                outcome => outcome,
+            }
+        };
+        let output = tokio::time::timeout(Duration::from_millis(timeout), prepare)
+            .await
+            .map_err(|_| Error::Pending("document preparation deadline".into()))??;
+        let bytes = serde_json::to_vec(&output).map_err(|_| Error::Storage)?;
+        if bytes.len() > self.descriptor().max_output_bytes {
+            return Err(Error::RequestByteLimit);
+        }
+        self.resolver
+            .store
+            .stage_named(
+                &self.output_access,
+                ArtifactSpec {
+                    id: format!("document-result-{}", self.binding(c, input)),
+                    media_type: "application/json".into(),
+                    class: DataClass::Checkpoint,
+                },
+                &bytes,
+                self.clock.now(),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn quote(&self, run: &RunRecord, input: &Value) -> Result<Amount> {
         let input = self.resolve_input(run, input).await?;
         self.authorize(run, &input, "document.view")?;
@@ -662,114 +1021,28 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> Tool for DocumentVi
         Ok(())
     }
     async fn lookup(&self, c: &ToolContext, input: Value) -> Result<Lookup> {
-        self.stored(c, &input).await
-    }
-    async fn invoke(&self, c: &ToolContext, input: Value) -> Result<ExternalResult> {
-        let run = self.runs.get(&c.claim.run).await?;
-        let parsed = self.resolve_input(&run, &input).await?;
-        let run = self.bound(c, &parsed).await?;
-        if input.get("workspace").is_some()
-            && let Some(output) = self.workspace_image(&run, &parsed).await?
-        {
-            return Ok(applied(output));
-        }
-        if let Lookup::Found(result) = self.stored(c, &input).await? {
-            return Ok(result);
-        }
-        let target = parsed.attachment.declaration();
-        let bytes = match &parsed.attachment {
-            Attachment::Stored(reference) => {
-                self.resolver
-                    .read_reference(&run, reference, "attachment.resolve", self.limits.max_bytes)
-                    .await?
-            }
-            Attachment::External(_) => {
-                let result = self
-                    .external
-                    .as_ref()
-                    .ok_or(Error::PermissionDenied)?
-                    .resolve(c, "document.view", &target)
-                    .await
-                    .map_err(|_| Error::Invalid("ATTACHMENT_RESOLUTION".into()))?;
-                result.validate(&target)?;
-                match result.data() {
-                    AttachmentData::Bytes(bytes) => bytes.clone(),
-                    AttachmentData::Url(_) => {
-                        return Err(Error::Unsupported("document_view_requires_bytes".into()));
-                    }
-                }
-            }
-        };
-        let (count, selected) = if target.mime_type == "application/pdf" {
-            select_pdf(
-                &bytes,
-                parsed.pages.as_ref(),
-                self.limits.max_selected_pages,
-                self.limits.max_bytes,
-            )?
-        } else {
-            self.resolver.limits.inspect(&target.mime_type, &bytes)?;
-            if parsed
-                .pages
-                .as_ref()
-                .is_some_and(|r| r.first != 1 || r.last != 1)
+        match self.prepared_result(c, &input).await {
+            Ok(Some(result)) => Ok(Lookup::Found(result)),
+            Ok(None) => Ok(Lookup::Pending),
+            Err(Error::PermissionDenied)
+                if c.claim.run == self.output_access.actor().owner
+                    && c.permission == "document.view"
+                    && c.account_binding == "documents" =>
             {
-                return Err(invalid_page_range());
+                Ok(Lookup::Found(ExternalResult::Failed {
+                    code: "PERMISSION_DENIED".into(),
+                    repair_hint: None,
+                    physical_evidence: None,
+                    usage: Usage::non_billable(NonBillableReason::RejectedBeforeExecution),
+                    retry_after: None,
+                    provider_diagnostic: None,
+                }))
             }
-            (1, Some(bytes))
-        };
-        let mut output = json!({"page_count":count,"source":parsed});
-        let binding = self.binding(c, &input);
-        if let Some(selected) = selected {
-            let selection = digest(&json!([parsed, content_digest(&selected)]));
-            let current = self.bound(c, &parsed).await?;
-            self.resolver
-                .policy
-                .authorize(&current, "document.view", "attachment.save")?;
-            let staged = self
-                .resolver
-                .store
-                .stage_named(
-                    &self.output_access,
-                    ArtifactSpec {
-                        id: format!("document-view-{selection}"),
-                        media_type: target.mime_type.clone(),
-                        class: DataClass::Intermediate,
-                    },
-                    &selected,
-                    self.clock.now(),
-                )
-                .await?;
-            let reference = ImageReference::Artifact(
-                self.resolver
-                    .store
-                    .save(&self.output_access, staged, self.clock.now())
-                    .await?,
-            );
-            if target.mime_type.starts_with("image/") {
-                output["image_inputs"] = json!([reference]);
-            } else {
-                output["attachments"] = json!([Attachment::Stored(reference)]);
-            }
+            Err(error) => Err(error),
         }
-        let receipt = serde_json::to_vec(&Receipt {
-            binding: binding.clone(),
-            output: output.clone(),
-        })
-        .map_err(|_| Error::Storage)?;
-        self.resolver
-            .store
-            .stage_named(
-                &self.output_access,
-                ArtifactSpec {
-                    id: format!("document-result-{binding}"),
-                    media_type: "application/json".into(),
-                    class: DataClass::Checkpoint,
-                },
-                &receipt,
-                self.clock.now(),
-            )
-            .await?;
-        Ok(applied(output))
+    }
+
+    async fn invoke(&self, c: &ToolContext, input: Value) -> Result<ExternalResult> {
+        self.prepared_result(c, &input).await?.ok_or(Error::Storage)
     }
 }

@@ -251,7 +251,7 @@ impl ImagePort for OpenAiImages {
         };
         let (parsed, diagnostic) = match self
             .adapter
-            .send_at_with_usage(context, endpoint, body, &[], None, |_, response| {
+            .send_json_at_with_usage(context, endpoint, body, None, |_, response| {
                 normalize(response)
             })
             .await?

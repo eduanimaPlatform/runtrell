@@ -2007,6 +2007,21 @@ pub trait Tool: Send + Sync {
         async move { Ok(None) }
     }
 
+    fn requires_dispatch_preparation(&self) -> bool {
+        false
+    }
+
+    /// Prepare a local result after approval and before marking the attempt
+    /// sent. Implementations must be safe to retry under the same operation
+    /// identity and persist any metadata needed for lookup before returning.
+    fn prepare_dispatch(
+        &self,
+        _context: &ToolContext,
+        _input: &Value,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     fn cancel(
         &self,
         _context: &ToolContext,

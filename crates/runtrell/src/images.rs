@@ -16,30 +16,74 @@ pub enum ImageReference {
         file: FileVersion,
         mime_type: String,
     },
+    /// A deterministic selection from a pinned workspace PDF. Only the
+    /// selection coordinates and expected output metadata are persisted.
+    PdfSelection {
+        source: PdfSelectionSource,
+        pages: crate::attachments::PageRange,
+        hash: String,
+        bytes: u64,
+    },
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PdfSelectionSource {
+    Workspace {
+        namespace: Namespace,
+        file: FileVersion,
+    },
+    Artifact(ArtifactRef),
+}
+
+impl PdfSelectionSource {
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Workspace { file, .. } => file.revision,
+            Self::Artifact(artifact) => artifact.revision,
+        }
+    }
+
+    fn reference(&self) -> ImageReference {
+        match self {
+            Self::Workspace { namespace, file } => ImageReference::Workspace {
+                namespace: namespace.clone(),
+                file: file.clone(),
+                mime_type: "application/pdf".into(),
+            },
+            Self::Artifact(artifact) => ImageReference::Artifact(artifact.clone()),
+        }
+    }
+}
+
 impl ImageReference {
     pub fn namespace(&self) -> &Namespace {
         match self {
             Self::Artifact(a) => &a.owner,
             Self::Workspace { namespace, .. } => namespace,
+            Self::PdfSelection { source, .. } => match source {
+                PdfSelectionSource::Artifact(artifact) => &artifact.owner,
+                PdfSelectionSource::Workspace { namespace, .. } => namespace,
+            },
         }
     }
     pub fn hash(&self) -> &str {
         match self {
             Self::Artifact(a) => &a.hash,
             Self::Workspace { file, .. } => &file.hash,
+            Self::PdfSelection { hash, .. } => hash,
         }
     }
     pub fn bytes(&self) -> u64 {
         match self {
             Self::Artifact(a) => a.bytes,
             Self::Workspace { file, .. } => file.bytes,
+            Self::PdfSelection { bytes, .. } => *bytes,
         }
     }
     pub fn mime(&self) -> &str {
         match self {
             Self::Artifact(a) => &a.media_type,
             Self::Workspace { mime_type, .. } => mime_type,
+            Self::PdfSelection { .. } => "application/pdf",
         }
     }
     pub fn policy_target(&self) -> String {
@@ -562,8 +606,22 @@ impl<S: StandardToolStore, P: Policy> ImageResolver<S, P> {
         reference: &ImageReference,
         permission: &str,
     ) -> Result<&Access> {
+        if let ImageReference::Workspace {
+            file, mime_type, ..
+        } = reference
+            && file
+                .media_type
+                .as_ref()
+                .is_some_and(|stored| stored != mime_type)
+        {
+            return Err(Error::Conflict);
+        }
         self.policy
             .authorize(run, &reference.policy_target(), permission)?;
+        if let ImageReference::PdfSelection { source, .. } = reference {
+            self.policy
+                .authorize(run, &source.reference().policy_target(), permission)?;
+        }
         self.accesses
             .iter()
             .find(|a| a.actor().owner == run.handle && a.namespace() == reference.namespace())
@@ -604,40 +662,87 @@ impl<S: StandardToolStore, P: Policy> ImageResolver<S, P> {
         permission: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
+        self.read_reference_reserved(run, reference, permission, max_bytes, None)
+            .await
+    }
+
+    pub(crate) async fn read_reference_reserved(
+        &self,
+        run: &RunRecord,
+        reference: &ImageReference,
+        permission: &str,
+        max_bytes: usize,
+        reservation: Option<preparation::MemoryReservation>,
+    ) -> Result<Vec<u8>> {
         let access = self.authorize(run, reference, permission)?;
         let length =
             usize::try_from(reference.bytes()).map_err(|_| invalid("IMAGE_BYTES_LIMIT"))?;
         if length == 0 || length > max_bytes {
             return Err(invalid("ATTACHMENT_BYTES_LIMIT"));
         }
-        let mut bytes = Vec::with_capacity(length);
-        while bytes.len() < length {
-            let chunk = (length - bytes.len()).min(self.store.policy().max_read);
-            let part = match reference {
-                ImageReference::Artifact(a) => {
-                    self.store
-                        .read_artifact(access, a, bytes.len() as u64, chunk)
-                        .await?
-                }
-                ImageReference::Workspace { file, .. } => {
-                    self.store
-                        .read(access, &file.path, file.revision, bytes.len() as u64, chunk)
-                        .await?
-                }
-            };
-            if part.total != reference.bytes()
-                || part.offset != bytes.len() as u64
-                || part.bytes.is_empty()
-                || part.bytes.len() > chunk
-            {
-                return Err(Error::Conflict);
+        let chunk = self.store.policy().max_read;
+        match reference {
+            ImageReference::Artifact(artifact) => {
+                self.store
+                    .read_artifact_body(access, artifact, chunk, max_bytes, reservation)
+                    .await
             }
-            bytes.extend_from_slice(&part.bytes);
+            ImageReference::Workspace { file, .. } => {
+                self.store
+                    .read_workspace_body_reserved(access, file, chunk, max_bytes, reservation)
+                    .await
+            }
+            ImageReference::PdfSelection { source, pages, .. } => {
+                let budget = self.store.preparation_budget();
+                let original = source.reference();
+                let reservation =
+                    crate::document_view::reserve_pdf(budget, original.bytes()).await?;
+                let source = match source {
+                    PdfSelectionSource::Workspace { file, .. } => {
+                        self.store
+                            .read_workspace_body_reserved(
+                                access,
+                                file,
+                                chunk,
+                                budget.capacity_bytes(),
+                                Some(reservation.clone()),
+                            )
+                            .await?
+                    }
+                    PdfSelectionSource::Artifact(artifact) => {
+                        self.store
+                            .read_artifact_body(
+                                access,
+                                artifact,
+                                chunk,
+                                budget.capacity_bytes(),
+                                Some(reservation.clone()),
+                            )
+                            .await?
+                    }
+                };
+                let pages = pages.clone();
+                let selection_limit = source.len().max(max_bytes);
+                let expected_hash = reference.hash().to_owned();
+                let (_reservation, selected) = reservation
+                    .run_blocking(move || {
+                        let bytes = crate::document_view::select_pdf(
+                            &source,
+                            Some(&pages),
+                            u32::MAX,
+                            selection_limit,
+                        )?
+                        .1
+                        .ok_or(Error::Storage)?;
+                        if bytes.len() != length || content_digest(&bytes) != expected_hash {
+                            return Err(Error::Conflict);
+                        }
+                        Ok(bytes)
+                    })
+                    .await;
+                selected
+            }
         }
-        if content_digest(&bytes) != reference.hash() {
-            return Err(Error::Conflict);
-        }
-        Ok(bytes)
     }
 }
 /// Attaches owned storage and Policy to any image-capable model adapter.
@@ -1233,7 +1338,10 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock>
         if staged.expires_at <= self.clock.now() {
             return Ok(Lookup::Unknown);
         }
-        let receipt: Receipt = serde_json::from_slice(&staged.bytes).map_err(|_| Error::Storage)?;
+        let StoredBody::Inline(bytes) = staged.body else {
+            return Err(Error::Storage);
+        };
+        let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
         if receipt.binding != binding {
             return Err(Error::Conflict);
         }

@@ -106,8 +106,12 @@ impl RunHandler for StopHandler {
         self.started.send(claim.run.clone()).unwrap();
         let first_stage = self.first_stage.lock().unwrap().take();
         let stage_started = self.stage_started.clone();
-        let assembled = resources
-            .with_memory_stage(move || {
+        let reservation = resources
+            .reserve_memory(NonZeroUsize::new(6).unwrap())
+            .await
+            .unwrap();
+        let (reservation, assembled) = reservation
+            .run_blocking(move || {
                 if let Some(gate) = first_stage {
                     stage_started.send(claim.clone()).unwrap();
                     let _ = gate.recv_timeout(Duration::from_secs(3));
@@ -115,6 +119,7 @@ impl RunHandler for StopHandler {
                 claim.run
             })
             .await;
+        drop(reservation);
         self.waiting_on_io.send(assembled).unwrap();
         self.finish_io.acquire().await.unwrap().forget();
         while !*stop.borrow_and_update() {
@@ -185,7 +190,8 @@ async fn one_worker_advances_two_runs_and_drains_without_claiming_a_third() {
             "worker",
             WorkerLimits {
                 runs: NonZeroUsize::new(2).unwrap(),
-                memory_stages: NonZeroUsize::new(1).unwrap(),
+                memory_stages: NonZeroUsize::new(2).unwrap(),
+                memory_budget_bytes: NonZeroUsize::new(10).unwrap(),
                 poll: Duration::from_millis(10),
                 lease_ms: 1_000,
                 drain: Duration::from_secs(15),
@@ -634,6 +640,7 @@ async fn one_worker_reaches_two_fake_model_calls_before_either_returns() {
                 WorkerLimits {
                     runs: NonZeroUsize::new(2).unwrap(),
                     memory_stages: NonZeroUsize::new(1).unwrap(),
+                    memory_budget_bytes: NonZeroUsize::MIN,
                     poll: Duration::from_millis(10),
                     lease_ms: 1_000,
                     drain: Duration::from_secs(15),
@@ -768,6 +775,7 @@ async fn timed_batch(worker_count: usize) -> Duration {
                 WorkerLimits {
                     runs: NonZeroUsize::new(1).unwrap(),
                     memory_stages: NonZeroUsize::new(1).unwrap(),
+                    memory_budget_bytes: NonZeroUsize::MIN,
                     poll: Duration::from_millis(20),
                     lease_ms: 1_000,
                     drain: Duration::from_secs(15),
@@ -888,6 +896,7 @@ async fn renewal_does_not_block_its_handler_from_releasing_a_run_lock() {
             WorkerLimits {
                 runs: NonZeroUsize::new(1).unwrap(),
                 memory_stages: NonZeroUsize::new(1).unwrap(),
+                memory_budget_bytes: NonZeroUsize::MIN,
                 poll: Duration::from_millis(20),
                 lease_ms: 300,
                 drain: Duration::from_secs(15),
@@ -1038,6 +1047,7 @@ fn worker_with_pending_handler(
             WorkerLimits {
                 runs: NonZeroUsize::new(1).unwrap(),
                 memory_stages: NonZeroUsize::new(1).unwrap(),
+                memory_budget_bytes: NonZeroUsize::MIN,
                 poll: Duration::from_millis(20),
                 lease_ms: 300,
                 drain: Duration::from_secs(1),
@@ -1378,6 +1388,7 @@ async fn capacity_worker_fixture(
                 WorkerLimits {
                     runs: NonZeroUsize::new(count).unwrap(),
                     memory_stages: NonZeroUsize::new(1).unwrap(),
+                    memory_budget_bytes: NonZeroUsize::MIN,
                     poll,
                     lease_ms: 60_000,
                     drain: Duration::from_secs(5),

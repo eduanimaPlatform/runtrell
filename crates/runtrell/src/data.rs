@@ -7,6 +7,8 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
+mod body;
+pub use body::{BodySource, ExternalBody, MemoryBodySource};
 mod local;
 use local::Local;
 
@@ -99,6 +101,8 @@ pub struct FileVersion {
     pub revision: u64,
     pub hash: String,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
@@ -113,6 +117,11 @@ pub enum Change {
         path: String,
         expected: Option<u64>,
         bytes: Vec<u8>,
+    },
+    LinkExternal {
+        path: String,
+        expected: Option<u64>,
+        body: ExternalBody,
     },
     Delete {
         path: String,
@@ -226,7 +235,7 @@ pub struct ArtifactSpec {
 pub struct Staged {
     pub id: String,
     pub owner: Namespace,
-    pub bytes: Vec<u8>,
+    pub body: StoredBody,
     pub class: DataClass,
     pub media_type: String,
     /// Unix milliseconds: `now + retention` of the staging class.
@@ -249,13 +258,40 @@ pub struct ArtifactRef {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Blob {
     reference: ArtifactRef,
-    bytes: Vec<u8>,
+    body: StoredBody,
     completion: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct File {
     version: FileVersion,
-    bytes: Vec<u8>,
+    body: StoredBody,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoredBody {
+    Inline(Vec<u8>),
+    External(ExternalBody),
+}
+impl StoredBody {
+    fn length(&self) -> u64 {
+        match self {
+            Self::Inline(bytes) => bytes.len() as u64,
+            Self::External(body) => body.bytes,
+        }
+    }
+
+    fn content_hash(&self) -> String {
+        match self {
+            Self::Inline(bytes) => content_digest(bytes),
+            Self::External(body) => body.hash.clone(),
+        }
+    }
+
+    fn inline_len(&self) -> usize {
+        match self {
+            Self::Inline(bytes) => bytes.len(),
+            Self::External(_) => 0,
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Grant {
@@ -375,7 +411,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            schema: 3,
+            schema: 4,
             staged: BTreeMap::new(),
             revision: 0,
             artifact_revision: 0,
@@ -418,6 +454,9 @@ enum Backend {
 pub struct DataStore {
     backend: Backend,
     policy: StoragePolicy,
+    body_source: Option<Arc<dyn BodySource>>,
+    preparation_budget: Option<preparation::MemoryBudget>,
+    inline_body_limit: usize,
 }
 /// Opaque, versioned Run state. Adapters must durably CAS the complete
 /// payload; no partial state may become visible. Version tokens must prevent ABA.
@@ -430,19 +469,33 @@ impl DataStore {
         Self {
             backend: Backend::External(backend),
             policy,
+            body_source: None,
+            preparation_budget: None,
+            inline_body_limit: usize::MAX,
         }
     }
     pub fn memory(policy: StoragePolicy) -> Self {
         Self {
             backend: Backend::Memory(Arc::default()),
             policy,
+            body_source: None,
+            preparation_budget: None,
+            inline_body_limit: usize::MAX,
         }
     }
     pub fn local(root: &std::path::Path, policy: StoragePolicy) -> Result<Self> {
         Ok(Self {
             backend: Backend::Local(Arc::new(Local::open(root)?)),
             policy,
+            body_source: None,
+            preparation_budget: None,
+            inline_body_limit: usize::MAX,
         })
+    }
+    /// Share a worker's budget with the tools using this store.
+    pub fn with_preparation_budget(mut self, budget: preparation::MemoryBudget) -> Self {
+        self.preparation_budget = Some(budget);
+        self
     }
     pub fn policy(&self) -> &StoragePolicy {
         &self.policy
@@ -510,7 +563,7 @@ impl DataStore {
                 return Err(Error::Closed);
             }
             let s = data.namespaces.entry(namespace).or_default();
-            if s.schema != 3 {
+            if s.schema != 4 {
                 return Err(Error::Unsupported("data state schema".into()));
             }
             if a.actor != a.target {
@@ -530,13 +583,27 @@ impl DataStore {
             }
             for (path, file) in &s.files {
                 logical_path(path)?;
-                if file.version.path != *path
-                    || file.version.hash != content_digest(&file.bytes)
-                    || file.version.bytes != file.bytes.len() as u64
-                    || file.version.revision > s.revision
-                {
+                if file.version.path != *path || file.version.revision > s.revision {
                     return Err(Error::Storage);
                 }
+                let metadata_matches = match &file.body {
+                    StoredBody::Inline(bytes) => {
+                        file.version.bytes == bytes.len() as u64
+                            && file.version.media_type.is_none()
+                    }
+                    StoredBody::External(body) => {
+                        body.validate().is_ok()
+                            && file.version.hash == body.hash
+                            && file.version.bytes == body.bytes
+                            && file.version.media_type.as_deref() == Some(body.media_type.as_str())
+                    }
+                };
+                if !metadata_matches {
+                    return Err(Error::Storage);
+                }
+            }
+            if !write {
+                return f(s);
             }
             let mut next = s.clone();
             let out = f(&mut next)?;
@@ -604,7 +671,7 @@ impl DataStore {
         }
         for r in &target.artifacts {
             let b = s.blobs.get(&r.id).ok_or(Error::NotFound)?;
-            if r.owner != a.target || b.reference != *r || content_digest(&b.bytes) != r.hash {
+            if r.owner != a.target || b.reference != *r {
                 return Err(Error::Conflict);
             }
         }
@@ -703,7 +770,9 @@ impl DataStore {
         let mut input = 0usize;
         for change in changes {
             let path = match &change {
-                Change::Write { path, .. } | Change::Delete { path, .. } => path,
+                Change::Write { path, .. }
+                | Change::LinkExternal { path, .. }
+                | Change::Delete { path, .. } => path,
             };
             logical_path(path)?;
             if !seen.insert(path.clone()) {
@@ -718,6 +787,9 @@ impl DataStore {
                     if s.files.get(&path).map(|f| f.version.revision) != expected {
                         return Err(Error::Conflict);
                     }
+                    if bytes.len() > self.inline_body_limit {
+                        return Err(Error::RequestByteLimit);
+                    }
                     input = input
                         .checked_add(bytes.len())
                         .ok_or_else(|| invalid("CAPACITY"))?;
@@ -726,8 +798,45 @@ impl DataStore {
                         revision,
                         hash: content_digest(&bytes),
                         bytes: bytes.len() as u64,
+                        media_type: None,
                     };
-                    s.files.insert(path, File { version, bytes });
+                    s.files.insert(
+                        path,
+                        File {
+                            version,
+                            body: StoredBody::Inline(bytes),
+                        },
+                    );
+                }
+                Change::LinkExternal {
+                    path,
+                    expected,
+                    body,
+                } => {
+                    if a.actor != a.target {
+                        return Err(Error::PermissionDenied);
+                    }
+                    if self.body_source.is_none() {
+                        return Err(Error::Unsupported("external body source".into()));
+                    }
+                    body.validate()?;
+                    if s.files.get(&path).map(|f| f.version.revision) != expected {
+                        return Err(Error::Conflict);
+                    }
+                    let version = FileVersion {
+                        path: path.clone(),
+                        revision,
+                        hash: body.hash.clone(),
+                        bytes: body.bytes,
+                        media_type: Some(body.media_type.clone()),
+                    };
+                    s.files.insert(
+                        path,
+                        File {
+                            version,
+                            body: StoredBody::External(body),
+                        },
+                    );
                 }
                 Change::Delete { path, expected } => {
                     if s.files.get(&path).map(|f| f.version.revision) != Some(expected) {
@@ -739,7 +848,7 @@ impl DataStore {
         }
         let limit = self.class(DataClass::Workspace)?.max_bytes;
         if input > limit
-            || s.files.values().map(|f| f.bytes.len()).sum::<usize>() > limit
+            || s.files.values().map(|f| f.body.inline_len()).sum::<usize>() > limit
             || s.files.len() > self.policy.max_entries
         {
             return Err(invalid("CAPACITY"));
@@ -823,10 +932,16 @@ impl DataStore {
                     if file.version.hash != e.expected_digest {
                         return Err(Error::Conflict);
                     }
+                    let StoredBody::Inline(original) = &file.body else {
+                        return Err(Error::Unsupported("edit external body".into()));
+                    };
+                    if content_digest(original) != file.version.hash {
+                        return Err(Error::Storage);
+                    }
                     let staged_bytes = changes
                         .get(&e.path)
                         .map(|(_, bytes)| bytes.as_slice())
-                        .unwrap_or(&file.bytes);
+                        .unwrap_or(original);
                     let text =
                         std::str::from_utf8(staged_bytes).map_err(|_| invalid("NON_UTF8"))?;
                     if binary_text(text) {
@@ -908,22 +1023,36 @@ impl DataStore {
         {
             return Err(invalid("ARTIFACT_METADATA"));
         }
-        let ArtifactSpec {
-            id,
-            media_type,
-            class,
-        } = spec;
+        let class = spec.class;
+        if bytes.len() > self.class(class)?.max_bytes {
+            return self.tx(a, false, |state| {
+                Err(
+                    if state.staged.contains_key(&spec.id) || state.blobs.contains_key(&spec.id) {
+                        Error::Conflict
+                    } else {
+                        invalid("CAPACITY")
+                    },
+                )
+            });
+        }
+        // Authorize before invoking the object store. The write transaction
+        // rechecks the namespace and grant before publishing the token.
+        if class != DataClass::Checkpoint && bytes.len() > self.inline_body_limit {
+            self.transaction(a, true, true, |_| Ok(()))?;
+        }
+        let body = self.stage_body(a, &spec, bytes)?;
+        let ArtifactSpec { id, media_type, .. } = spec;
         let mut staged = Staged {
             id,
             owner: a.target.clone(),
-            bytes: bytes.to_vec(),
+            body,
             class,
             media_type,
             expires_at: 0,
         };
         self.transaction(a, true, true, |s| {
             if let Some(blob) = s.blobs.get(&staged.id) {
-                if blob.bytes != staged.bytes
+                if blob.body != staged.body
                     || blob.reference.class != class
                     || blob.reference.media_type != staged.media_type
                 {
@@ -936,7 +1065,7 @@ impl DataStore {
                 });
             }
             if let Some(previous) = s.staged.get(&staged.id) {
-                if previous.bytes != staged.bytes
+                if previous.body != staged.body
                     || previous.class != class
                     || previous.media_type != staged.media_type
                 {
@@ -945,17 +1074,14 @@ impl DataStore {
                 return Ok(previous.clone());
             }
             let policy = self.class(class)?;
-            if bytes.len() > policy.max_bytes {
-                return Err(invalid("CAPACITY"));
-            }
             staged.expires_at = now.saturating_add(policy.retention);
             if s.staged.len() >= self.policy.max_entries
                 || s.staged
                     .values()
                     .filter(|v| v.class == class)
-                    .map(|v| v.bytes.len())
+                    .map(|v| v.body.inline_len())
                     .sum::<usize>()
-                    .saturating_add(bytes.len())
+                    .saturating_add(staged.body.inline_len())
                     > self.class(class)?.max_bytes
             {
                 return Err(invalid("STAGING_CAPACITY"));
@@ -995,7 +1121,7 @@ impl DataStore {
             }
             this.transaction(a, true, true, |s| {
                 if let Some(existing) = s.blobs.get(&staged.id) {
-                    if existing.bytes != staged.bytes
+                    if existing.body != staged.body
                         || existing.reference.class != staged.class
                         || existing.reference.media_type != staged.media_type
                     {
@@ -1010,9 +1136,9 @@ impl DataStore {
                 if s.blobs
                     .values()
                     .filter(|b| b.reference.class == staged.class)
-                    .map(|b| b.bytes.len())
+                    .map(|b| b.body.inline_len())
                     .sum::<usize>()
-                    .saturating_add(staged.bytes.len())
+                    .saturating_add(staged.body.inline_len())
                     > policy.max_bytes
                     || s.blobs.len() >= this.policy.max_entries
                 {
@@ -1023,8 +1149,8 @@ impl DataStore {
                     owner: a.target.clone(),
                     id: staged.id,
                     revision: s.artifact_revision,
-                    hash: content_digest(&staged.bytes),
-                    bytes: staged.bytes.len() as u64,
+                    hash: staged.body.content_hash(),
+                    bytes: staged.body.length(),
                     manifest: Self::snapshot_of(a, s).files,
                     retention_until: now.saturating_add(policy.retention),
                     class: staged.class,
@@ -1035,7 +1161,7 @@ impl DataStore {
                     r.id.clone(),
                     Blob {
                         reference: r.clone(),
-                        bytes: staged.bytes,
+                        body: staged.body,
                         completion: None,
                     },
                 );
@@ -1174,9 +1300,9 @@ impl DataStore {
                     b.completion.is_some()
                         || current.artifacts.iter().any(|r| r.id == b.reference.id)
                 })
-                .map(|b| b.bytes.len())
-                .sum::<usize>();
-            if final_bytes > self.class(DataClass::Final)?.max_bytes {
+                .map(|b| b.reference.bytes)
+                .fold(0u64, u64::saturating_add);
+            if final_bytes > self.class(DataClass::Final)?.max_bytes as u64 {
                 return Err(invalid("FINAL_CAPACITY"));
             }
             for r in &current.artifacts {
@@ -1290,6 +1416,51 @@ pub trait WorkspaceStore: Send + Sync {
         offset: u64,
         length: usize,
     ) -> impl std::future::Future<Output = Result<ByteRange>> + Send;
+    /// Read a single pinned file using bounded range requests.
+    fn read_workspace_body(
+        &self,
+        access: &Access,
+        file: &FileVersion,
+        max_chunk: usize,
+        max_bytes: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send {
+        self.read_workspace_body_reserved(access, file, max_chunk, max_bytes, None)
+    }
+
+    /// Implementations that offload reading must move the reservation into the
+    /// submitted task so a cancelled waiter cannot release live input bytes.
+    fn read_workspace_body_reserved(
+        &self,
+        access: &Access,
+        file: &FileVersion,
+        max_chunk: usize,
+        max_bytes: usize,
+        reservation: Option<preparation::MemoryReservation>,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send {
+        async move {
+            let _reservation = reservation;
+            let length = body_length(file.bytes, max_chunk, max_bytes)?;
+            let mut bytes = Vec::with_capacity(length);
+            while bytes.len() < length {
+                let chunk = (length - bytes.len()).min(max_chunk);
+                let part = self
+                    .read(access, &file.path, file.revision, bytes.len() as u64, chunk)
+                    .await?;
+                if part.total != file.bytes
+                    || part.offset != bytes.len() as u64
+                    || part.bytes.is_empty()
+                    || part.bytes.len() > chunk
+                {
+                    return Err(Error::Conflict);
+                }
+                bytes.extend_from_slice(&part.bytes);
+            }
+            if content_digest(&bytes) != file.hash {
+                return Err(Error::Conflict);
+            }
+            Ok(bytes)
+        }
+    }
     fn write(
         &self,
         a: &Access,
@@ -1318,6 +1489,14 @@ pub trait WorkspaceStore: Send + Sync {
         changes: Vec<Change>,
     ) -> impl std::future::Future<Output = Result<WorkspaceSnapshot>> + Send;
 }
+fn body_length(bytes: u64, max_chunk: usize, max_bytes: usize) -> Result<usize> {
+    let length = usize::try_from(bytes).map_err(|_| invalid("ATTACHMENT_BYTES_LIMIT"))?;
+    if length == 0 || length > max_bytes || max_chunk == 0 {
+        return Err(invalid("ATTACHMENT_BYTES_LIMIT"));
+    }
+    Ok(length)
+}
+
 impl WorkspaceStore for DataStore {
     async fn snapshot(&self, a: &Access) -> Result<WorkspaceSnapshot> {
         let this = self.clone();
@@ -1384,17 +1563,60 @@ impl WorkspaceStore for DataStore {
             let a = &a;
             let path = &path;
             logical_path(path)?;
-            this.tx(a, false, |s| {
-                let f = s.files.get(path).ok_or(Error::NotFound)?;
-                if f.version.revision != revision {
+            let max = this.policy.max_read;
+            if length == 0 || length > max {
+                return Err(invalid("RANGE_LIMIT"));
+            }
+            let file = this.tx(a, false, |s| {
+                let file = s.files.get(path).ok_or(Error::NotFound)?;
+                if file.version.revision != revision {
                     return Err(Error::Conflict);
                 }
-                range(&f.bytes, offset, length, this.policy.max_read)
-            })
+                Ok(file.clone())
+            })?;
+            if matches!(&file.body, StoredBody::Inline(bytes) if content_digest(bytes) != file.version.hash) {
+                return Err(Error::Storage);
+            }
+            this.read_stored_body(a, &file.body, offset, length, max)
         })
         .await
         .map_err(|_| Error::Storage)?
     }
+    async fn read_workspace_body_reserved(
+        &self,
+        access: &Access,
+        file: &FileVersion,
+        max_chunk: usize,
+        max_bytes: usize,
+        reservation: Option<preparation::MemoryReservation>,
+    ) -> Result<Vec<u8>> {
+        let max_chunk = max_chunk.min(self.policy.max_read);
+        let length = body_length(file.bytes, max_chunk, max_bytes)?;
+        let store = self.clone();
+        let access = access.clone();
+        let file = file.clone();
+        tokio::task::spawn_blocking(move || {
+            let _reservation = reservation;
+            logical_path(&file.path)?;
+            let body = store.tx(&access, false, |state| {
+                let current = state.files.get(&file.path).ok_or(Error::NotFound)?;
+                if current.version != file {
+                    return Err(Error::Conflict);
+                }
+                Ok(current.body.clone())
+            })?;
+            match body {
+                StoredBody::Inline(bytes) if content_digest(&bytes) == file.hash => Ok(bytes),
+                StoredBody::Inline(_) => Err(Error::Storage),
+                StoredBody::External(body) => {
+                    store.verified_range(&access, &body, 0..length as u64, max_chunk)
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::Storage)?
+    }
+
     async fn write(
         &self,
         a: &Access,
@@ -1486,7 +1708,13 @@ impl WorkspaceStore for DataStore {
                 let mut truncated = false;
                 let mut next_index = start;
                 'files: for (path, file) in &s.files {
-                    let Ok(text) = std::str::from_utf8(&file.bytes) else {
+                    let StoredBody::Inline(bytes) = &file.body else {
+                        continue;
+                    };
+                    if content_digest(bytes) != file.version.hash {
+                        return Err(Error::Storage);
+                    }
+                    let Ok(text) = std::str::from_utf8(bytes) else {
                         continue;
                     };
                     if text.contains('\0') {
@@ -1613,6 +1841,39 @@ pub trait ArtifactStore: Send + Sync {
         offset: u64,
         length: usize,
     ) -> impl std::future::Future<Output = Result<ByteRange>> + Send;
+    fn read_artifact_body(
+        &self,
+        access: &Access,
+        artifact: &ArtifactRef,
+        max_chunk: usize,
+        max_bytes: usize,
+        reservation: Option<preparation::MemoryReservation>,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send {
+        async move {
+            let _reservation = reservation;
+            let length = body_length(artifact.bytes, max_chunk, max_bytes)?;
+            let mut bytes = Vec::with_capacity(length);
+            while bytes.len() < length {
+                let chunk = (length - bytes.len()).min(max_chunk);
+                let part = self
+                    .read_artifact(access, artifact, bytes.len() as u64, chunk)
+                    .await?;
+                if part.total != artifact.bytes
+                    || part.offset != bytes.len() as u64
+                    || part.bytes.is_empty()
+                    || part.bytes.len() > chunk
+                {
+                    return Err(Error::Conflict);
+                }
+                bytes.extend_from_slice(&part.bytes);
+            }
+            if content_digest(&bytes) != artifact.hash {
+                return Err(Error::Conflict);
+            }
+            Ok(bytes)
+        }
+    }
+
     fn delete_artifact(
         &self,
         a: &Access,
@@ -1676,20 +1937,39 @@ impl ArtifactStore for DataStore {
             let this = &this;
             let a = &a;
             let r = &r;
-            if r.owner != a.target {
-                return Err(Error::PermissionDenied);
-            }
-            this.tx(a, false, |s| {
-                let b = s.blobs.get(&r.id).ok_or(Error::NotFound)?;
-                if b.reference != *r || content_digest(&b.bytes) != r.hash {
-                    return Err(Error::Conflict);
-                }
-                range(&b.bytes, offset, length, this.policy.max_read)
-            })
+            let body = this.artifact_body(a, r)?;
+            this.read_stored_body(a, &body, offset, length, this.policy.max_read)
         })
         .await
         .map_err(|_| Error::Storage)?
     }
+    async fn read_artifact_body(
+        &self,
+        access: &Access,
+        artifact: &ArtifactRef,
+        max_chunk: usize,
+        max_bytes: usize,
+        reservation: Option<preparation::MemoryReservation>,
+    ) -> Result<Vec<u8>> {
+        let chunk = max_chunk.min(self.policy.max_read);
+        let length = body_length(artifact.bytes, chunk, max_bytes)?;
+        let store = self.clone();
+        let access = access.clone();
+        let artifact = artifact.clone();
+        tokio::task::spawn_blocking(move || {
+            let _reservation = reservation;
+            let body = store.artifact_body(&access, &artifact)?;
+            match body {
+                StoredBody::Inline(bytes) => Ok(bytes),
+                StoredBody::External(body) => {
+                    store.verified_range(&access, &body, 0..length as u64, chunk)
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::Storage)?
+    }
+
     async fn delete_artifact(&self, a: &Access, r: &ArtifactRef, now: u64) -> Result<Progress> {
         let this = self.clone();
         let a = a.to_owned();
@@ -1728,6 +2008,23 @@ impl ArtifactStore for DataStore {
     }
 }
 impl DataStore {
+    fn artifact_body(&self, access: &Access, artifact: &ArtifactRef) -> Result<StoredBody> {
+        if artifact.owner != access.target {
+            return Err(Error::PermissionDenied);
+        }
+        let body = self.tx(access, false, |state| {
+            let blob = state.blobs.get(&artifact.id).ok_or(Error::NotFound)?;
+            if blob.reference != *artifact || blob.body.length() != artifact.bytes {
+                return Err(Error::Conflict);
+            }
+            Ok(blob.body.clone())
+        })?;
+        if body.content_hash() != artifact.hash {
+            return Err(Error::Conflict);
+        }
+        Ok(body)
+    }
+
     /// Host supplied purpose and constraints remain separate from model summaries.
     pub async fn context_contract(
         &self,
@@ -2143,6 +2440,9 @@ impl EvidenceStore for DataStore {
 /// NotFound as a missing requested path. Adapters must report backend failures
 /// or uncertain writes as Storage (never disguise them as these input errors).
 pub trait StandardToolStore: WorkspaceStore + ArtifactStore {
+    fn preparation_budget(&self) -> &preparation::MemoryBudget {
+        preparation::default_budget()
+    }
     fn policy(&self) -> &StoragePolicy;
     fn exact_replace(
         &self,
@@ -2160,6 +2460,11 @@ pub trait StandardToolStore: WorkspaceStore + ArtifactStore {
     ) -> impl std::future::Future<Output = Result<StoredOutput>> + Send;
 }
 impl StandardToolStore for DataStore {
+    fn preparation_budget(&self) -> &preparation::MemoryBudget {
+        self.preparation_budget
+            .as_ref()
+            .unwrap_or_else(|| preparation::default_budget())
+    }
     fn policy(&self) -> &StoragePolicy {
         DataStore::policy(self)
     }

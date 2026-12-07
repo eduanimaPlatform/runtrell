@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-use crate::*;
+use crate::{
+    documents::{EncodedBody, MediaGroups, RESPONSES_INPUT_KEYS, WireMedia},
+    *,
+};
 use reqwest::{Client, Url, header::HeaderValue};
-use runtrell::{attachments::ResolvedAttachment, *};
+use runtrell::*;
 use serde_json::json;
 use std::time::{Duration, Instant, SystemTime};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     pin::Pin,
     sync::{
         Arc,
@@ -98,11 +101,26 @@ impl From<HttpFailure> for ExternalResult {
 // A request requires its JSON body to execute. Polling this frame is the
 // earliest point at which the transport can write payload bytes.
 struct RequestBody {
-    bytes: Option<bytes::Bytes>,
+    frames: VecDeque<bytes::Bytes>,
+    remaining: u64,
     grant: Option<ManagedSend>,
     released: Arc<AtomicBool>,
 }
 
+impl RequestBody {
+    fn new(
+        frames: VecDeque<bytes::Bytes>,
+        grant: Option<ManagedSend>,
+        released: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            remaining: frames.iter().map(|frame| frame.len() as u64).sum(),
+            frames,
+            grant,
+            released,
+        }
+    }
+}
 impl http_body::Body for RequestBody {
     type Data = bytes::Bytes;
     type Error = std::io::Error;
@@ -111,18 +129,21 @@ impl http_body::Body for RequestBody {
         mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let Some(bytes) = self.bytes.take() else {
+        let Some(bytes) = self.frames.pop_front() else {
             return Poll::Ready(None);
         };
-        if self.grant.as_ref().is_some_and(|grant| !grant.begin_body()) {
+        if self.grant.take().is_some_and(|grant| !grant.begin_body()) {
+            self.frames.clear();
+            self.remaining = 0;
             return Poll::Ready(Some(Err(std::io::Error::other("send grant revoked"))));
         }
+        self.remaining -= bytes.len() as u64;
         self.released.store(true, Ordering::Release);
         Poll::Ready(Some(Ok(http_body::Frame::data(bytes))))
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
-        http_body::SizeHint::with_exact(self.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64))
+        http_body::SizeHint::with_exact(self.remaining)
     }
 }
 fn safe_field(value: &Value) -> Option<SafeProviderField> {
@@ -352,15 +373,14 @@ impl Adapter {
     }
 
     pub(crate) fn body(&self, run: &RunHandle, request: &PreparedModelRequest) -> Result<Value> {
-        self.model_body(run, request, None)
+        self.model_body(run, request).map(|(body, _)| body)
     }
 
     fn model_body(
         &self,
         run: &RunHandle,
         request: &PreparedModelRequest,
-        resolved: Option<&[ResolvedAttachment]>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, MediaGroups)> {
         if *run != self.config.run {
             return Err(Error::PermissionDenied);
         }
@@ -399,11 +419,13 @@ impl Adapter {
         }
         self.check_input_attachments(request.attachments(), &request.images)?;
         let mut messages = Vec::new();
+        let mut media = MediaGroups::new();
         let mut systems = Vec::new();
         let mut slots = request.media_slots()?.into_iter();
         let initial = slots.next().ok_or_else(invalid)?;
         if !initial.is_empty() {
-            messages.push(self.media_item(request, &initial, resolved)?);
+            messages.push(self.media_item(&initial));
+            media.insert(0, initial);
         }
         let mut replaying = false;
         for (m, after) in request.messages.iter().zip(slots) {
@@ -490,7 +512,9 @@ impl Adapter {
             };
             messages.push(content);
             if !after.is_empty() {
-                messages.push(self.media_item(request, &after, resolved)?);
+                let index = messages.len();
+                messages.push(self.media_item(&after));
+                media.insert(index, after);
             }
         }
         let functions: Vec<_> = request.tools.iter().map(|t| Ok(match self.wire {
@@ -570,7 +594,7 @@ impl Adapter {
                 }
             }
         }
-        Ok(body)
+        Ok((body, media))
     }
     async fn invoke(
         &self,
@@ -578,8 +602,8 @@ impl Adapter {
         request: PreparedModelRequest,
     ) -> Result<ExternalResult> {
         request.validate_for_send()?;
-        let prototype = self.body(&context.claim.run, &request)?;
-        self.check_media_wire_bound(&request, &prototype)?;
+        let (prototype, groups) = self.model_body(&context.claim.run, &request)?;
+        let capacity = self.check_media_wire_bound(&request, &prototype)?;
         let input_bound = self.model_input_bound(&prototype, &request)?;
         let resolved = match self.resolve_documents(context, &request).await {
             Ok(resolved) => resolved,
@@ -603,17 +627,25 @@ impl Adapter {
                 });
             }
         };
-        let body = if request.images.is_empty() && resolved.is_empty() {
-            prototype
-        } else {
-            self.model_body(&context.claim.run, &request, Some(&resolved))?
+        let media = WireMedia {
+            request: &request,
+            attachments: &resolved,
+            groups: &groups,
+            limits: &self.config.image_limits,
         };
+        let encoded = EncodedBody::encode(
+            &prototype,
+            self.counts_responses_input(),
+            self.wire,
+            capacity,
+            Some(&media),
+        )?;
         match self
             .send_at_with_usage(
                 context,
                 &self.config.endpoint,
-                body,
-                &resolved,
+                &prototype,
+                encoded,
                 Some(input_bound),
                 |_, parsed| self.normalized_usage(parsed),
             )
@@ -837,14 +869,9 @@ impl Adapter {
 
     #[cfg(feature = "gemini")]
     pub(crate) async fn send(&self, context: &ToolContext, body: Value) -> Result<HttpResult> {
-        self.send_at_with_usage(
-            context,
-            &self.config.endpoint,
-            body,
-            &[],
-            None,
-            |_, parsed| self.normalized_usage(parsed),
-        )
+        self.send_json_at_with_usage(context, &self.config.endpoint, body, None, |_, parsed| {
+            self.normalized_usage(parsed)
+        })
         .await
     }
 
@@ -859,18 +886,10 @@ impl Adapter {
     // The same input fields go to the token-count endpoint and into the
     // estimate. Borrow the payload so counting need not clone media data.
     fn responses_input(body: &Value) -> BTreeMap<&str, &Value> {
-        [
-            "model",
-            "input",
-            "tools",
-            "text",
-            "parallel_tool_calls",
-            "reasoning",
-            "truncation",
-        ]
-        .into_iter()
-        .filter_map(|key| Some((key, body.get(key)?)))
-        .collect()
+        RESPONSES_INPUT_KEYS
+            .into_iter()
+            .filter_map(|key| Some((key, body.get(key)?)))
+            .collect()
     }
 
     fn model_input_bound(&self, body: &Value, request: &PreparedModelRequest) -> Result<u64> {
@@ -947,7 +966,7 @@ impl Adapter {
     async fn count_responses_input(
         &self,
         endpoint: &str,
-        body: &Value,
+        body: &EncodedBody<'_>,
         authorization: HeaderValue,
         timeout: Duration,
         key: &ApiKey,
@@ -966,14 +985,13 @@ impl Adapter {
             diagnostic.provider_code = SafeProviderField::try_from(class.to_owned()).ok();
             diagnostic
         };
-        let input = Self::responses_input(body);
         let mut response = self
             .client
             .post(format!("{endpoint}/input_tokens"))
             .timeout(timeout)
             .header("authorization", authorization)
             .header("content-type", "application/json")
-            .body(serde_json::to_vec(&input).map_err(|_| failure(None, "request_builder"))?)
+            .body(body.count_body())
             .send()
             .await
             .map_err(|error| {
@@ -1149,26 +1167,40 @@ impl Adapter {
         }
     }
 
-    /// Returns `Err` only before submitting the HTTP request.
-    pub(crate) async fn send_at_with_usage<F: Fn(u16, &Value) -> Usage + Send>(
+    #[cfg(any(feature = "openai", feature = "gemini"))]
+    pub(crate) async fn send_json_at_with_usage<F: Fn(u16, &Value) -> Usage + Send>(
         &self,
         context: &ToolContext,
         endpoint: &str,
         body: Value,
-        sensitive: &[ResolvedAttachment],
+        input_bound: Option<u64>,
+        normalize: F,
+    ) -> Result<HttpResult> {
+        let encoded =
+            EncodedBody::encode(&body, self.counts_responses_input(), self.wire, 0, None)?;
+        self.send_at_with_usage(context, endpoint, &body, encoded, input_bound, normalize)
+            .await
+    }
+
+    /// Returns `Err` only before submitting the HTTP request.
+    async fn send_at_with_usage<F: Fn(u16, &Value) -> Usage + Send>(
+        &self,
+        context: &ToolContext,
+        endpoint: &str,
+        body: &Value,
+        mut encoded: EncodedBody<'_>,
         input_bound: Option<u64>,
         normalize: F,
     ) -> Result<HttpResult> {
         if context.claim.run != self.config.run {
             return Err(Error::PermissionDenied);
         }
-        let bytes = serde_json::to_vec(&body).map_err(|_| invalid())?;
-        if bytes.len() > self.config.max_request_bytes {
+        if encoded.len() > self.config.max_request_bytes {
             return Ok(self.unsent("REQUEST_BYTE_LIMIT", NonBillableReason::NotSent));
         }
         let mut timeout = self.request_timeout(context)?;
         let (key, authorized) = if let Some(managed) = &self.managed {
-            let quote = self.managed_quote(&body, input_bound)?;
+            let quote = self.managed_quote(body, input_bound)?;
             let grant = context
                 .managed_send
                 .as_ref()
@@ -1227,7 +1259,7 @@ impl Adapter {
             let bound = input_bound.ok_or(Error::ReservationDenied)?;
             let start = Instant::now();
             let count = match self
-                .count_responses_input(endpoint, &body, value.clone(), timeout, &key)
+                .count_responses_input(endpoint, &encoded, value.clone(), timeout, &key)
                 .await
             {
                 Ok(count) => count,
@@ -1260,11 +1292,11 @@ impl Adapter {
             .timeout(timeout)
             .header(header, value)
             .header("content-type", "application/json")
-            .body(reqwest::Body::wrap(RequestBody {
-                bytes: Some(bytes.into()),
-                grant: authorized.map(|(grant, _, _)| grant.clone()),
-                released: released.clone(),
-            }))
+            .body(reqwest::Body::wrap(RequestBody::new(
+                encoded.take_send_frames(),
+                authorized.map(|(grant, _, _)| grant.clone()),
+                released.clone(),
+            )))
             .build();
         let Ok(request) = request else {
             return Ok(self.unsent("REQUEST_BUILDER", NonBillableReason::NotSent));
@@ -1380,7 +1412,7 @@ impl Adapter {
                 }
             }
         };
-        crate::documents::redact_echoes(&mut parsed, sensitive);
+        encoded.redact_echoes(&mut parsed);
         if self.wire == Wire::Chat
             && parsed["error"].is_null()
             && let Some(error) = parsed

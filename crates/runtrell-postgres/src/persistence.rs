@@ -72,9 +72,20 @@ impl PgStore {
         f: impl FnOnce(&mut Ledger) -> Result<(R, Option<models::AllowanceCharge>)>,
     ) -> Result<R> {
         let mut tx = self.execution_write().await?;
-        let result = self.write_scoped_with_allowance(&mut tx, scope, f).await?;
-        self.commit(tx).await?;
-        Ok(result)
+        match self.write_scoped_with_allowance(&mut tx, scope, f).await {
+            Ok(result) => {
+                self.commit(tx).await?;
+                Ok(result)
+            }
+            Err(error) => {
+                // A failed write can hold queue row locks. Finish releasing them
+                // before returning to callers that immediately poll with SKIP LOCKED.
+                tx.rollback()
+                    .await
+                    .map_err(|e| storage("PgStore::tx_record", e))?;
+                Err(error)
+            }
+        }
     }
 
     pub(crate) async fn tx_in<R>(

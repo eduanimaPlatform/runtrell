@@ -24,6 +24,7 @@ pub use phase::{
 };
 mod driver;
 pub mod memory;
+pub mod preparation;
 pub use driver::Runtime;
 pub mod schema;
 pub use schema::{schema_diagnostics, validate_schema};

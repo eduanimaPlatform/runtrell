@@ -1,7 +1,13 @@
 # Verify a Runtrell adoption
 
 The [release compatibility manifest](consumer-compatibility.json) records the crate
-set, release version, and PostgreSQL schema expected by this source release.
+set, release version, PostgreSQL control and queue schema, and workspace
+payload schema expected by this source release.
+
+Initialize a fresh workspace payload for schema 4. Existing schema 3
+payloads require reinitialization. Preserve originals in the host file service
+and link their immutable versions when rebuilding the workspace. The
+PostgreSQL control and queue schema version remains 10.
 
 1. Start from a trusted Runtrell release checkout. Record the repository URL, the
    release tag, and its resolved commit. Confirm the trusted tag and checkout
