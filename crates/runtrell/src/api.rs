@@ -1038,6 +1038,8 @@ pub enum ProviderFailurePhase {
     ResponseByteLimit,
     ResponseDecode,
     HttpError,
+    /// Definitive HTTP rejection while retrieving an accepted background request.
+    PollHttpError,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

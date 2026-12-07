@@ -561,7 +561,7 @@ async fn background_responses_accept_inline_model_images() {
     assert_eq!(result.requests.len(), 5);
     assert!(result.requests[2].0.starts_with("POST /test/input_tokens "));
     assert!(result.requests[3].0.starts_with("POST /test "));
-    assert!(result.requests[4].0.starts_with("GET /test/resp_1?"));
+    assert_eq!(result.requests[4].0, "GET /test/resp_1 HTTP/1.1");
     let sent = &result.requests[3].1;
     assert_eq!(sent["background"], true);
     assert_eq!(result.requests[2].1["input"], sent["input"]);

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.0-rc.9
+
+- Retrieve managed OpenAI Responses background results without requesting
+  encrypted reasoning. Background continuations replay messages and tool
+  calls and outputs without carrying forward reasoning items.
+- End a background attempt when retrieval returns a permanent client error.
+  Report the sanitized provider diagnostic with phase `poll_http_error` and
+  leave the accepted request's usage unresolved.
+
 ## 0.13.0-rc.8
 
 - Retry transient worker claim and renewal failures. Bound renewal by the last

@@ -411,7 +411,13 @@ impl Adapter {
                 let state = self.state(m)?;
                 match self.wire {
                     Wire::Responses => {
-                        messages.extend(state.content.as_array().ok_or_else(invalid)?.clone())
+                        let items = state.content.as_array().ok_or_else(invalid)?;
+                        messages.extend(
+                            items
+                                .iter()
+                                .filter(|item| !self.background() || item["type"] != "reasoning")
+                                .cloned(),
+                        );
                     }
                     _ if !state.content.is_null() => messages.push(state.content),
                     _ => (),
@@ -482,7 +488,11 @@ impl Adapter {
         })).collect::<Result<_>>()?;
         let mut body = match self.wire {
             Wire::Responses => {
-                json!({"model":l.model,"input":messages,"max_output_tokens":request.max_output,"store":false,"include":["reasoning.encrypted_content"]})
+                let mut body = json!({"model":l.model,"input":messages,"max_output_tokens":request.max_output,"store":false});
+                if !self.background() {
+                    body["include"] = json!(["reasoning.encrypted_content"]);
+                }
+                body
             }
             Wire::Chat => {
                 json!({"model":l.model,"messages":messages,"max_tokens":request.max_output,"stream":false})
@@ -705,20 +715,10 @@ impl Adapter {
         else {
             return Ok(Lookup::Unknown);
         };
-        let value = match self.poll_response(context, managed, id).await {
-            Ok(value) => value,
-            Err(error) => return Ok(Lookup::Unavailable(error)),
-        };
-        if self.background_id(&value) != Some(id) {
-            return Ok(Lookup::Unavailable(LookupFailure::IdentityMismatch));
-        }
-        if matches!(value["status"].as_str(), Some("queued" | "in_progress")) {
-            return Ok(Lookup::Pending);
-        }
-        Ok(self.background_terminal(&value, &request).map_or(
-            Lookup::Unavailable(LookupFailure::ResponseDecode),
-            Lookup::Found,
-        ))
+        Ok(self
+            .poll_response(context, managed, id, &request)
+            .await
+            .unwrap_or_else(Lookup::Unavailable))
     }
 
     async fn poll_response(
@@ -726,7 +726,8 @@ impl Adapter {
         context: &ToolContext,
         managed: &Managed,
         id: &str,
-    ) -> std::result::Result<Value, LookupFailure> {
+        request: &PreparedModelRequest,
+    ) -> std::result::Result<Lookup, LookupFailure> {
         const POLL_INTERVAL: Duration = Duration::from_secs(1);
         if let Some(deadline) = context.deadline {
             let remaining =
@@ -736,12 +737,12 @@ impl Adapter {
             }
         }
         tokio::time::sleep(POLL_INTERVAL).await;
-        let ApiKey(key, _) =
+        let key =
             (managed.credentials)(managed.model.id()).map_err(|_| LookupFailure::Configuration)?;
-        if key.is_empty() || self.config.endpoint.contains(&key) || id.contains(&key) {
+        if key.0.is_empty() || self.config.endpoint.contains(&key.0) || id.contains(&key.0) {
             return Err(LookupFailure::Configuration);
         }
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {key}"))
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", key.0))
             .map_err(|_| LookupFailure::Configuration)?;
         authorization.set_sensitive(true);
         let mut url =
@@ -755,15 +756,59 @@ impl Adapter {
         let mut response = self
             .client
             .get(url)
-            .query(&[("include[]", "reasoning.encrypted_content")])
             .timeout(timeout)
             .header("authorization", authorization)
             .send()
             .await
             .map_err(|_| LookupFailure::Transport)?;
-        if !response.status().is_success() {
-            return Err(LookupFailure::Rejected(response.status().as_u16()));
+        let status = response.status();
+        if status.is_client_error() && !matches!(status.as_u16(), 404 | 408 | 410 | 429) {
+            // The rejection is definitive even if the diagnostic body cannot be read.
+            let parsed = self
+                .read_poll_body(&mut response)
+                .await
+                .unwrap_or(Value::Null);
+            let mut diagnostic = diagnostic(
+                ProviderFailurePhase::PollHttpError,
+                ProviderSendCertainty::Sent,
+                Some(status.as_u16()),
+                &parsed,
+                self.wire,
+            );
+            redact_credential(&mut diagnostic, &key);
+            return Ok(Lookup::Found(
+                HttpFailure {
+                    code: "BACKGROUND_POLL_REJECTED".into(),
+                    usage: Usage {
+                        model: self.config.capabilities.limits.model.clone(),
+                        issue: Some(UsageIssue::Missing),
+                        ..Usage::default()
+                    },
+                    retry_after: None,
+                    diagnostic,
+                }
+                .into(),
+            ));
         }
+        if !status.is_success() {
+            return Err(LookupFailure::Rejected(status.as_u16()));
+        }
+        let value = self.read_poll_body(&mut response).await?;
+        if self.background_id(&value) != Some(id) {
+            return Err(LookupFailure::IdentityMismatch);
+        }
+        if matches!(value["status"].as_str(), Some("queued" | "in_progress")) {
+            return Ok(Lookup::Pending);
+        }
+        self.background_terminal(&value, request)
+            .map(Lookup::Found)
+            .map_err(|_| LookupFailure::ResponseDecode)
+    }
+
+    async fn read_poll_body(
+        &self,
+        response: &mut reqwest::Response,
+    ) -> std::result::Result<Value, LookupFailure> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()

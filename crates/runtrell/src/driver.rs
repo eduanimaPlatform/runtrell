@@ -1619,6 +1619,19 @@ impl<
                 Ok(ExternalResult::Failed { ref code, .. }) if extra => {
                     return bx(|| self.stop_outcome_recovery(claim, code)).await;
                 }
+                Ok(ExternalResult::Failed {
+                    code,
+                    provider_diagnostic:
+                        Some(ProviderDiagnostic {
+                            phase: ProviderFailurePhase::PollHttpError,
+                            ..
+                        }),
+                    ..
+                }) => {
+                    // Retrieval failed permanently. The run can fail while usage
+                    // of the already accepted generation remains unresolved.
+                    return Err(Error::Invalid(code));
+                }
                 Ok(result) => {
                     bx(|| self.require_settlement(claim, &key, attempt)).await?;
                     return Ok(result);
