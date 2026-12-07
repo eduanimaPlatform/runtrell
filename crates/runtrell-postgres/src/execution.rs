@@ -3,6 +3,8 @@
 use crate::*;
 use runtrell::execution::{ExecutionLedger, ExecutionRecord};
 
+pub(crate) const WRITE_SETTINGS: &str = "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'";
+
 impl PgStore {
     pub(crate) async fn guard_run_erasure(
         &self,
@@ -33,8 +35,9 @@ impl PgStore {
             .begin()
             .await
             .map_err(|e| storage("PgStore::execution_write", e))?;
-        sqlx::Executor::execute(&mut *tx, "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'")
-            .await.map_err(|e| storage("PgStore::execution_write", e))?;
+        sqlx::Executor::execute(&mut *tx, WRITE_SETTINGS)
+            .await
+            .map_err(|e| storage("PgStore::execution_write", e))?;
         Ok(tx)
     }
     async fn guard_phase_execution(

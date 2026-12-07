@@ -295,7 +295,7 @@ impl PgStore {
                 continue;
             };
             let claim = match self
-                .tx_in(&mut pick, Scope::Run(&run, Mode::Claim), |s| {
+                .write_scoped(&mut pick, Scope::Run(&run, Mode::Claim), |s| {
                     claim_run(s, &run, worker, now, lease)
                 })
                 .await
@@ -348,7 +348,7 @@ impl PgStore {
         now: u64,
     ) -> Result<()> {
         let mut tx = self.execution_write().await?;
-        let (revision, capacity_wait) = self.tx_in(&mut tx, Scope::Run(&claim.run, Mode::Claim), |s| {
+        let (revision, capacity_wait) = self.write_scoped(&mut tx, Scope::Run(&claim.run, Mode::Claim), |s| {
             fence(s, claim, now, false)?;
             let run = get_mut(s, &claim.run)?;
             run.owner = None;

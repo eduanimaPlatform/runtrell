@@ -54,6 +54,13 @@ async fn atomic_claim_rollback_and_generation_handoff() {
     let claim = a.or(b).unwrap();
     assert_eq!(claim.run, run);
     assert_eq!(first.slot_count(OperationKind::Run).await.unwrap(), 1);
+    first.fail_next_write();
+    assert_eq!(
+        first.handoff(&claim, "shutdown", 3, 2).await,
+        Err(Error::Storage)
+    );
+    first.check(&claim, 2, false).await.unwrap();
+    assert_eq!(first.slot_count(OperationKind::Run).await.unwrap(), 1);
     first.handoff(&claim, "shutdown", 3, 2).await.unwrap();
     assert_eq!(first.slot_count(OperationKind::Run).await.unwrap(), 0);
     assert!(second.claim_next("second", 2, 10).await.unwrap().is_none());
@@ -1641,3 +1648,7 @@ async fn parked_run_retries_after_quota_is_raised() {
     store.begin(&resumed, dispatch, 2).await.unwrap();
     assert_eq!(store.slot_count(OperationKind::Model).await.unwrap(), 2);
 }
+
+#[cfg(target_os = "linux")]
+#[path = "service_queue/benchmark.rs"]
+mod benchmark;

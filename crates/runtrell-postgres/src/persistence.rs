@@ -2,6 +2,7 @@
 //! Scoped relational persistence for the synchronous contract transitions.
 use crate::*;
 use engine::{ancestors, key, session_key};
+use execution::WRITE_SETTINGS;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
@@ -62,76 +63,37 @@ impl PgStore {
         scope: Scope<'_>,
         f: impl FnOnce(&mut Ledger) -> Result<R>,
     ) -> Result<R> {
-        let mut tx = self
-            .pool
-            .begin()
+        self.tx_record(scope, |state| f(state).map(|value| (value, None)))
             .await
-            .map_err(|e| storage("PgStore::tx", e))?;
-        let value = self.tx_in(&mut tx, scope, f).await?;
-        self.commit(tx).await?;
-        Ok(value)
     }
+    pub(crate) async fn tx_record<R>(
+        &self,
+        scope: Scope<'_>,
+        f: impl FnOnce(&mut Ledger) -> Result<(R, Option<models::AllowanceCharge>)>,
+    ) -> Result<R> {
+        let mut tx = self.execution_write().await?;
+        let result = self.write_scoped_with_allowance(&mut tx, scope, f).await?;
+        self.commit(tx).await?;
+        Ok(result)
+    }
+
     pub(crate) async fn tx_in<R>(
         &self,
         outer: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         scope: Scope<'_>,
         f: impl FnOnce(&mut Ledger) -> Result<R>,
     ) -> Result<R> {
-        self.tx_in_with_allowance(outer, scope, |state| f(state).map(|value| (value, None)))
-            .await
-    }
-
-    pub(crate) async fn tx_record<R>(
-        &self,
-        scope: Scope<'_>,
-        f: impl FnOnce(&mut Ledger) -> Result<(R, Option<models::AllowanceCharge>)>,
-    ) -> Result<R> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| storage("PgStore::tx_record", e))?;
-        let result = self.tx_in_with_allowance(&mut tx, scope, f).await?;
-        self.commit(tx).await?;
-        Ok(result)
-    }
-
-    async fn tx_in_with_allowance<R>(
-        &self,
-        outer: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        scope: Scope<'_>,
-        f: impl FnOnce(&mut Ledger) -> Result<(R, Option<models::AllowanceCharge>)>,
-    ) -> Result<R> {
         // A failed call must not leave partial permits or writes in a host transaction.
         let mut tx = sqlx::Acquire::begin(&mut *outer)
             .await
             .map_err(|e| storage("PgStore::tx_in", e))?;
         let result = async {
-            sqlx::Executor::execute(&mut *tx, "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'")
-                .await.map_err(|e| storage("PgStore::tx_in", e))?;
-            let mut state = self.load(&mut tx, scope, true).await?;
-            let before = state.clone();
-            let (value, allowance) = f(&mut state)?;
-            if let Some(charge) = allowance {
-                let included = self.consume_allowance_in(&mut tx, &charge.debit, true).await?;
-                charge.check_included(included)?;
-            }
-            self.save(&mut tx, &before, &state).await?;
-            match scope {
-                Scope::Begin(run, _) => self.clear_capacity_wait(&mut tx, run).await?,
-                Scope::Attempt(run, id, _)
-                    if !before.slots.contains_key(id) && state.slots.contains_key(id) =>
-                {
-                    // Send acquisition transferred its retry credit to the new permit.
-                    self.clear_capacity_wait(&mut tx, run).await?;
-                }
-                _ => {}
-            }
-            if self.fail_next.swap(false, Ordering::SeqCst) {
-                sqlx::query("SELECT 1/0").execute(&mut *tx).await.map_err(|e| storage("PgStore::tx_in", e))?;
-            }
-            Ok(value)
-        }.await;
+            sqlx::Executor::execute(&mut *tx, WRITE_SETTINGS)
+                .await
+                .map_err(|e| storage("PgStore::tx_in", e))?;
+            self.write_scoped(&mut tx, scope, f).await
+        }
+        .await;
         match result {
             Ok(value) => {
                 // RELEASE SAVEPOINT only; the caller owns the outer COMMIT.
@@ -148,6 +110,51 @@ impl PgStore {
             }
         }
     }
+    /// Apply one scoped transition in a configured transaction whose caller
+    /// rolls back the transaction or its candidate savepoint on error.
+    pub(crate) async fn write_scoped<R>(
+        &self,
+        conn: &mut PgConnection,
+        scope: Scope<'_>,
+        f: impl FnOnce(&mut Ledger) -> Result<R>,
+    ) -> Result<R> {
+        self.write_scoped_with_allowance(conn, scope, |state| f(state).map(|value| (value, None)))
+            .await
+    }
+
+    async fn write_scoped_with_allowance<R>(
+        &self,
+        conn: &mut PgConnection,
+        scope: Scope<'_>,
+        f: impl FnOnce(&mut Ledger) -> Result<(R, Option<models::AllowanceCharge>)>,
+    ) -> Result<R> {
+        let mut state = self.load(conn, scope, true).await?;
+        let before = state.clone();
+        let (value, allowance) = f(&mut state)?;
+        if let Some(charge) = allowance {
+            let included = self.consume_allowance_in(conn, &charge.debit, true).await?;
+            charge.check_included(included)?;
+        }
+        self.save(conn, &before, &state).await?;
+        match scope {
+            Scope::Begin(run, _) => self.clear_capacity_wait(conn, run).await?,
+            Scope::Attempt(run, id, _)
+                if !before.slots.contains_key(id) && state.slots.contains_key(id) =>
+            {
+                // Send acquisition transferred its retry credit to the new permit.
+                self.clear_capacity_wait(conn, run).await?;
+            }
+            _ => {}
+        }
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            sqlx::query("SELECT 1/0")
+                .execute(conn)
+                .await
+                .map_err(|e| storage("PgStore::tx_in", e))?;
+        }
+        Ok(value)
+    }
+
     pub(crate) async fn commit(&self, mut tx: sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
         if self.fail_next.swap(false, Ordering::SeqCst) {
             let fault = sqlx::query("SELECT 1/0").execute(&mut *tx).await;
