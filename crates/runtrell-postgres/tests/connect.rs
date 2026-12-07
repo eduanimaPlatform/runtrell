@@ -313,7 +313,7 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         ))
         .await;
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 8"
+            "UPDATE \"{schema}\".schema_config SET version = 9"
         ))
         .await;
         let versioned = env.snapshot().await;
@@ -341,11 +341,29 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         ))
         .await;
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 9"
+            "UPDATE \"{schema}\".schema_config SET version = 10"
         ))
         .await;
 
-        // 5. A required table is absent.
+        // 5. A required column is absent.
+        env.sql(&format!(
+            "ALTER TABLE \"{schema}\".service_runs DROP COLUMN capacity_scopes"
+        ))
+        .await;
+        let partial = env.snapshot().await;
+        assert_eq!(
+            PgStore::connect(pool.clone(), &schema, capacity(7))
+                .await
+                .err(),
+            Some(Error::NotFound)
+        );
+        assert_eq!(env.snapshot().await, partial);
+        env.sql(&format!(
+            "ALTER TABLE \"{schema}\".service_runs ADD COLUMN capacity_scopes jsonb"
+        ))
+        .await;
+
+        // 6. A required table is absent.
         env.sql(&format!("DROP TABLE \"{schema}\".executions"))
             .await;
         let partial = env.snapshot().await;
@@ -357,7 +375,7 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         );
         assert_eq!(env.snapshot().await, partial);
 
-        // 6. The config row is absent.
+        // 7. The config row is absent.
         env.sql(&format!("DELETE FROM \"{schema}\".schema_config"))
             .await;
         let empty = env.snapshot().await;
@@ -402,7 +420,7 @@ fn incompatible_runtime_startup_preserves_the_queued_run() {
         ))
         .await;
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 8"
+            "UPDATE \"{schema}\".schema_config SET version = 9"
         ))
         .await;
         assert_eq!(
@@ -418,7 +436,7 @@ fn incompatible_runtime_startup_preserves_the_queued_run() {
             Some(Error::Unsupported("postgres schema".into()))
         );
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 9"
+            "UPDATE \"{schema}\".schema_config SET version = 10"
         ))
         .await;
         let restored = PgStore::connect(env.admin.clone(), schema, capacity(7))

@@ -472,7 +472,7 @@ async fn final_catalog() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     for (label, query) in [
         (
             "relations",

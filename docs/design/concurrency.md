@@ -1,15 +1,26 @@
 # 共有予約・並列制御
 
-Run/Model/Tool/Sandbox/ChildRunごとに全体・tenant・Run枠を設定する。起動中・停止確認待ち・結果不明もslotを占有する。pool/管理余裕も同じ共有枠へ予約する。2aは共有MemoryStoreのlock内で予約し、processローカルsemaphoreを全体制御の正本にしない。複数processの上限保証は次段階の共有DB adapterで検証する。
+Configure global, tenant, and Run limits for each operation kind through
+`Capacity`. Starting work and work awaiting confirmed stop occupy slots. A
+process-local semaphore can limit a worker's own work. Shared capacity is
+enforced by the store across workers and processes.
 
-累積予算はaccountの親参照で全体→tenant→依頼/親子孫→Run→operationを表す。全祖先を同じtransactionで予約・精算し、瞬間slotと累積予算を分ける。不明予約とslotは照合・精算まで保持する。[予算方針と費用区分](budget.md)を正本とし、RunSpecの予約拒否方針、AccountPolicyの軸・警告・不明時継続・課金停止後確定をhostが供給する。共通判定はbudget.rs、保存境界は各adapterが担当する。
+Cumulative budgets follow the account parent chain from the global account
+through tenant, request, Run, and operation accounts. Reserve and settle all
+ancestors in the same transaction. Unknown reservations remain until
+reconciliation or settlement. The host supplies the reservation-denial policy
+and the account's enabled axes, warnings, unknown-usage continuation, and
+post-budget finalization policies. See [budget policy](budget.md).
 
 ModelLimitsはcontext/max_output/min_max_output_tokensと価格snapshotを持つ。Shrink選択時だけ残予算へ出力capを縮め、hostのmin_output_budget_tokensと接続先が受理するmax_output指定下限の両方を守る。いずれも実生成token数の下限は保証しない。他の方針は物理上限までの要求が予約できなければ拒否する。費用は整数で計算し、自動価格取得はしない。警告到達とSystemNoteは同じtransactionで保存する。閾値を飛び越えた場合は最高値を通知し、再開・別Runで再配送しない。
 
 queueは全体・tenant上限、待機deadline、SchedulingPolicy(priority, weight)を保存する。tenant巡回を最優先し、tenant内では高いpriorityを先にする。従来同様scheduler全体の連続優先選択を数え、weight（正の有限値）だけ連続優先した後は、最も古い低優先要求を選び飢餓を防ぐ。等priorityはFIFO。優先度をpurpose等の業務文字列から推測しない。MemoryとPostgresは同じqueue_indexを使い、巡回位置・連続選択数を保存する。期限切れはQueueTimeoutで除去、取消も除去する。slot不足でI/Oを始めず、呼出し元へ機械的Waitingを返す。lease切れだけでは外部停止と扱わず、照合確認前に再割当しない。
 
 障害retryはpolicyで最大attempt数、backoff、累積待機時間を設定し、provider rate limitを尊重する。Runのturn/tool回数の既定上限は置かない。hostの既定deadlineも設定しない。非同期jobはPendingを返しworker占有を解く。厳密なCPU/RAM/停止保証が必要なnative toolは適合ExecutionBackendへ配置する。
-モデルProviderの明示的な一時的失敗だけを新attemptで再試行する条件と既定値は[providers](providers.md#explicit-transient-http-failures)を正本とする。応答を失ったUnknownを同じ扱いにしない。Failedのusage Unknownは予約・operation slotに残り、次attemptの予算・容量を消費する。
+Follow the [provider retry contract](providers.md#explicit-transient-http-failures)
+for explicitly transient Model failures. An ambiguous result requires outcome
+recovery before any replay. Recording the completed send frees concurrency
+permits, while unknown usage keeps the attempt's cost reserved.
 
 For scheduling after a lost model response, see
 [unknown outcome recovery](execution-boundary.md#recovering-an-unknown-model-outcome).
@@ -18,7 +29,12 @@ For scheduling after a lost model response, see
 
 MemoryStoreのmutexは短いtransactionだけを保護し、モデル/toolのawait中には保持しない。独立したRunのI/O全体をglobalに直列化しない。実DB adapterではaccount祖先の安定したlock順、Run/operation CAS、共有slotのunique制約を実装し、複数processから試験する。
 
-Run受付時も有限queue容量を検査する。Scheduler::dequeueがtenantの巡回と優先度を決め、host workerが返されたRunをclaimする。claimは所有権取得の低水準APIでもあり、復旧workerは既知Runを直接再取得できる。tenantの巡回は3tenant以上でも同じ2tenantを交互に選び続けない。operation枠はintentと同時に獲得し、不明結果・外部実行継続中は精算/停止照合前に解放しない。子Runの枠も子の終端確認まで保持する。
+Check the finite queue capacity at admission. The scheduler orders work by
+tenant rotation and priority. Workers claim a selected Run, and a recovery
+worker can also claim a known Run directly. Acquire operation capacity with
+the durable intent. Work still executing externally holds its permit through
+completion or confirmed stop. A ChildRun holds its lifetime slot until it
+reaches a confirmed terminal state.
 
 Clockの時刻・deadline・timeout・lease・backoff・retry_after・retentionは同じ単位、すなわちUTC Unix millisecond（期間はmillisecond）としてhostが実装する。秒を混ぜない（詳細は[api](api.md#時刻と期間の単位)）。fake clockは0起点の仮想時刻である。leaseの延長、jobの照会、retry待機はRoot Run期限や共有予算を新しくしない。Clock::wait_untilによりI/O待機を打ち切っても、外部停止とは扱わない。2dの[ExecutionBackend](execution.md)は対応能力を照会し、非対応の厳密なCPU/RAM/停止要件を拒否する。Future timeoutは実停止のreceiptではない。
 

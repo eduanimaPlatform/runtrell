@@ -7,7 +7,7 @@
 | 3 照合 | 未完了operation・予約・失効・既存結果 | 新規判断前にlookup。結果不明を未実行とみなさない |
 | 4 実行許可 | 現在policy、descriptor/account版、期限、共有枠 | 不許可は新規I/Oなし。model/tool/compaction/子/retry共通 |
 | 5 I/O前intent | request全体、ID/digest、attempt、価格、全階層予約 | begin commit後のみmark_sent。mark_sent commit後のみI/O。送信と外部の原子transactionは仮定しない |
-| 6 結果記録 | result/external ID/usage、精算、slot状態 | 同値重複のみno-op。保存失敗は再送せずlookup。unknownは予約/slot保持 |
+| 6 Record result | Result, external ID, usage, settlement and slot state | Identical duplicates are no-ops. On recording failure, use lookup before replay. Unknown usage retains the reservation. Recording a completed provider send releases the concurrency permits. |
 | 7 checkpoint | protocol状態、公開履歴、operation cursor、context版 | CAS commit後次判断。結果保存済み/CP未保存なら台帳結果を再適用 |
 | 8 確定 | 検証hash/入力版/設定版、安定completion ID、Run終端 | Finalizer後CAS。Artifact seal、Run、業務反映・配送は別receipt |
 

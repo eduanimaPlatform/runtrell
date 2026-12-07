@@ -1,4 +1,4 @@
-# PostgreSQL adapter（schema 9）
+# PostgreSQL adapter (schema 10)
 
 Phase seals are stored on the Run row. The seal transaction retires previous
 attempt payloads under the Run lock, releases the old claim and slot, and queues
@@ -16,9 +16,21 @@ failed transaction after pending SQLx work is flushed. Keep the release hook,
 reserve the `runtrell.pool_probe` setting for it, and leave new sessions idle
 after connection setup.
 
+## Service capacity waits
+
+Schema 10 applies `0007_capacity_wait.sql` to add
+`service_runs.capacity_scopes`. The service remembers the operation's
+required permit scopes when an intent fails for capacity. The claim query
+checks these scopes before ordering eligible work, so workers do not restore
+blocked Runs on each scan. Permit allocation remains atomic and fences still
+check the claim generation. Admission and permit releases send PostgreSQL
+notifications on commit. Workers use a dedicated listener connection and
+recheck the durable queue on a timer. The notification connection needs
+PostgreSQL session affinity for `LISTEN`.
+
 ## Model outcome recovery
 
-`PgStore::initialize` applies `0006_outcome_retry.sql` to schema version 9.
+`PgStore::initialize` applies `0006_outcome_retry.sql` when provisioning the schema.
 The migration adds `attempts.superseded_by_outcome_retry`, which records that a
 separately reserved attempt can supply the logical result. The original attempt
 remains available for reconciliation. Read-only `PgStore::connect` checks for
@@ -30,7 +42,7 @@ of the original attempt.
 
 `initialize` applies `0001.sql`, then the additive `0002_owner_receipts.sql` and
 `0003_erasure.sql` in its
-schema-initialization transaction. Existing `0001.sql` bytes are unchanged. An owner
+schema-initialization transaction. An owner
 must initialize this extension before deploying the new adapter; read-only
 `connect` requires `owner_receipts` and the Run `erasure` column and never installs them.
 
@@ -106,19 +118,33 @@ The host owns the `PgPool` and tracing subscriber. It must disable sqlx statemen
 
 For example, a `tracing_subscriber::filter::Targets` filter can set `sqlx` to `LevelFilter::OFF` while enabling `runtrell_postgres::storage` at `LevelFilter::ERROR`. The `sqlx` target prefix covers query and `sqlx::postgres::notice` events. `storage_canary_host_filter_suppresses_sqlx_query_and_notice` exercises this at a TRACE default level with both canary SQL and a PostgreSQL warning.
 
-RunStore / OperationStore / BudgetAuthority / Schedulerのtraitを維持し、空DBから最新schemaを作るmigrationに置き換える。リリース前のため旧schemaの検出・移行は持たない（空DBから作る）。DB schema version=9と、既存のRun/checkpoint wire schema=1は別の版である。
+Provision database schema version 10 in an empty schema. The Run and checkpoint wire schema remains version 1.
 
-`PgStore::initialize`は明示的な初期構築で、hostのPgPool・schema名・Capacityを受け、schema作成・migration SQL・`schema_config`とglobal permitの初期化をCOMMITしてから返る（冪等。再実行時のCapacity不一致はConflict）。デプロイ時に1回、schemaを作成・変更できるroleで呼ぶ。`PgStore::connect`は既存runtimeへ接続するだけの入口で、`READ ONLY` transaction1回でversionとCapacityを検証して返し、DDL・`schema_config`/capacityへの書込みをしない（下記）。旧`PgStore::open`は廃止した。schema名はASCII英数字/underscore、先頭は英字/underscore、最大63 bytes、`pg_` prefix不可。識別子を検証・引用し、値はbindする。adapterはDocker操作や接続情報の自動読込みをしない。
+Call `PgStore::initialize` with a schema owner role to apply migrations, store
+the capacity configuration and seed shared permits in one transaction. To
+change capacity on an existing schema of the same version, stop processes
+using the old configuration and call `initialize` with the new settings. Then
+attach all processes with the new settings. Held permits count against the new
+limit until released by their normal lifecycle. Parked capacity waits are
+eligible to retry with the new settings.
+
+Schema names use ASCII letters, digits and underscores, begin with a letter
+or underscore, have at most 63 bytes and cannot begin with `pg_`. The adapter
+validates and quotes identifiers and binds values. The host supplies the pool
+and manages the PostgreSQL deployment.
 
 ## 接続専用入口（connect）と必要権限
 
-`connect(pool, schema, capacity)`が行うのは、(1) `schema_config`のversion=9とCapacityの照合、(2) 規定の17 tableと`attempts.recovery`・`attempts.approvals`・`attempts.superseded_by_outcome_retry`・`runs.erasure`列の存在確認（catalogの`to_regclass`・`pg_attribute`）だけである。必要な列を欠く場合はNotFound。schema 9は空のschemaに作成する。結果は次のとおり。
+`connect(pool, schema, capacity)` verifies schema version 10 and matching
+capacity in `schema_config`. It checks for the required tables and columns
+through the PostgreSQL catalog. A missing required table or column returns
+`NotFound`. Initialize version 10 in a fresh schema.
 
 | 状況 | 結果 |
 |---|---|
 | schemaまたはtable、`schema_config`行が無い | `NotFound` |
 | schemaへのUSAGE、または`schema_config`のSELECTが無い | `PermissionDenied` |
-| version differs from 9 | `Unsupported("postgres schema")` |
+| version differs from 10 | `Unsupported("postgres schema")` |
 | 渡したCapacityが保存済みと異なる | `Conflict` |
 | schema識別子が不正 | `Invalid`（SQL実行前） |
 
@@ -247,7 +273,12 @@ Memory/Pgに同一6件の契約suiteを適用する（固定入力/identity、CA
 
 ## 予算・受付方針
 
-AccountPolicyと追加数量の予約/使用/配送済み警告はbudget_accountsのJSONB列へ保存し、既存の全祖先lock順と同じtransactionで更新する。Run方針はspec、優先度/公平性の重みはqueue_entries.schedulingへ保存する。queue内の選択はMemoryと同じbudget::queue_indexを使う。schema 9は空namespace用であり、過去schemaの移行・互換読込みは追加しない。
+PostgreSQL stores account policy, extra quantity reservations and usage, and
+delivered warnings in JSONB columns on `budget_accounts`. It updates the
+accounts in the same transaction and follows the existing ancestor lock order.
+Run policy lives in the spec. Priority and fairness weight live in
+`queue_entries.scheduling`. The scheduler uses the same `budget::queue_index`
+as the memory store. Provision schema 10 in an empty namespace.
 
 ## Host-owned transaction
 

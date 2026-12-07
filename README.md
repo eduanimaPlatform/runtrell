@@ -82,10 +82,11 @@ provides the refined counters and evidence basis. See the
 ## PostgreSQL initialization and least-privilege connect
 
 `PgStore::initialize(pool, schema, capacity)` is the explicit initializer: it
-creates the schema and tables, writes `schema_config` and seeds the global
-capacity permits (idempotent; a different `Capacity` is a `Conflict`). Run it once
-at deployment with a role that may create and alter the schema. `PgStore::open`
-no longer exists.
+creates the schema and tables, writes `schema_config` and seeds shared capacity
+permits. Use a role that may create and alter the schema. To change capacity on
+an existing schema, stop the processes using the previous settings, rerun
+`initialize` and attach with the new settings. Existing permits count against
+the new limits until released.
 
 `PgStore::connect(pool, schema, capacity)` attaches to an already initialized
 runtime and changes nothing: one read-only transaction, no DDL, no write to
@@ -97,7 +98,7 @@ they touch; see [docs/design/postgres.md](docs/design/postgres.md).
 
 ## Execution service
 
-Provision a fresh PostgreSQL schema version 9 with
+Provision a fresh PostgreSQL schema version 10 with
 `runtrell_service::Store::initialize`. Mount both transports from a single
 `runtrell_service::Service` with a host policy that authenticates callers,
 derives runtime specifications from verified submission bodies and authorizes artifact references.
@@ -105,8 +106,9 @@ derives runtime specifications from verified submission bodies and authorizes ar
 Run `runtrell_postgres::run_worker` against the same schema with a dedicated
 bounded control pool and a separate bounded handler pool. Supply a host
 `RunHandler` to drive claimed Runs, and use Unix milliseconds for worker clocks.
-Workers poll the durable queue even without a wake signal. The deployment owns
-worker startup, replica counts and enforced CPU and memory limits.
+Workers listen for PostgreSQL permit-release notifications and periodically
+rescan the durable queue. The deployment owns worker startup, replica counts
+and enforced CPU and memory limits.
 
 See the [execution service design](docs/design/execution-service.md) for the
 wire contract, worker recovery and acceptance cases.

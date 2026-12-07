@@ -1,6 +1,6 @@
 {
-  "release": "0.13.0-rc.10",
-  "postgres_schema": 9,
+  "release": "0.13.0-rc.11",
+  "postgres_schema": 10,
   "crates": [
     "runtrell",
     "runtrell-postgres",

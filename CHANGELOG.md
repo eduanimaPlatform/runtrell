@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.13.0-rc.11
+
+- Park service Runs in PostgreSQL when operation permits are exhausted. An
+  eligible permit release wakes workers. Periodic scans recover missed wakes
+  and keep the existing service scheduling order and lease fences.
+- **Breaking Rust API:** Use `WorkerResources::with_memory_stage` for
+  synchronous memory-heavy work and keep external awaits outside the callback.
+  Configure driven Runs and memory stages independently.
+- Validate PostgreSQL capacity settings at startup. Configure higher Model and
+  Tool limits through the existing capacity maps at every applicable scope.
+- Apply changed capacity settings on existing PostgreSQL schemas. Held permits
+  drain naturally and count toward the new limits until released.
+- Release concurrency permits when a completed provider send is durably
+  recorded, including failure and ambiguous outcomes. Unknown spend stays
+  reserved for settlement.
+- Provision a fresh PostgreSQL schema version 10 before attaching rc.11
+  execution-service workers. See the [execution service design](docs/design/execution-service.md).
+
 ## 0.13.0-rc.10
 
 - Strip provider item IDs and statuses from managed OpenAI Responses background

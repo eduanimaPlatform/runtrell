@@ -16,8 +16,8 @@ host quantity limits, warning percentages (50/80/95 by default), whether a fully
 reserved unknown result permits other work (false), and whether zero-charge
 finalization after charging stops is permitted (false). Ancestor policies all
 apply. Disabled axes still retain measured usage. Policy is immutable after
-account creation. Unknown reservations and slots remain held until settlement;
-continuation never means release. Finalization still requires settled operations,
+account creation. Unknown reservations remain held until settlement. Recording a completed provider
+send releases its concurrency permits independently of its reservation. Finalization still requires settled operations,
 current owner, current revisions, and a trusted receipt.
 
 For a bundled provider, the driver records the catalog revision, digest,
@@ -98,9 +98,11 @@ burst the oldest lower priority entry is selected. No business purpose string is
 interpreted by the scheduler.
 
 Every unknown retains its full reservation. An Accepted operation with an
-explicit zero upper bound and no reserved quantities need not block the account,
-but still holds its slot and prevents Run finalization until its receipt is
-confirmed. Missing measurements on a completed result return UsageUnknown after
+explicit zero upper bound and no reserved quantities need not block the account.
+Its receipt must still be confirmed before Run finalization. Send permits are
+released when the acceptance is recorded. A resource lifetime slot, such as a
+Sandbox slot, remains subject to the resource completion and cleanup contract.
+Missing measurements on a completed result return UsageUnknown after
 the incomplete result and usage observation are saved; malformed subsets return
 Invalid. Memory and Postgres implement this same contract.
 
@@ -195,7 +197,7 @@ same evidence was just confirmed: a Run that is not yet parked (new worker, or a
 the unsettled operations up once and parks only if nothing changed; a parked Run asks nothing and
 sends nothing until the owner changes it. An explicitly retryable Failed model or compaction
 attempt may instead start a distinct bounded attempt under the [provider retry
-contract](providers.md#explicit-transient-http-failures). Its unknown charge and slot remain held;
+contract](providers.md#explicit-transient-http-failures). Its unknown charge stays reserved;
 a later successful attempt may finalize the business result while the failed attempt still needs
 owner settlement.
 

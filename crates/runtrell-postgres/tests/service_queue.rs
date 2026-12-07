@@ -74,13 +74,19 @@ async fn atomic_claim_rollback_and_generation_handoff() {
 
 use runtrell_postgres::{RunHandler, WorkerLimits, WorkerResources, WorkerYield, run_worker};
 use runtrell_testkit::TestClock;
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, mpsc as blocking_channel},
+    time::Duration,
+};
 use tokio::sync::{Notify, mpsc, watch};
 
 struct StopHandler {
     started: mpsc::UnboundedSender<RunHandle>,
-    entered_memory_stage: mpsc::UnboundedSender<RunHandle>,
-    release_memory_stage: Arc<Semaphore>,
+    stage_started: mpsc::UnboundedSender<Claim>,
+    first_stage: Mutex<Option<blocking_channel::Receiver<()>>>,
+    waiting_on_io: mpsc::UnboundedSender<RunHandle>,
+    finish_io: Arc<Semaphore>,
 }
 
 impl RunHandler for StopHandler {
@@ -91,11 +97,19 @@ impl RunHandler for StopHandler {
         mut stop: watch::Receiver<bool>,
     ) -> Result<WorkerYield> {
         self.started.send(claim.run.clone()).unwrap();
-        {
-            let _permit = resources.memory_stage().await;
-            self.entered_memory_stage.send(claim.run).unwrap();
-            self.release_memory_stage.acquire().await.unwrap().forget();
-        }
+        let first_stage = self.first_stage.lock().unwrap().take();
+        let stage_started = self.stage_started.clone();
+        let assembled = resources
+            .with_memory_stage(move || {
+                if let Some(gate) = first_stage {
+                    stage_started.send(claim.clone()).unwrap();
+                    let _ = gate.recv_timeout(Duration::from_secs(3));
+                }
+                claim.run
+            })
+            .await;
+        self.waiting_on_io.send(assembled).unwrap();
+        self.finish_io.acquire().await.unwrap().forget();
         while !*stop.borrow_and_update() {
             if stop.changed().await.is_err() {
                 break;
@@ -142,17 +156,22 @@ async fn one_worker_advances_two_runs_and_drains_without_claiming_a_third() {
     tx.commit().await.unwrap();
 
     let (started, mut observed) = mpsc::unbounded_channel();
-    let (entered_memory_stage, mut memory_stage) = mpsc::unbounded_channel();
-    let release_memory_stage = Arc::new(Semaphore::new(0));
+    let (stage_started, mut entered_stage) = mpsc::unbounded_channel();
+    let (finish_first_stage, first_stage) = blocking_channel::channel();
+    let (waiting_on_io, mut io_wait) = mpsc::unbounded_channel();
+    let finish_io = Arc::new(Semaphore::new(0));
     let handler = Arc::new(StopHandler {
         started,
-        entered_memory_stage,
-        release_memory_stage: release_memory_stage.clone(),
+        stage_started,
+        first_stage: Mutex::new(Some(first_stage)),
+        waiting_on_io,
+        finish_io: finish_io.clone(),
     });
     let (stop, shutdown) = watch::channel(false);
     let clock = Arc::new(TestClock::default());
     clock.set(1);
     let control = store.clone();
+    let worker_clock = clock.clone();
     let worker = tokio::spawn(async move {
         run_worker(
             control,
@@ -164,13 +183,33 @@ async fn one_worker_advances_two_runs_and_drains_without_claiming_a_third() {
                 lease_ms: 1_000,
                 drain: Duration::from_secs(15),
             },
-            clock,
+            worker_clock,
             handler,
             &Notify::new(),
             shutdown,
         )
         .await
     });
+    let claim = tokio::time::timeout(Duration::from_secs(5), entered_stage.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    clock.set(2);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while store
+            .get(&claim.run)
+            .await
+            .unwrap()
+            .owner
+            .unwrap()
+            .lease_until
+            <= claim.lease_until
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the worker must renew the lease during memory-stage work");
     let seen = tokio::time::timeout(Duration::from_secs(15), async {
         [
             observed.recv().await.unwrap(),
@@ -181,23 +220,23 @@ async fn one_worker_advances_two_runs_and_drains_without_claiming_a_third() {
     .unwrap();
     assert!(seen.contains(&admitted[0]));
     assert!(seen.contains(&admitted[1]));
-    let first = tokio::time::timeout(Duration::from_secs(5), memory_stage.recv())
+    assert!(io_wait.try_recv().is_err());
+    finish_first_stage
+        .send(())
+        .expect("the memory stage must remain active through lease renewal");
+
+    let first = tokio::time::timeout(Duration::from_secs(5), io_wait.recv())
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), memory_stage.recv())
-            .await
-            .is_err()
-    );
-    release_memory_stage.add_permits(1);
-    let second = tokio::time::timeout(Duration::from_secs(5), memory_stage.recv())
+    // Both runs must reach the simulated I/O wait with one memory stage permit.
+    let second = tokio::time::timeout(Duration::from_secs(2), io_wait.recv())
         .await
         .unwrap()
         .unwrap();
     assert_ne!(first, second);
     assert!(seen.contains(&first) && seen.contains(&second));
-    release_memory_stage.add_permits(1);
+    finish_io.add_permits(2);
     let metrics = store.service_metrics(1).await.unwrap();
     assert_eq!(
         (metrics.active, metrics.eligible, metrics.run_slots),
@@ -477,6 +516,7 @@ struct DriverHandler(
         DecisionValidator,
         DecisionFinalizer,
     >,
+    std::sync::atomic::AtomicUsize,
 );
 
 impl RunHandler for DriverHandler {
@@ -486,11 +526,18 @@ impl RunHandler for DriverHandler {
         _resources: WorkerResources,
         stop: watch::Receiver<bool>,
     ) -> Result<WorkerYield> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let run = self
             .0
             .drive_claimed(&claim, &|| *stop.borrow())
             .await
             .expect("drive registered Run through the fake model");
+        if run.state == RunState::Waiting("capacity".into()) {
+            return Ok(WorkerYield {
+                reason: "fixture retry".into(),
+                ready_at: self.0.clock.now() + 1,
+            });
+        }
         assert_eq!(run.state, RunState::Terminal(Terminal::Succeeded));
         Ok(WorkerYield {
             reason: "complete".into(),
@@ -553,19 +600,22 @@ async fn one_worker_reaches_two_fake_model_calls_before_either_returns() {
     ]);
     let clock = TestClock::default();
     clock.set(1);
-    let handler = Arc::new(DriverHandler(Runtime {
-        store: Arc::new(handler_store),
-        model: GatedModel {
-            fake: fake.clone(),
-            entered,
-            gate: Semaphore::new(0),
+    let handler = Arc::new(DriverHandler(
+        Runtime {
+            store: Arc::new(handler_store),
+            model: GatedModel {
+                fake: fake.clone(),
+                entered,
+                gate: Semaphore::new(0),
+            },
+            tools: vec![],
+            policy: WorkerQuotaPolicy,
+            clock: clock.clone(),
+            validator: Arc::new(DecisionValidator::default()),
+            finalizer: Arc::new(DecisionFinalizer),
         },
-        tools: vec![],
-        policy: WorkerQuotaPolicy,
-        clock: clock.clone(),
-        validator: Arc::new(DecisionValidator::default()),
-        finalizer: Arc::new(DecisionFinalizer),
-    }));
+        Default::default(),
+    ));
     let (stop, shutdown) = watch::channel(false);
     let worker = {
         let store = store.clone();
@@ -1089,4 +1139,505 @@ async fn worker_stops_on_permanent_claim_and_renewal_errors() {
             Err(Error::Storage)
         );
     }
+}
+
+#[tokio::test]
+async fn capacity_wait_is_eligible_only_when_matching_permits_are_free() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = format!("capacity_wait_{}", uuid::Uuid::new_v4().simple());
+    let mut capacity = Capacity::default();
+    capacity.provider_quota.insert("shared".into(), 1);
+    capacity.provider_quota.insert("unrelated".into(), 1);
+    let store = PgStore::initialize(pool.clone(), &schema, capacity)
+        .await
+        .unwrap();
+    let blocker = SlotRequest {
+        key: "blocker".into(),
+        tenant: "another-tenant".into(),
+        run: "another-run".into(),
+        kind: OperationKind::Model,
+        provider_quota_group: Some("shared".into()),
+    };
+    let unrelated = SlotRequest {
+        key: "unrelated".into(),
+        provider_quota_group: Some("unrelated".into()),
+        ..blocker.clone()
+    };
+    store.acquire(blocker.clone()).await.unwrap();
+    store.acquire(unrelated.clone()).await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    let account = store
+        .create_account_in(&mut tx, "t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start_service_in(
+            &mut tx,
+            RunSpec::new("t", "waiting", account.clone(), "input"),
+            "source",
+            1,
+        )
+        .await
+        .unwrap();
+    let mut deadline_spec = RunSpec::new("t", "deadline", account.clone(), "input");
+    deadline_spec.deadline = Some(9);
+    let expiring = store
+        .start_service_in(&mut tx, deadline_spec, "source", 2)
+        .await
+        .unwrap();
+    let cancelled = store
+        .start_service_in(
+            &mut tx,
+            RunSpec::new("t", "cancelled", account, "input"),
+            "source",
+            2,
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let claim = store.claim_next("worker", 1, 100).await.unwrap().unwrap();
+    let mut dispatch = DispatchRequest::new(
+        "model",
+        OperationKind::Model,
+        "fake",
+        serde_json::json!({}),
+        Amount::new(1, 1),
+    );
+    dispatch.provider_quota_group = Some("shared".into());
+    assert_eq!(
+        store.begin(&claim, dispatch.clone(), 1).await.unwrap_err(),
+        Error::Backpressure
+    );
+    store.wait(&claim, "capacity", 1).await.unwrap();
+    store.handoff(&claim, "capacity", 10, 1).await.unwrap();
+    for expected in [&expiring, &cancelled] {
+        let parked = store.claim_next("worker", 2, 100).await.unwrap().unwrap();
+        assert_eq!(&parked.run, expected);
+        assert_eq!(
+            store.begin(&parked, dispatch.clone(), 2).await.unwrap_err(),
+            Error::Backpressure
+        );
+        store.wait(&parked, "capacity", 2).await.unwrap();
+        store.handoff(&parked, "capacity", 10, 2).await.unwrap();
+    }
+    store
+        .cancel(&cancelled, "fixture cancellation")
+        .await
+        .unwrap();
+    assert!(store.claim_next("worker", 8, 100).await.unwrap().is_none());
+    let expired = store.claim_next("worker", 9, 100).await.unwrap().unwrap();
+    assert_eq!(expired.run, expiring);
+    assert_eq!(
+        store
+            .begin(&expired, dispatch.clone(), 9)
+            .await
+            .unwrap_err(),
+        Error::Deadline
+    );
+    store
+        .terminate(&expired, Terminal::DeadlineReached, 9)
+        .await
+        .unwrap();
+    store.handoff(&expired, "deadline", 9, 9).await.unwrap();
+    store.release_slot(&unrelated.key).await.unwrap();
+    assert!(
+        store.claim_next("worker", 11, 100).await.unwrap().is_none(),
+        "an unrelated release and elapsed retry time must not re-drive the run"
+    );
+    store.release_slot(&blocker.key).await.unwrap();
+    // No listener was connected during release. A rescan must still find it.
+    let resumed = store.claim_next("worker", 11, 100).await.unwrap().unwrap();
+    assert_eq!(resumed.run, run);
+    assert!(resumed.generation > claim.generation);
+    store.begin(&resumed, dispatch, 11).await.unwrap();
+}
+
+struct CapacityWorkerFixture {
+    store: PgStore,
+    pool: sqlx::PgPool,
+    schema: String,
+    handler: Arc<DriverHandler>,
+    clock: TestClock,
+    observed: mpsc::UnboundedReceiver<RunHandle>,
+    stop: watch::Sender<bool>,
+    worker: tokio::task::JoinHandle<Result<()>>,
+    runs: Vec<RunHandle>,
+}
+
+async fn capacity_worker_fixture(
+    count: usize,
+    quota: usize,
+    poll: Duration,
+) -> CapacityWorkerFixture {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
+    let pool = runtrell_postgres::pool_options()
+        .max_connections(12)
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = format!("capacity_worker_{}", uuid::Uuid::new_v4().simple());
+    let mut capacity = Capacity::default();
+    capacity.provider_quota.insert("shared".into(), quota);
+    capacity.global.insert(OperationKind::Run, count);
+    capacity.tenant.insert(OperationKind::Run, count);
+    capacity.tenant_queue = count;
+    capacity.service_source_runs = count;
+    capacity.service_principal_runs = count;
+    let store = PgStore::initialize(pool.clone(), &schema, capacity.clone())
+        .await
+        .unwrap();
+    let control = PgStore::connect(
+        runtrell_postgres::pool_options()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .unwrap(),
+        &schema,
+        capacity,
+    )
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let mut runs = Vec::new();
+    for n in 0..count {
+        let account = store
+            .create_account_in(&mut tx, "t", Amount::new(1000, 1000), None)
+            .await
+            .unwrap();
+        runs.push(
+            store
+                .start_service_in(
+                    &mut tx,
+                    RunSpec::new("t", &format!("run-{n}"), account, "input"),
+                    "source",
+                    1,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    // Keep a second tenant's quota holder active until the test releases it.
+    if count == 1 {
+        store
+            .acquire(SlotRequest {
+                key: "notification-blocker".into(),
+                tenant: "other".into(),
+                run: "other-run".into(),
+                kind: OperationKind::Tool,
+                provider_quota_group: Some("shared".into()),
+            })
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let (entered, observed) = mpsc::unbounded_channel();
+    let clock = TestClock::default();
+    clock.set(1);
+    let handler = Arc::new(DriverHandler(
+        Runtime {
+            store: Arc::new(store.clone()),
+            model: GatedModel {
+                fake: FakeModel::scripted(vec![
+                    FakeModel::decision(
+                        serde_json::json!({"decision":"keep"})
+                    );
+                    count
+                ]),
+                entered,
+                gate: Semaphore::new(0),
+            },
+            tools: vec![],
+            policy: WorkerQuotaPolicy,
+            clock: clock.clone(),
+            validator: Arc::new(DecisionValidator::default()),
+            finalizer: Arc::new(DecisionFinalizer),
+        },
+        Default::default(),
+    ));
+    let (stop, shutdown) = watch::channel(false);
+    let worker = {
+        let handler = handler.clone();
+        let clock = clock.clone();
+        tokio::spawn(async move {
+            run_worker(
+                control,
+                "capacity-worker",
+                WorkerLimits {
+                    runs: NonZeroUsize::new(count).unwrap(),
+                    memory_stages: NonZeroUsize::new(1).unwrap(),
+                    poll,
+                    lease_ms: 60_000,
+                    drain: Duration::from_secs(5),
+                },
+                Arc::new(clock),
+                handler,
+                &Notify::new(),
+                shutdown,
+            )
+            .await
+        })
+    };
+    CapacityWorkerFixture {
+        store,
+        pool,
+        schema,
+        handler,
+        clock,
+        observed,
+        stop,
+        worker,
+        runs,
+    }
+}
+
+#[tokio::test]
+async fn matching_release_wakes_worker_before_periodic_rescan() {
+    verify_capacity_wake(true).await;
+}
+
+#[tokio::test]
+async fn periodic_rescan_recovers_a_missing_capacity_notification() {
+    verify_capacity_wake(false).await;
+}
+
+async fn verify_capacity_wake(notify: bool) {
+    let poll = if notify {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_millis(100)
+    };
+    let mut fixture = capacity_worker_fixture(1, 1, poll).await;
+    let run = &fixture.runs[0];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.store.service_metrics(1).await.unwrap().delayed != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the driver must reach its capacity handoff");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        fixture.handler.1.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    if notify {
+        fixture
+            .store
+            .release_slot("notification-blocker")
+            .await
+            .unwrap();
+    } else {
+        // Simulate a committed release whose wake notification was lost.
+        let mut tx = fixture.pool.begin().await.unwrap();
+        sqlx::query(&format!(
+            "DELETE FROM {}.slots WHERE key='notification-blocker'",
+            fixture.schema,
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "UPDATE {}.capacity_slots SET holder=NULL WHERE holder='slot:notification-blocker'",
+            fixture.schema,
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let ready = tokio::time::timeout(Duration::from_secs(3), fixture.observed.recv())
+        .await
+        .expect("capacity release must wake the worker by notification or rescan");
+    assert_eq!(ready.as_ref(), Some(run));
+    fixture.handler.0.model.gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while fixture.store.get(run).await.unwrap().state != RunState::Terminal(Terminal::Succeeded)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.stop.send(true).unwrap();
+    fixture.worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "64-run PostgreSQL worker load fixture"]
+async fn slow_model_load_does_not_repeatedly_restore_capacity_waiters() {
+    const RUNS: usize = 64;
+    const QUOTA: usize = 4;
+    let mut fixture = capacity_worker_fixture(RUNS, QUOTA, Duration::from_millis(25)).await;
+    let start = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for tick in 2.. {
+            if fixture.handler.0.model.fake.requests.lock().unwrap().len() == RUNS {
+                break;
+            }
+            fixture.clock.set(tick);
+            // Ensure a held send outlasts several periodic rescans.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let mut entered = 0;
+            while fixture.observed.try_recv().is_ok() {
+                entered += 1;
+            }
+            fixture.handler.0.model.gate.add_permits(entered);
+        }
+        for run in &fixture.runs {
+            while fixture.store.get(run).await.unwrap().state
+                != RunState::Terminal(Terminal::Succeeded)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    fixture.stop.send(true).unwrap();
+    fixture.worker.await.unwrap().unwrap();
+    let drives = fixture.handler.1.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "worker load: {RUNS} completions, {drives} drives, {} re-drives, {:.2?} elapsed",
+        drives.saturating_sub(RUNS),
+        start.elapsed()
+    );
+    assert!(drives <= 2 * RUNS, "{drives} drives for {RUNS} runs");
+}
+
+#[tokio::test]
+async fn existing_service_lanes_apply_lower_limits_and_drain_claims() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
+    for source_limit in [true, false] {
+        let schema = format!("resize_service_{}", uuid::Uuid::new_v4().simple());
+        let capacity = |limit| {
+            let mut capacity = Capacity::default();
+            if source_limit {
+                capacity.service_source_runs = limit;
+            } else {
+                capacity.service_principal_runs = limit;
+            }
+            capacity
+        };
+        let store = PgStore::initialize(pool.clone(), &schema, capacity(3))
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let account = store
+            .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
+            .await
+            .unwrap();
+        for index in 0..4 {
+            let key = index.to_string();
+            let (source, principal) = if source_limit {
+                ("source", key.as_str())
+            } else {
+                (key.as_str(), "principal")
+            };
+            let mut spec = RunSpec::new("tenant", &key, account.clone(), "input");
+            spec.principal = principal.into();
+            store
+                .start_service_in(&mut tx, spec, source, 1)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let first = store.claim_next("one", 1, 100).await.unwrap().unwrap();
+        let second = store.claim_next("two", 1, 100).await.unwrap().unwrap();
+        let third = store.claim_next("three", 1, 100).await.unwrap().unwrap();
+        drop(store);
+
+        let store = PgStore::initialize(pool.clone(), &schema, capacity(1))
+            .await
+            .unwrap();
+        assert_eq!(store.slot_count(OperationKind::Run).await.unwrap(), 3);
+        for claim in [first, second, third] {
+            assert!(store.claim_next("four", 2, 100).await.unwrap().is_none());
+            store.handoff(&claim, "paused", 50, 2).await.unwrap();
+        }
+        assert!(store.claim_next("four", 2, 100).await.unwrap().is_some());
+        assert!(store.claim_next("five", 50, 100).await.unwrap().is_none());
+        drop(store);
+
+        let store = PgStore::initialize(pool.clone(), &schema, capacity(3))
+            .await
+            .unwrap();
+        assert!(store.claim_next("five", 50, 100).await.unwrap().is_some());
+        assert!(store.claim_next("six", 50, 100).await.unwrap().is_some());
+        assert!(store.claim_next("seven", 50, 100).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn parked_run_retries_after_quota_is_raised() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = format!("resize_parked_{}", uuid::Uuid::new_v4().simple());
+    let mut capacity = Capacity::default();
+    capacity.provider_quota.insert("shared".into(), 1);
+    let store = PgStore::initialize(pool.clone(), &schema, capacity.clone())
+        .await
+        .unwrap();
+    store
+        .acquire(SlotRequest {
+            key: "blocker".into(),
+            tenant: "another-tenant".into(),
+            run: "another-run".into(),
+            kind: OperationKind::Model,
+            provider_quota_group: Some("shared".into()),
+        })
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let account = store
+        .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start_service_in(
+            &mut tx,
+            RunSpec::new("tenant", "waiting", account, "input"),
+            "source",
+            1,
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let claim = store.claim_next("worker", 1, 100).await.unwrap().unwrap();
+    let mut dispatch = DispatchRequest::new(
+        "model",
+        OperationKind::Model,
+        "fake",
+        serde_json::json!({}),
+        Amount::new(1, 1),
+    );
+    dispatch.provider_quota_group = Some("shared".into());
+    assert_eq!(
+        store.begin(&claim, dispatch.clone(), 1).await.unwrap_err(),
+        Error::Backpressure
+    );
+    store.wait(&claim, "capacity", 1).await.unwrap();
+    store.handoff(&claim, "capacity", 50, 1).await.unwrap();
+    assert!(store.claim_next("worker", 2, 100).await.unwrap().is_none());
+    drop(store);
+
+    capacity.provider_quota.insert("shared".into(), 2);
+    let store = PgStore::initialize(pool, &schema, capacity).await.unwrap();
+    let resumed = store.claim_next("worker", 2, 100).await.unwrap().unwrap();
+    assert_eq!(resumed.run, run);
+    store.begin(&resumed, dispatch, 2).await.unwrap();
+    assert_eq!(store.slot_count(OperationKind::Model).await.unwrap(), 2);
 }
