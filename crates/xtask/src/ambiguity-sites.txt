@@ -10,6 +10,9 @@ crates/runtrell/src/driver.rs record_unconfirmed RecoveryUnconfirmed 1
 crates/runtrell/src/driver.rs dispatch RecoveryUnconfirmed 1
 # The first attempt remains unknown when the separately reserved recovery cannot finish.
 crates/runtrell/src/driver.rs stop_outcome_recovery TerminalOutcomeUnknown 1
+# Settlement fixtures verify that an ambiguous send releases capacity while reserving unknown usage.
+crates/runtrell-postgres/tests/settlement.rs completed_sends_release_shared_capacity_before_budget_settlement InvocationInterrupted 1
+crates/runtrell-postgres/tests/settlement.rs completed_sends_release_shared_capacity_before_budget_settlement TransportAfterPossibleWrite 1
 # Fixtures inject the original durable ambiguity and a lost replacement reply.
 crates/runtrell-postgres/tests/suite/retry.rs outcome_retry_is_fenced_once_and_preserves_both_reservations RecoveryUnconfirmed 1
 crates/runtrell-testkit/src/model_outcome_contracts.rs invoke ResponseLost 1

@@ -776,46 +776,66 @@ impl BudgetAuthority for PgStore {
 }
 impl PgStore {
     async fn mark_send(&self, c: &Claim, id: &str, approval: Option<&str>, now: u64) -> Result<()> {
-        self.tx(Scope::Attempt(&c.run, id, approval.is_some()), |s| {
-            let r = fence(s, c, now, true)?;
-            let op = s.operations.get(id).ok_or(Error::NotFound)?;
-            op.validate_approval_send(c, approval, now)?;
-            if approval.is_some() {
-                budget_open(s, &r.spec.account)?;
-            }
-            let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
-            if op.run != c.run {
-                return Err(Error::PermissionDenied);
-            }
-            if op.retired {
-                return Err(Error::Closed);
-            }
-            op.request.validate_extension_send(now)?;
-            if op.state != OperationState::Intent || op.saved_settlement_result()?.is_some() {
-                return Err(Error::Conflict);
-            }
-            if op.request.recovery_proof.is_some()
-                && !op.request.recovery_until.is_some_and(|until| now < until)
-            {
-                return Err(Error::UsageUnknown);
-            }
-            if op.send_count > 0 {
-                if op.request.outcome_retry || op.superseded_by_outcome_retry {
+        let mut new_slot = None;
+        let result = self
+            .tx(Scope::Attempt(&c.run, id, approval.is_some()), |s| {
+                let r = fence(s, c, now, true)?;
+                let op = s.operations.get(id).ok_or(Error::NotFound)?;
+                op.validate_approval_send(c, approval, now)?;
+                if approval.is_some() {
+                    budget_open(s, &r.spec.account)?;
+                }
+                let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
+                if op.run != c.run {
+                    return Err(Error::PermissionDenied);
+                }
+                if op.retired {
+                    return Err(Error::Closed);
+                }
+                op.request.validate_extension_send(now)?;
+                if op.state != OperationState::Intent || op.saved_settlement_result()?.is_some() {
+                    return Err(Error::Conflict);
+                }
+                if op.request.recovery_proof.is_some()
+                    && !op.request.recovery_until.is_some_and(|until| now < until)
+                {
                     return Err(Error::UsageUnknown);
                 }
-                if op.replay_proof_generation != Some(c.generation) {
-                    return Err(Error::OwnershipLost);
+                if op.send_count > 0 {
+                    if op.request.outcome_retry || op.superseded_by_outcome_retry {
+                        return Err(Error::UsageUnknown);
+                    }
+                    if op.replay_proof_generation != Some(c.generation) {
+                        return Err(Error::OwnershipLost);
+                    }
+                    if !op.request.recovery_until.is_some_and(|until| now < until) {
+                        return Err(Error::UsageUnknown);
+                    }
                 }
-                if !op.request.recovery_until.is_some_and(|until| now < until) {
-                    return Err(Error::UsageUnknown);
+                op.state = OperationState::Sent;
+                op.send_generation = Some(c.generation);
+                op.send_count = op.send_count.checked_add(1).ok_or(Error::Conflict)?;
+                if op.request.kind.uses_send_slot() && !s.slots.contains_key(id) {
+                    let slot = SlotRequest {
+                        key: id.to_owned(),
+                        tenant: c.run.tenant.clone(),
+                        run: c.run.id.clone(),
+                        kind: op.request.kind,
+                        provider_quota_group: op.request.provider_quota_group.clone(),
+                    };
+                    new_slot = Some(slot.clone());
+                    acquire(s, slot)?;
                 }
-            }
-            op.state = OperationState::Sent;
-            op.send_generation = Some(c.generation);
-            op.send_count = op.send_count.checked_add(1).ok_or(Error::Conflict)?;
-            Ok(())
-        })
-        .await
+                Ok(())
+            })
+            .await;
+        if result == Err(Error::Backpressure)
+            && let Some(slot) = new_slot
+        {
+            self.remember_capacity_wait(c, slot.kind, slot.provider_quota_group.as_deref(), now)
+                .await?;
+        }
+        result
     }
 }
 impl OperationStore for PgStore {
@@ -881,6 +901,9 @@ impl OperationStore for PgStore {
                 || op.unsettled_result.is_none()
             {
                 op.unsettled_result = Some(result);
+            }
+            if op.request.kind.uses_send_slot() {
+                s.slots.remove(id);
             }
             Ok(())
         }).await;
@@ -1025,6 +1048,8 @@ impl OperationStore for PgStore {
             }
         }
 
+        let request_kind = request.kind;
+        let provider_quota_group = request.provider_quota_group.clone();
         // Reservation denial exhausts the request account; atomic intent itself rolls back.
         let result = self
             .tx(Scope::Begin(&c.run, &request.clone()), |s| {
@@ -1125,6 +1150,10 @@ impl OperationStore for PgStore {
                 Ok(op)
             })
             .await;
+        if result == Err(Error::Backpressure) {
+            self.remember_capacity_wait(c, request_kind, provider_quota_group.as_deref(), now)
+                .await?;
+        }
         if result == Err(Error::ReservationDenied) {
             self.tx(Scope::Run(&c.run, Mode::Budget), |s| {
                 let r = fence(s, c, now, true)?;
@@ -1184,7 +1213,7 @@ impl OperationStore for PgStore {
                 {
                     return Err(Error::Conflict);
                 }
-                if old.result.as_ref() == Some(&result) {
+                if old.state != OperationState::Sent && old.result.as_ref() == Some(&result) {
                     return Ok((
                         if old.unknown_usage
                             && matches!(
@@ -1255,7 +1284,7 @@ impl OperationStore for PgStore {
                 op.settled = amount.is_some();
                 op.unknown_usage = unknown;
                 op.finished_at = Some(now);
-                if amount.is_some() {
+                if amount.is_some() || old.request.kind.uses_send_slot() {
                     s.slots.remove(id);
                 }
                 if !old.superseded_by_outcome_retry {

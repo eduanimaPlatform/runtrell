@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::*;
+use sqlx::postgres::PgListener;
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::{
     sync::{Notify, Semaphore, watch},
@@ -21,22 +22,45 @@ pub struct WorkerResources {
 }
 
 impl WorkerResources {
-    /// Move the permit into the stage itself if it can outlive the handler.
-    pub async fn memory_stage(&self) -> tokio::sync::OwnedSemaphorePermit {
-        self.memory_stages
+    /// Run one synchronous, memory-intensive stage on the blocking pool.
+    ///
+    /// Move owned input into the callback. Read external inputs before calling
+    /// this method and await provider or owner I/O after it returns. Keep the
+    /// callback free of external side effects. Waiting for a permit is
+    /// cancellable. Once submitted, the callback owns its permit and may finish
+    /// after its awaiting handler is cancelled. The permit is released before
+    /// the result can be used, including if the result is a future.
+    pub async fn with_memory_stage<T: Send + 'static>(
+        &self,
+        stage: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let permit = self
+            .memory_stages
             .clone()
-            .acquire_owned()
+            .acquire_many_owned(1)
             .await
-            .expect("private semaphore remains open")
+            .expect("private semaphore remains open");
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            stage()
+        })
+        .await
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
     }
 }
 
-/// Bounds for a worker sharing a store with other processes.
+/// Host-selected bounds for one worker sharing a store with other processes.
 pub struct WorkerLimits {
+    /// Maximum concurrently claimed Runs, including those waiting on I/O.
     pub runs: NonZeroUsize,
+    /// Maximum simultaneous synchronous memory stages across those Runs.
+    /// The maximum accepted value is `tokio::sync::Semaphore::MAX_PERMITS`.
     pub memory_stages: NonZeroUsize,
+    /// Interval for rescanning even when there is no wake signal.
     pub poll: Duration,
+    /// Generation-checked lease duration in milliseconds (at least three).
     pub lease_ms: u64,
+    /// Time allowed for active handlers to reach a safe handoff during shutdown.
     pub drain: Duration,
 }
 
@@ -54,6 +78,8 @@ pub trait RunHandler: Send + Sync + 'static {
 /// Dispatch registered Runs until the supplied stop signal is set or closed.
 /// Use a dedicated, bounded pool for `control` so handler SQL cannot starve
 /// lease renewal and handoff. Handlers use their own bounded pool.
+/// Each worker also uses one dedicated PostgreSQL connection for notifications.
+/// The rescan interval recovers from lost notifications and listener outages.
 /// Transient claim errors are retried on the next scan. Permanent storage
 /// failures in acquisition or advancement stop the worker and reach the caller.
 pub async fn run_worker(
@@ -68,9 +94,19 @@ pub async fn run_worker(
     if worker.is_empty() || limits.poll.is_zero() || limits.lease_ms < 3 {
         return Err(Error::Invalid("worker settings".into()));
     }
+    if limits.memory_stages.get() > Semaphore::MAX_PERMITS {
+        return Err(Error::Invalid("worker memory stage limit".into()));
+    }
     let resources = WorkerResources {
         memory_stages: Arc::new(Semaphore::new(limits.memory_stages.get())),
     };
+    let service_ready = Arc::new(Notify::new());
+    let mut listener = JoinSet::new();
+    listener.spawn(listen_for_service_ready(
+        control.clone(),
+        service_ready.clone(),
+        limits.poll,
+    ));
     let mut runs = JoinSet::new();
     while !stopped(&stop) {
         if runs.len() < limits.runs.get() {
@@ -107,6 +143,7 @@ pub async fn run_worker(
             _ = stop.changed() => {},
             joined = runs.join_next(), if !runs.is_empty() => observe_join(joined)?,
             _ = wake.notified() => {},
+            _ = service_ready.notified() => {},
             _ = sleep(limits.poll) => {},
         }
     }
@@ -123,6 +160,29 @@ pub async fn run_worker(
         }
     }
     Ok(())
+}
+
+async fn listen_for_service_ready(control: PgStore, ready: Arc<Notify>, retry: Duration) {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with((*control.pool.connect_options()).clone());
+    loop {
+        if let Ok(mut listener) = PgListener::connect_with(&pool).await
+            && listener
+                .listen(crate::service::SERVICE_READY_CHANNEL)
+                .await
+                .is_ok()
+        {
+            // Close the gap before LISTEN (including after reconnection).
+            ready.notify_one();
+            while let Ok(Some(message)) = listener.try_recv().await {
+                if message.payload() == control.schema {
+                    ready.notify_one();
+                }
+            }
+        }
+        sleep(retry).await;
+    }
 }
 
 fn stopped(stop: &watch::Receiver<bool>) -> bool {

@@ -1080,6 +1080,16 @@ impl MemoryStore {
             op.state = OperationState::Sent;
             op.send_generation = Some(c.generation);
             op.send_count = op.send_count.checked_add(1).ok_or(Error::Conflict)?;
+            if op.request.kind.uses_send_slot() && !s.slots.contains_key(id) {
+                let slot = SlotRequest {
+                    key: id.to_owned(),
+                    tenant: c.run.tenant.clone(),
+                    run: c.run.id.clone(),
+                    kind: op.request.kind,
+                    provider_quota_group: op.request.provider_quota_group.clone(),
+                };
+                acquire(s, &self.capacity, slot)?;
+            }
             Ok(())
         })
     }
@@ -1153,6 +1163,9 @@ impl OperationStore for MemoryStore {
             ) || op.unsettled_result.is_none()
             {
                 op.unsettled_result = Some(result);
+            }
+            if op.request.kind.uses_send_slot() {
+                s.slots.remove(id);
             }
             Ok(())
         })
@@ -1421,7 +1434,7 @@ impl OperationStore for MemoryStore {
             {
                 return Err(Error::Conflict);
             }
-            if old.result.as_ref() == Some(&result) {
+            if old.state != OperationState::Sent && old.result.as_ref() == Some(&result) {
                 return Ok(
                     if old.unknown_usage
                         && matches!(
@@ -1495,7 +1508,7 @@ impl OperationStore for MemoryStore {
             op.settled = amount.is_some();
             op.unknown_usage = unknown;
             op.finished_at = Some(now);
-            if amount.is_some() {
+            if amount.is_some() || old.request.kind.uses_send_slot() {
                 s.slots.remove(id);
             }
             if !old.superseded_by_outcome_retry {

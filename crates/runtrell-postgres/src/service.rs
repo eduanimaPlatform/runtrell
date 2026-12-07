@@ -13,8 +13,28 @@ const UNFINISHED: &str = "(NOT (r.state ? 'Terminal') OR r.stop IN ('\"Pending\"
 
 const ELIGIBLE: &str = "(r.lease_until IS NULL OR r.lease_until <= $1::text::numeric)
     AND (r.cancel IS NOT NULL OR r.state->>'Waiting' IS DISTINCT FROM $2)";
-const READY: &str = "(s.ready_at <= $1::text::numeric
-    OR (r.cancel IS NOT NULL AND (s.yield_revision IS NULL OR r.revision > s.yield_revision)))";
+pub(crate) const SERVICE_READY_CHANNEL: &str = "runtrell_service_ready";
+
+// Count both physical holders and leased retries that have not yet attempted
+// acquisition. The latter prevent one release from re-driving an entire lane.
+// Configured limits also account for scopes whose slot rows are seeded lazily.
+fn readiness(schema: &str) -> String {
+    format!(
+        "(CASE WHEN s.capacity_scopes IS NULL THEN s.ready_at <= $1::text::numeric
+         ELSE (COALESCE((r.spec->>'deadline')::numeric <= $1::text::numeric, false) OR NOT EXISTS (
+           SELECT 1 FROM jsonb_each_text(s.capacity_scopes) AS required(scope, capacity)
+           WHERE required.capacity::bigint <=
+             (SELECT count(*) FROM {schema}.capacity_slots slot
+                WHERE slot.scope=required.scope AND slot.holder IS NOT NULL)
+             + (SELECT count(*) FROM {schema}.service_runs retry
+                  JOIN {schema}.runs owned ON (owned.tenant,owned.id)=(retry.tenant,retry.run_id)
+                  WHERE retry.capacity_scopes ? required.scope
+                    AND owned.lease_until > $1::text::numeric
+                    AND (retry.tenant,retry.run_id)<>(s.tenant,s.run_id))
+         )) END
+         OR (r.cancel IS NOT NULL AND (s.yield_revision IS NULL OR r.revision > s.yield_revision)))"
+    )
+}
 
 impl PgStore {
     /// Register a service Run in the host admission transaction, alongside its
@@ -66,6 +86,7 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| storage("service admission", e))?;
+        self.notify_service_ready(&mut tx).await?;
         tx.commit()
             .await
             .map_err(|e| storage("service admission", e))?;
@@ -93,6 +114,80 @@ impl PgStore {
         .execute(&mut **tx)
         .await
         .map_err(|e| storage("service child", e))?;
+        self.notify_service_ready(tx).await
+    }
+
+    pub(crate) async fn notify_service_ready(&self, conn: &mut PgConnection) -> Result<()> {
+        sqlx::query("SELECT pg_notify($1,$2)")
+            .bind(SERVICE_READY_CHANNEL)
+            .bind(&self.schema)
+            .execute(conn)
+            .await
+            .map_err(|e| storage("service wake", e))?;
+        Ok(())
+    }
+
+    /// Retain the required scopes if capacity rolled back an operation intent.
+    /// The new transaction rechecks ownership before recording a wait so a
+    /// stale handler cannot park a successor's claim.
+    pub(crate) async fn remember_capacity_wait(
+        &self,
+        claim: &Claim,
+        kind: OperationKind,
+        provider_quota_group: Option<&str>,
+        now: u64,
+    ) -> Result<()> {
+        let mut tx = self.execution_write().await?;
+        let current: Option<bool> = sqlx::query_scalar(&format!(
+            "SELECT true FROM {0}.runs r JOIN {0}.service_runs s
+             ON (r.tenant,r.id)=(s.tenant,s.run_id)
+             WHERE r.tenant=$1 AND r.id=$2 AND r.owner_worker=$3
+               AND r.owner_generation=$4::text::numeric AND r.lease_until>$5::text::numeric
+             FOR UPDATE OF r",
+            self.schema,
+        ))
+        .bind(&claim.run.tenant)
+        .bind(&claim.run.id)
+        .bind(&claim.worker)
+        .bind(claim.generation.to_string())
+        .bind(now.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| storage("service capacity fence", e))?;
+        if current.is_some() {
+            let scopes = self
+                .slot_scopes(kind, &claim.run.tenant, &claim.run.id, provider_quota_group)
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            sqlx::query(&format!(
+                "UPDATE {}.service_runs SET capacity_scopes=$3 WHERE tenant=$1 AND run_id=$2",
+                self.schema,
+            ))
+            .bind(&claim.run.tenant)
+            .bind(&claim.run.id)
+            .bind(json!(scopes))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| storage("service capacity wait", e))?;
+        }
+        self.commit(tx).await
+    }
+
+    pub(crate) async fn clear_capacity_wait(
+        &self,
+        conn: &mut PgConnection,
+        run: &RunHandle,
+    ) -> Result<()> {
+        sqlx::query(&format!(
+            "UPDATE {}.service_runs SET capacity_scopes=NULL
+             WHERE tenant=$1 AND run_id=$2 AND capacity_scopes IS NOT NULL",
+            self.schema,
+        ))
+        .bind(&run.tenant)
+        .bind(&run.id)
+        .execute(conn)
+        .await
+        .map_err(|e| storage("service capacity acquired", e))?;
         Ok(())
     }
 
@@ -125,6 +220,7 @@ impl PgStore {
                 .map_err(|e| storage("service dispatch", e))?;
             return Ok(None);
         }
+        let ready = readiness(&self.schema);
         let candidates: Vec<(String, String)> = sqlx::query_as(&format!(
             "WITH lanes AS (
                 SELECT tenant, source, max(last_claim) AS last_source,
@@ -141,7 +237,7 @@ impl PgStore {
              SELECT r.tenant,r.id FROM {0}.service_runs s
              JOIN {0}.runs r ON (r.tenant,r.id)=(s.tenant,s.run_id)
              JOIN lanes l ON (l.tenant,l.source)=(s.tenant,s.source)
-             WHERE {READY}
+             WHERE {ready}
                AND {ELIGIBLE}
                AND ({UNFINISHED} OR EXISTS (
                     SELECT 1 FROM active WHERE tenant=s.tenant AND run_id=s.run_id
@@ -177,7 +273,7 @@ impl PgStore {
             let locked: Option<bool> = sqlx::query_scalar(&format!(
                 "SELECT r.owner IS NOT NULL FROM {0}.runs r
                  JOIN {0}.service_runs s ON (r.tenant,r.id)=(s.tenant,s.run_id)
-                 WHERE r.tenant=$3 AND r.id=$4 AND {READY} AND {ELIGIBLE}
+                 WHERE r.tenant=$3 AND r.id=$4 AND {ready} AND {ELIGIBLE}
                  AND ({UNFINISHED} OR EXISTS (
                     SELECT 1 FROM {0}.slots occupied
                     WHERE occupied.tenant=r.tenant AND occupied.run=r.id AND occupied.kind='\"Run\"'
@@ -252,24 +348,31 @@ impl PgStore {
         now: u64,
     ) -> Result<()> {
         let mut tx = self.execution_write().await?;
-        let revision = self.tx_in(&mut tx, Scope::Run(&claim.run, Mode::Claim), |s| {
+        let (revision, capacity_wait) = self.tx_in(&mut tx, Scope::Run(&claim.run, Mode::Claim), |s| {
             fence(s, claim, now, false)?;
             let run = get_mut(s, &claim.run)?;
             run.owner = None;
+            let capacity_wait = matches!(&run.state, RunState::Waiting(wait) if wait == "capacity")
+                || reason == "capacity" && matches!(run.state, RunState::Running);
             if !matches!(run.state, RunState::Terminal(_))
                 && !matches!(&run.state, RunState::Waiting(wait) if wait == OPERATOR_ACTION_WAIT)
             {
+                let reason = if capacity_wait { "capacity" } else { reason };
                 run.state = RunState::Waiting(reason.into());
             }
             run.revision += 1;
             let revision = run.revision;
             s.slots
                 .remove(&format!("active:{}:{}", claim.run.tenant, claim.run.id));
-            Ok(revision)
+            Ok((revision, capacity_wait))
         })
         .await?;
         let updated = sqlx::query(&format!(
-            "UPDATE {}.service_runs SET ready_at=$3::text::numeric, yield_revision=$4::text::numeric
+            "UPDATE {}.service_runs
+             SET ready_at=CASE WHEN $5 AND capacity_scopes IS NOT NULL
+                        THEN $6::text::numeric ELSE $3::text::numeric END,
+                 yield_revision=$4::text::numeric,
+                 capacity_scopes=CASE WHEN $5 THEN capacity_scopes ELSE NULL END
              WHERE tenant=$1 AND run_id=$2",
             self.schema
         ))
@@ -277,11 +380,17 @@ impl PgStore {
         .bind(&claim.run.id)
         .bind(ready_at.to_string())
         .bind(revision.to_string())
+        .bind(capacity_wait)
+        .bind(now.to_string())
         .execute(&mut *tx)
         .await
         .map_err(|e| storage("service handoff", e))?;
         if updated.rows_affected() != 1 {
             return Err(Error::NotFound);
+        }
+        if capacity_wait {
+            // The blocking permit may have been released before handoff.
+            self.notify_service_ready(&mut tx).await?;
         }
         self.commit(tx).await
     }
@@ -309,12 +418,13 @@ pub struct ServiceMetrics {
 
 impl PgStore {
     pub async fn service_metrics(&self, now: u64) -> Result<ServiceMetrics> {
+        let ready = readiness(&self.schema);
         let row = sqlx::query(&format!(
             "WITH work AS (
                SELECT r.stop,r.cleanup,r.settlement,s.ready_at,
                       COALESCE(r.lease_until > $1::text::numeric, false) AS active,
                       r.cancel IS NULL AND COALESCE(r.state->>'Waiting' = $2,false) AS operator,
-                      {READY} AS ready
+                      {ready} AS ready
                  FROM {0}.service_runs s JOIN {0}.runs r ON (r.tenant,r.id)=(s.tenant,s.run_id)
                 WHERE {UNFINISHED}
              )

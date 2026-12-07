@@ -409,10 +409,13 @@ fn assert_receipt(case: OutcomeCase, wire: Wire, receipt: &ExternalResult) {
     }
 }
 
+fn wire_scope(wire: Wire, kind: OperationKind) -> String {
+    format!("fixture-{wire:?}-{kind:?}").to_ascii_lowercase()
+}
+
 async fn contract<S: ControlStore>(store: Arc<S>, wire: Wire, kind: OperationKind) {
-    // Parallel wires exercise independent callers. Share the store, but avoid
-    // racing to provision the same tenant's capacity rows.
-    let tenant = format!("fixture-{wire:?}-{kind:?}").to_ascii_lowercase();
+    // Parallel wires exercise independent credentials and tenants in one store.
+    let tenant = wire_scope(wire, kind);
     for &case in OUTCOME_CASES {
         let mut spy = None;
         let (endpoint, server) = match case {
@@ -512,6 +515,7 @@ async fn contract<S: ControlStore>(store: Arc<S>, wire: Wire, kind: OperationKin
             input.clone(),
             Amount::new(20, 20),
         );
+        dispatch.provider_quota_group = Some(tenant.clone());
         dispatch.timeout = matches!(case, OutcomeCase::DeadlineBeforePoll).then_some(0);
         if wire.image() {
             dispatch.account_binding = "images".into();
@@ -556,6 +560,21 @@ async fn contract<S: ControlStore>(store: Arc<S>, wire: Wire, kind: OperationKin
                 _ => Amount::default(),
             }
         );
+        if matches!(
+            case,
+            OutcomeCase::Disconnect | OutcomeCase::FailureWithoutUsage
+        ) {
+            assert!(unknown);
+            let probe = SlotRequest {
+                key: format!("{tenant}-probe"),
+                tenant: format!("{tenant}-other-tenant"),
+                run: run.id.clone(),
+                kind,
+                provider_quota_group: Some(tenant.clone()),
+            };
+            store.acquire(probe.clone()).await.unwrap();
+            store.release_slot(&probe.key).await.unwrap();
+        }
         let issue = match case {
             case if wire.unproven_rejection_usage(case) => Some(UsageIssue::Missing),
             OutcomeCase::FailureWithPartialUsage => Some(UsageIssue::Incomplete),
@@ -664,16 +683,21 @@ async fn all_wires<S: ControlStore>(store: Arc<S>) {
 
 fn matrix_capacity() -> Capacity {
     let mut capacity = Capacity::default();
-    // Earlier rows intentionally retain reservations and their operation slots.
+    // Earlier rows intentionally retain their Run leases and unknown reservations.
     for limits in [&mut capacity.global, &mut capacity.tenant] {
-        for kind in [
-            OperationKind::Run,
-            OperationKind::Model,
-            OperationKind::Tool,
-            OperationKind::Compaction,
-        ] {
-            limits.insert(kind, OUTCOME_CASES.len() * 8);
-        }
+        limits.insert(OperationKind::Run, OUTCOME_CASES.len() * 8);
+    }
+    for (wire, kind) in [
+        (Wire::Responses, OperationKind::Model),
+        (Wire::Responses, OperationKind::Compaction),
+        (Wire::Images, OperationKind::Tool),
+        (Wire::ImageEdit, OperationKind::Tool),
+        (Wire::Chat, OperationKind::Model),
+        (Wire::GenerateContent, OperationKind::Model),
+        (Wire::GenerateImages, OperationKind::Tool),
+        (Wire::GenerateImageEdit, OperationKind::Tool),
+    ] {
+        capacity.provider_quota.insert(wire_scope(wire, kind), 1);
     }
     capacity
 }

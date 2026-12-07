@@ -126,7 +126,7 @@ const SCHEMA_TABLES: [&str; 17] = [
     "executions",
     "service_runs",
 ];
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 impl PgStore {
     fn new(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
@@ -140,6 +140,19 @@ impl PgStore {
         {
             return Err(Error::Invalid("schema identifier".into()));
         }
+        let mut permit_limits = capacity
+            .global
+            .values()
+            .chain(capacity.tenant.values())
+            .chain(capacity.run.values())
+            .chain(capacity.provider_quota.values())
+            .copied()
+            .chain([capacity.queue, capacity.tenant_queue]);
+        if permit_limits.any(|limit| i64::try_from(limit).is_err()) {
+            return Err(Error::Invalid(
+                "PostgreSQL capacity permit count exceeds bigint".into(),
+            ));
+        }
         Ok(Self {
             pool,
             schema: format!("\"{schema}\""),
@@ -149,10 +162,12 @@ impl PgStore {
     }
 
     /// Explicitly creates or completes the host-owned schema: runs the migration
-    /// DDL, writes `schema_config` and seeds the global capacity permits. Idempotent;
-    /// a repeat call with a different `Capacity` returns `Conflict`. Run it once at
-    /// deployment with a role that may create and alter the schema. Processes that
-    /// only operate on an existing runtime use [`PgStore::connect`] instead.
+    /// DDL, writes `schema_config` and seeds shared capacity permits. Use a role
+    /// that may create and alter the schema. To change capacity, stop processes
+    /// using the old configuration, call this method, then attach with the new
+    /// settings. Existing holders count toward the new limits until released.
+    /// Processes that only attach use [`PgStore::connect`].
+    /// Permit-backed limits must fit a PostgreSQL `bigint`.
     pub async fn initialize(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
         let store = Self::new(pool, schema, capacity)?;
         let mut tx = store
@@ -236,6 +251,13 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| storage("PgStore::initialize", e))?;
+        sqlx::raw_sql(
+            &include_str!("../migrations/0007_capacity_wait.sql")
+                .replace("{{schema}}", &store.schema),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| storage("PgStore::initialize", e))?;
         let config = capacity_value(&store.capacity);
         sqlx::query(&format!("INSERT INTO {}.schema_config(singleton,version,capacity) VALUES(true,{SCHEMA_VERSION},$1) ON CONFLICT DO NOTHING", store.schema))
             .bind(&config).execute(&mut *tx).await.map_err(|e| storage("PgStore::initialize", e))?;
@@ -250,7 +272,24 @@ impl PgStore {
             return Err(Error::Unsupported("postgres schema".into()));
         }
         if saved != config {
-            return Err(Error::Conflict);
+            sqlx::query(&format!(
+                "UPDATE {}.schema_config SET capacity=$1 WHERE singleton",
+                store.schema
+            ))
+            .bind(&config)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| storage("PgStore::initialize", e))?;
+            // Parked waits recorded the previous limits. Let them retry once
+            // and record the new limits if they still encounter backpressure.
+            sqlx::query(&format!(
+                "UPDATE {}.service_runs SET capacity_scopes=NULL, ready_at=0
+                 WHERE capacity_scopes IS NOT NULL",
+                store.schema
+            ))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| storage("PgStore::initialize", e))?;
         }
         store.initialize_capacity(&mut tx).await?;
         tx.commit()
@@ -273,7 +312,8 @@ impl PgStore {
     /// Errors: `NotFound` when the schema, a table or the config row is missing;
     /// `PermissionDenied` when the role lacks the privileges above;
     /// `Unsupported("postgres schema")` for another schema version; `Conflict`
-    /// when `capacity` differs from the stored configuration.
+    /// when `capacity` differs from the stored configuration; `Invalid` for an
+    /// invalid schema name or a permit-backed limit that exceeds `bigint`.
     pub async fn connect(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
         let store = Self::new(pool, schema, capacity)?;
         let mut tx = store
@@ -328,6 +368,17 @@ impl PgStore {
         .await
         .map_err(|e| storage("PgStore::connect", e))?;
         if !has_erasure {
+            return Err(Error::NotFound);
+        }
+        let has_capacity_scopes: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) \
+             AND attname = 'capacity_scopes' AND NOT attisdropped)",
+        )
+        .bind(format!("{}.service_runs", store.schema))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| storage("PgStore::connect", e))?;
+        if !has_capacity_scopes {
             return Err(Error::NotFound);
         }
         if saved != capacity_value(&store.capacity) {

@@ -10,6 +10,10 @@ use runtrell_testkit::settlement_contracts;
 use std::sync::Arc;
 
 async fn two_stores() -> (Arc<PgStore>, Arc<PgStore>) {
+    stores_with_capacity(Capacity::default()).await
+}
+
+async fn stores_with_capacity(capacity: Capacity) -> (Arc<PgStore>, Arc<PgStore>) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
     let schema = format!("settlement_{}", uuid::Uuid::new_v4().simple());
     let first = runtrell_postgres::pool_options()
@@ -18,7 +22,7 @@ async fn two_stores() -> (Arc<PgStore>, Arc<PgStore>) {
         .await
         .unwrap();
     let store = Arc::new(
-        PgStore::initialize(first, &schema, Capacity::default())
+        PgStore::initialize(first, &schema, capacity.clone())
             .await
             .unwrap(),
     );
@@ -28,7 +32,7 @@ async fn two_stores() -> (Arc<PgStore>, Arc<PgStore>) {
         .await
         .unwrap();
     let restarted = Arc::new(
-        PgStore::initialize(second, &schema, Capacity::default())
+        PgStore::initialize(second, &schema, capacity)
             .await
             .unwrap(),
     );
@@ -166,5 +170,149 @@ fn dependent_resource_extension_across_pools() {
     support::block_on(async {
         let (first, second) = two_stores().await;
         settlement_contracts::dependent_resource_extension(first, second).await;
+    });
+}
+
+#[test]
+fn completed_sends_release_shared_capacity_before_budget_settlement() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(async {
+        let mut capacity = Capacity::default();
+        capacity.provider_quota.insert("shared".into(), 1);
+        let (first, second) = stores_with_capacity(capacity).await;
+        let reserve = Amount::new(20, 30);
+        let claim = |tenant: &'static str, case| {
+            let store = first.clone();
+            async move {
+                let account = store.create_account(tenant, reserve, None).await.unwrap();
+                let run = store
+                    .start(RunSpec::new(
+                        tenant,
+                        &format!("request-{case}"),
+                        account.clone(),
+                        "answer",
+                    ))
+                    .await
+                    .unwrap();
+                let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+                (claim, account)
+            }
+        };
+        let request = || {
+            let mut req = DispatchRequest::new(
+                "model:0",
+                OperationKind::Model,
+                "fake",
+                serde_json::Value::Null,
+                reserve,
+            );
+            req.provider_quota_group = Some("shared".into());
+            req.scope = Some("fake-proof".into());
+            req.recovery_until = Some(50);
+            req
+        };
+        let diagnostic = |phase, send_certainty, http_status| ProviderDiagnostic {
+            phase,
+            send_certainty,
+            http_status,
+            provider_type: None,
+            provider_code: None,
+            provider_param: None,
+            request_id: None,
+        };
+        let failure = |usage| ExternalResult::Failed {
+            physical_evidence: None,
+            code: "PROVIDER_HTTP_500".into(),
+            usage,
+            retry_after: None,
+            repair_hint: None,
+            provider_diagnostic: Some(diagnostic(
+                ProviderFailurePhase::HttpError,
+                ProviderSendCertainty::Sent,
+                Some(500),
+            )),
+        };
+        let applied = || ExternalResult::Applied {
+            physical_evidence: None,
+            output: serde_json::Value::Null,
+            usage: Usage::measured(2, 1, 4),
+            external_id: None,
+        };
+        for (case, outcome) in [
+            failure(Usage::default()),
+            ExternalResult::ambiguous(
+                AmbiguityEvidence::Provider(diagnostic(
+                    ProviderFailurePhase::Send,
+                    ProviderSendCertainty::Unknown,
+                    None,
+                )),
+                AmbiguityReason::TransportAfterPossibleWrite,
+            ),
+            ExternalResult::ambiguous(
+                AmbiguityEvidence::InvocationStarted,
+                AmbiguityReason::InvocationInterrupted,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (a, account) = claim("tenant-a", case).await;
+            let (b, _) = claim("tenant-b", case).await;
+            let op = first.begin(&a, request(), 1).await.unwrap();
+            first.mark_sent(&a, &op.id, 2).await.unwrap();
+            assert_eq!(
+                second.begin(&b, request(), 2).await,
+                Err(Error::Backpressure)
+            );
+            let is_failed = matches!(&outcome, ExternalResult::Failed { .. });
+            assert_eq!(
+                first.record(&a, &op.id, outcome.clone(), 3).await,
+                if is_failed {
+                    Err(Error::UsageUnknown)
+                } else {
+                    Ok(())
+                }
+            );
+            let record = second.operation(&a.run, "model:0").await.unwrap().unwrap();
+            assert!(record.unknown_usage && !record.settled);
+            let budget = second.account(&account).await.unwrap();
+            assert_eq!(budget.reserved, reserve);
+            assert_eq!(budget.unknown, 1);
+            assert_eq!(budget.used, Amount::new(0, 0));
+
+            let next = second.begin(&b, request(), 3).await.unwrap();
+            second.mark_sent(&b, &next.id, 4).await.unwrap();
+            if is_failed {
+                first
+                    .record(&a, &op.id, failure(Usage::measured(2, 1, 4)), 5)
+                    .await
+                    .unwrap();
+            } else {
+                first
+                    .proven_unsent(&a, &op.id, "fake-proof", 5)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    first.mark_sent(&a, &op.id, 5).await,
+                    Err(Error::Backpressure)
+                );
+            }
+            second
+                .observe_result(&b, &next.id, applied(), 6)
+                .await
+                .unwrap();
+            assert_eq!(second.slot_count(OperationKind::Model).await.unwrap(), 0);
+            second.record(&b, &next.id, applied(), 6).await.unwrap();
+            if !is_failed {
+                first.mark_sent(&a, &op.id, 7).await.unwrap();
+                assert_eq!(second.slot_count(OperationKind::Model).await.unwrap(), 1);
+                // A new physical send can produce the same ambiguity as the original.
+                first.record(&a, &op.id, outcome, 8).await.unwrap();
+                assert_eq!(second.slot_count(OperationKind::Model).await.unwrap(), 0);
+                assert_eq!(second.account(&account).await.unwrap().reserved, reserve);
+                first.record(&a, &op.id, applied(), 9).await.unwrap();
+            }
+            assert_eq!(second.slot_count(OperationKind::Model).await.unwrap(), 0);
+        }
     });
 }

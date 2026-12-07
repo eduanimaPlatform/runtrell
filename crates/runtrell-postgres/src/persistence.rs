@@ -16,6 +16,7 @@ pub(crate) enum Mode {
     Tree,
     Close,
 }
+#[derive(Clone, Copy)]
 pub(crate) enum Scope<'a> {
     Run(&'a RunHandle, Mode),
     Start(&'a RunSpec),
@@ -116,6 +117,16 @@ impl PgStore {
                 charge.check_included(included)?;
             }
             self.save(&mut tx, &before, &state).await?;
+            match scope {
+                Scope::Begin(run, _) => self.clear_capacity_wait(&mut tx, run).await?,
+                Scope::Attempt(run, id, _)
+                    if !before.slots.contains_key(id) && state.slots.contains_key(id) =>
+                {
+                    // Send acquisition transferred its retry credit to the new permit.
+                    self.clear_capacity_wait(&mut tx, run).await?;
+                }
+                _ => {}
+            }
             if self.fail_next.swap(false, Ordering::SeqCst) {
                 sqlx::query("SELECT 1/0").execute(&mut *tx).await.map_err(|e| storage("PgStore::tx_in", e))?;
             }
@@ -591,7 +602,9 @@ impl PgStore {
                             s.operations.insert(op.id.clone(), op);
                         }
                     }
-                    if matches!(mode, Mode::Claim | Mode::Work | Mode::Phase) {
+                    if selected_slot.is_some()
+                        || matches!(mode, Mode::Claim | Mode::Work | Mode::Phase)
+                    {
                         if let Some(k) = &selected_slot {
                             for v in self.rows(conn, "slots", "key=$1", &[k], false).await? {
                                 add_slot(&mut s, v)?;
@@ -686,6 +699,14 @@ impl PgStore {
                 value["request_spec"] = json!(s.requests.get(k).ok_or(Error::Storage)?);
                 value["service_root"] = json!(s.service_roots.contains(k));
                 self.put(conn,"runs","handle,spec,request_spec,service_root,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,delivery,output,receipt,completion,phase","tenant,id",value).await?;
+                if matches!(r.state, RunState::Terminal(_))
+                    && !before
+                        .runs
+                        .get(k)
+                        .is_some_and(|run| matches!(run.state, RunState::Terminal(_)))
+                {
+                    self.clear_capacity_wait(conn, &r.handle).await?;
+                }
                 if r.transcript_purged()
                     && !before.runs.get(k).is_some_and(RunRecord::transcript_purged)
                 {
@@ -800,14 +821,45 @@ impl PgStore {
     ) -> Result<()> {
         for (scope, limit) in scopes {
             self.seed_permits(conn, &scope, limit).await?;
-            let mut ordinal: Option<i64> = sqlx::query_scalar(&format!("SELECT ordinal FROM {}.capacity_slots WHERE scope=$1 AND holder IS NULL ORDER BY ordinal FOR UPDATE SKIP LOCKED LIMIT 1",self.schema))
-                .bind(&scope).fetch_optional(&mut *conn).await.map_err(|e| storage("PgStore::permits", e))?;
+            let limit = i64::try_from(limit).map_err(|e| storage("PgStore::permits", e))?;
+            let has_surplus_holders: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS (SELECT 1 FROM {}.capacity_slots
+                 WHERE scope=$1 AND ordinal>$2 AND holder IS NOT NULL)",
+                self.schema
+            ))
+            .bind(&scope)
+            .bind(limit)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| storage("PgStore::permits", e))?;
+            if has_surplus_holders {
+                // While high ordinals drain, serialize the count and acquisition
+                // for this scope. Once they are gone, bounded row locks suffice.
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+                    .bind(format!("{}:capacity:{scope}", self.schema))
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| storage("PgStore::permits", e))?;
+                let held: i64 = sqlx::query_scalar(&format!(
+                    "SELECT count(*) FROM {}.capacity_slots WHERE scope=$1 AND holder IS NOT NULL",
+                    self.schema
+                ))
+                .bind(&scope)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|e| storage("PgStore::permits", e))?;
+                if held >= limit {
+                    return Err(Error::Backpressure);
+                }
+            }
+            let mut ordinal: Option<i64> = sqlx::query_scalar(&format!("SELECT ordinal FROM {}.capacity_slots WHERE scope=$1 AND ordinal<=$2 AND holder IS NULL ORDER BY ordinal FOR UPDATE SKIP LOCKED LIMIT 1",self.schema))
+                .bind(&scope).bind(limit).fetch_optional(&mut *conn).await.map_err(|e| storage("PgStore::permits", e))?;
             if ordinal.is_none() {
                 // A skipped free row is contention, not proof of exhaustion.
                 // PostgreSQL rechecks holder after waiting for a concurrent
                 // updater; lock_timeout bounds the wait and maps to TransientStorage.
-                ordinal = sqlx::query_scalar(&format!("SELECT ordinal FROM {}.capacity_slots WHERE scope=$1 AND holder IS NULL ORDER BY ordinal FOR UPDATE LIMIT 1",self.schema))
-                    .bind(&scope).fetch_optional(&mut *conn).await.map_err(|e| storage("PgStore::permits", e))?;
+                ordinal = sqlx::query_scalar(&format!("SELECT ordinal FROM {}.capacity_slots WHERE scope=$1 AND ordinal<=$2 AND holder IS NULL ORDER BY ordinal FOR UPDATE LIMIT 1",self.schema))
+                    .bind(&scope).bind(limit).fetch_optional(&mut *conn).await.map_err(|e| storage("PgStore::permits", e))?;
             }
             let ordinal = ordinal.ok_or(Error::Backpressure)?;
             sqlx::query(&format!(
@@ -827,14 +879,17 @@ impl PgStore {
         // Stable ordering also covers release of multiple permit scopes.
         sqlx::query(&format!("SELECT ordinal FROM {}.capacity_slots WHERE holder=$1 ORDER BY scope,ordinal FOR UPDATE",self.schema))
             .bind(holder).fetch_all(&mut *conn).await.map_err(|e| storage("PgStore::free", e))?;
-        sqlx::query(&format!(
+        let freed = sqlx::query(&format!(
             "UPDATE {}.capacity_slots SET holder=NULL WHERE holder=$1",
             self.schema
         ))
         .bind(holder)
-        .execute(conn)
+        .execute(&mut *conn)
         .await
         .map_err(|e| storage("PgStore::free", e))?;
+        if freed.rows_affected() > 0 && holder.starts_with("slot:") {
+            self.notify_service_ready(conn).await?;
+        }
         Ok(())
     }
     async fn insert_slot(&self, conn: &mut PgConnection, v: &SlotRequest) -> Result<()> {
@@ -864,28 +919,38 @@ impl PgStore {
                 Err(Error::Conflict)
             };
         }
+        let scopes = self.slot_scopes(v.kind, &v.tenant, &v.run, v.provider_quota_group.as_deref());
+        self.permits(conn, &format!("slot:{}", v.key), scopes).await
+    }
+
+    pub(crate) fn slot_scopes(
+        &self,
+        kind: OperationKind,
+        tenant: &str,
+        run: &str,
+        provider_quota_group: Option<&str>,
+    ) -> Vec<(String, usize)> {
         let mut scopes = vec![
             (
-                format!("g:{:?}", v.kind),
-                *self.capacity.global.get(&v.kind).unwrap_or(&0),
+                format!("g:{kind:?}"),
+                *self.capacity.global.get(&kind).unwrap_or(&0),
             ),
             (
-                format!("t:{}:{:?}", json!(v.tenant), v.kind),
-                *self.capacity.tenant.get(&v.kind).unwrap_or(&0),
+                format!("t:{}:{kind:?}", json!(tenant)),
+                *self.capacity.tenant.get(&kind).unwrap_or(&0),
             ),
             (
-                format!("r:{}:{:?}", json!([v.tenant, v.run]), v.kind),
-                *self.capacity.run.get(&v.kind).unwrap_or(&0),
+                format!("r:{}:{kind:?}", json!([tenant, run])),
+                *self.capacity.run.get(&kind).unwrap_or(&0),
             ),
         ];
-        if let Some(group) = &v.provider_quota_group {
-            let limit = *self.capacity.provider_quota.get(group).unwrap_or(&0);
-            if limit == 0 {
-                return Err(Error::Backpressure);
-            }
-            scopes.push((provider_quota_scope(group), limit));
+        if let Some(group) = provider_quota_group {
+            scopes.push((
+                provider_quota_scope(group),
+                *self.capacity.provider_quota.get(group).unwrap_or(&0),
+            ));
         }
-        self.permits(conn, &format!("slot:{}", v.key), scopes).await
+        scopes
     }
     async fn insert_queue(&self, conn: &mut PgConnection, e: &QueueEntry) -> Result<()> {
         sqlx::query(&format!(

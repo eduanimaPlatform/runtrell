@@ -71,9 +71,8 @@ Provider diagnostic. Its retry marker is a nonnegative millisecond delay; `0`
 means no `Retry-After` was supplied, so the driver applies bounded exponential
 backoff and jitter. With a header, the driver waits at least its full delay.
 The driver creates a fresh attempt and reservation after the wait; it never
-settles an unknown previous attempt at zero. A failed attempt's unknown cost
-and operation slot remain held and count against the ancestor budgets and
-capacity. Retry needs the host's `continue_with_unknown` policy and available
+settles an unknown previous attempt at zero. A failed attempt's unknown cost stays reserved against the ancestor budgets.
+Recording the completed send releases its concurrency permits. Retry needs the host's `continue_with_unknown` policy and available
 budget/capacity; otherwise it stops without sending. Attempts and total elapsed
 time, including in-flight retry sends, remain bounded across worker restarts, as do the original Run deadline and
 shared account. A header longer than the remaining time is not shortened to

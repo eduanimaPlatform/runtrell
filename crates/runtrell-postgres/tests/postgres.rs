@@ -544,7 +544,7 @@ async fn different_tokio_runtimes_share_one_durable_reservation_authority() {
 }
 
 #[tokio::test]
-async fn invalid_schema_and_capacity_disagreement_are_rejected() {
+async fn invalid_schema_and_mismatched_connect_capacity_are_rejected() {
     let _outcomes = runtrell::test_outcomes::guard();
     let (pool, schema, _, _, _) = setup().await;
     for name in [
@@ -563,9 +563,17 @@ async fn invalid_schema_and_capacity_disagreement_are_rejected() {
     let mut cap = Capacity::default();
     cap.queue += 1;
     assert!(matches!(
-        PgStore::initialize(pool, &schema, cap).await,
+        PgStore::connect(pool.clone(), &schema, cap.clone()).await,
         Err(Error::Conflict)
     ));
+    PgStore::initialize(pool.clone(), &schema, cap.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        PgStore::connect(pool.clone(), &schema, Capacity::default()).await,
+        Err(Error::Conflict)
+    ));
+    PgStore::connect(pool, &schema, cap).await.unwrap();
 }
 
 fn runtime(

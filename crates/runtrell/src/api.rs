@@ -877,6 +877,15 @@ pub enum OperationKind {
     Retry,
     Sandbox,
 }
+impl OperationKind {
+    #[doc(hidden)]
+    pub fn uses_send_slot(self) -> bool {
+        matches!(
+            self,
+            Self::Model | Self::Tool | Self::Compaction | Self::Retry
+        )
+    }
+}
 /// Opaque adapter proof, pinned atomically with the operation intent and reservation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryProof {
@@ -2281,6 +2290,7 @@ pub trait OperationStore: Send + Sync {
     }
     /// Persist a final adapter result under the current claim without settling.
     /// A complete saved result is immutable and can be recovered by a successor.
+    /// The result releases the send slot for models, compaction, tools, and retries.
     /// Incomplete evidence retains reservations; stale observations never authorize
     /// settlement. After settlement, result is canonical and temporary copies clear.
     fn observe_result(
@@ -2347,6 +2357,7 @@ pub trait OperationStore: Send + Sync {
         async { Err(Error::Unsupported("approved operation dispatch".into())) }
     }
     /// Every send, including a proven-not-sent replay, requires a fresh fence.
+    /// A replay acquires a send slot again if result recording released it.
     /// A resource extension may only be sent before the previous lease expires.
     fn mark_sent(
         &self,
@@ -2420,19 +2431,32 @@ pub struct QueueEntry {
     /// entry with `QueueTimeout`. A Run without a deadline waits `CAPACITY_WAIT_MS`.
     pub deadline: u64,
 }
+/// Store-wide admission and operation concurrency configuration.
+///
+/// The default limit in each operation map is Run 16, Model 8, Tool 8,
+/// Sandbox 2, ChildRun 4, Retry 8, and Compaction 2. Raising concurrency
+/// requires headroom in every applicable scope. An absent operation kind or
+/// a zero limit in any applicable scope disables admission into that scope.
 #[derive(Clone, Debug)]
 pub struct Capacity {
-    /// Store-wide concurrency for host-assigned provider quota groups.
+    /// Concurrency for host-assigned provider quota groups (empty by default).
     /// An unconfigured group has zero capacity.
     pub provider_quota: BTreeMap<String, usize>,
+    /// Store-wide concurrency by operation kind.
     pub global: BTreeMap<OperationKind, usize>,
+    /// Concurrency per tenant by operation kind.
     pub tenant: BTreeMap<OperationKind, usize>,
+    /// Concurrency per Run by operation kind.
     pub run: BTreeMap<OperationKind, usize>,
+    /// Store-wide queue capacity (default 64). Execution-service admission
+    /// counts all unfinished service Runs against this bound.
     pub queue: usize,
+    /// Per-tenant queue capacity (default 16). Execution-service admission
+    /// counts all unfinished service Runs for the tenant against this bound.
     pub tenant_queue: usize,
-    /// Concurrent execution-service Runs per tenant and authenticated source.
+    /// Concurrent execution-service Runs per tenant and authenticated source (default 8).
     pub service_source_runs: usize,
-    /// Concurrent execution-service Runs per tenant and authenticated principal.
+    /// Concurrent execution-service Runs per tenant and authenticated principal (default 8).
     pub service_principal_runs: usize,
 }
 impl Default for Capacity {
