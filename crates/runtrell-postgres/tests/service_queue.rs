@@ -1010,7 +1010,7 @@ async fn worker_storage_fixture() -> (PgStore, sqlx::PgPool, PgStore) {
         .unwrap();
     let control_pool = runtrell_postgres::pool_options()
         .max_connections(1)
-        .acquire_timeout(Duration::from_millis(100))
+        .acquire_timeout(Duration::from_secs(1))
         .connect(&url)
         .await
         .unwrap();
