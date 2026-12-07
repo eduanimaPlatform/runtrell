@@ -48,11 +48,7 @@ impl PgStore {
     ) -> Result<R> {
         let mut tx = self
             .pool
-            .begin()
-            .await
-            .map_err(|e| storage("PgStore::read", e))?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *tx)
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .map_err(|e| storage("PgStore::read", e))?;
         let state = self.load(&mut tx, scope, false).await?;
@@ -1049,7 +1045,7 @@ impl PgStore {
             )
         );
         runtrell::test_outcomes::track_store(Some(identity), move || async move {
-            let pool = sqlx::postgres::PgPoolOptions::new()
+            let pool = crate::pool_options()
                 .max_connections(1)
                 .connect_with(options.as_ref().clone())
                 .await

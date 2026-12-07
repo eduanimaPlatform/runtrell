@@ -436,7 +436,7 @@ async fn process_worker() {
         return;
     };
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -535,7 +535,7 @@ async fn pg_page_window_two_continuations_process_exit_and_resume() {
 
 async fn pg_page_window(continuation: bool) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("Pg tests never skip");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await

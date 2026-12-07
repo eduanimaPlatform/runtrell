@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use runtrell::{BudgetAuthority, Capacity, Error, RunSpec, RunStore};
 use runtrell_postgres::{PgStore, storage_error};
-use sqlx::{
-    ConnectOptions, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{ConnectOptions, PgPool, postgres::PgConnectOptions};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use tracing_subscriber::fmt::MakeWriter;
@@ -42,7 +39,7 @@ impl Log {
 
 async fn pool() -> PgPool {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    PgPoolOptions::new()
+    runtrell_postgres::pool_options()
         .max_connections(4)
         .connect_with(
             PgConnectOptions::from_str(&url)
@@ -234,7 +231,7 @@ async fn storage_canary_host_filter_suppresses_sqlx_query_and_notice() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
     // Deliberately retain sqlx's default statement logging to exercise the
     // subscriber filter, independently of disable_statement_logging().
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(1)
         .connect(&url)
         .await
@@ -329,7 +326,7 @@ async fn renewal_reports_pool_timeout_and_can_retry_before_expiry() {
     let _observation = OBSERVATION_TEST.lock().await;
     let _outcomes = runtrell::test_outcomes::guard();
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(1)
         .acquire_timeout(std::time::Duration::from_secs(1))
         .connect(&url)

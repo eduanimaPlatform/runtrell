@@ -45,7 +45,10 @@ async fn call(router: &Router, principal: &str, method: &str, params: Value) -> 
 #[tokio::test]
 async fn task_survives_a_new_store_and_cancel_races_worker_terminal_commit() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = format!("a2a_{}", uuid::Uuid::new_v4().simple());
     let store = Arc::new(
         PgStore::initialize(pool.clone(), &schema, Capacity::default())
@@ -78,7 +81,10 @@ async fn task_survives_a_new_store_and_cancel_races_worker_terminal_commit() {
     drop(store);
     pool.close().await;
 
-    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let store = Arc::new(
         PgStore::connect(pool.clone(), &schema, Capacity::default())
             .await

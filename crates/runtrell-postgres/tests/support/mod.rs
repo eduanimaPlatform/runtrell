@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use runtrell::*;
 use runtrell_postgres::PgStore;
-use sqlx::postgres::PgPoolOptions;
+
 use std::{future::Future, ops::Deref, sync::OnceLock};
 
 pub fn block_on<F: Future>(f: F) -> F::Output {
@@ -29,7 +29,7 @@ impl TestPg {
         block_on(async {
             let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
                 .expect("RUNTRELL_TEST_DATABASE_URL is required; Pg tests never skip");
-            let pool = PgPoolOptions::new()
+            let pool = runtrell_postgres::pool_options()
                 .max_connections(4)
                 .connect(&url)
                 .await

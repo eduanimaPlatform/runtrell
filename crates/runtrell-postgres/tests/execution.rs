@@ -4,7 +4,7 @@ mod support;
 use runtrell::{Capacity, Claim, Error, RunHandle, ToolContext, execution::*};
 use runtrell_postgres::PgStore;
 use runtrell_testkit::execution_contracts::LedgerHarness;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use support::block_on;
 struct PgHarness {
     ledger: PgStore,
@@ -15,7 +15,7 @@ impl LedgerHarness for PgHarness {
     type Ledger = PgStore;
     async fn open() -> Self {
         let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
-        let pool = PgPoolOptions::new()
+        let pool = runtrell_postgres::pool_options()
             .max_connections(4)
             .connect(&url)
             .await

@@ -766,7 +766,7 @@ async fn pg_runtime_http_generation_reinput_edit_and_saved_reply_loss() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let url =
         std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("image Pg integration never skips");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -867,7 +867,7 @@ async fn pg_runtime_http_generation_reinput_edit_and_saved_reply_loss() {
     assert!(!lose.load(Ordering::SeqCst));
     assert_eq!(runs.account(&account).await.unwrap().unknown, 1);
     drop(rt);
-    let independent = sqlx::postgres::PgPoolOptions::new()
+    let independent = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await

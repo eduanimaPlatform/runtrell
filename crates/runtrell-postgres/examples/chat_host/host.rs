@@ -6,10 +6,7 @@ use runtrell_testkit::{
     BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
 };
 use serde_json::{Value, json};
-use sqlx::{
-    ConnectOptions, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{ConnectOptions, PgPool, postgres::PgConnectOptions};
 use std::str::FromStr;
 use std::sync::{
     Arc,
@@ -51,7 +48,7 @@ impl Host {
     async fn open(schema: &str) -> Self {
         let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
             .expect("disposable PostgreSQL required; chat contracts never skip");
-        let pool = PgPoolOptions::new()
+        let pool = runtrell_postgres::pool_options()
             .max_connections(4)
             .connect_with(
                 PgConnectOptions::from_str(&url)

@@ -8,6 +8,12 @@
   Background continuations carry no reasoning items. Synchronous Responses
   continuations still replay encrypted reasoning.
 
+- Discard PostgreSQL connections returned with open or failed transactions
+  when using `runtrell_postgres::pool_options()`, including after cancellation
+  during transaction startup.
+- Set PostgreSQL read-only and snapshot isolation characteristics in the
+  opening `BEGIN` statement.
+
 ## 0.13.0-rc.9
 
 - Retrieve managed OpenAI Responses background results without requesting

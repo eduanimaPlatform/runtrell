@@ -3,10 +3,7 @@ use runtrell::test_outcomes::expect_operator_wait;
 use runtrell::*;
 use runtrell_postgres::PgStore;
 use runtrell_testkit::{owner_contracts as contracts, settlement_contracts};
-use sqlx::{
-    PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{PgPool, postgres::PgConnectOptions};
 use std::{sync::Arc, time::Duration};
 
 struct Env {
@@ -17,7 +14,7 @@ struct Env {
 }
 async fn env() -> Env {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("isolated test database required");
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(16)
         .connect(&url)
         .await
@@ -28,7 +25,7 @@ async fn env() -> Env {
             .await
             .unwrap(),
     );
-    let independent = PgPoolOptions::new()
+    let independent = runtrell_postgres::pool_options()
         .max_connections(16)
         .connect(&url)
         .await
@@ -99,7 +96,7 @@ async fn cancel_committed_during_run_lock_wait_refuses_resume() {
             .unwrap()
             .parse()
             .unwrap();
-        let resume_pool = PgPoolOptions::new()
+        let resume_pool = runtrell_postgres::pool_options()
             .max_connections(1)
             .connect_with(options.application_name(&name))
             .await

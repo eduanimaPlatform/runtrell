@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 use runtrell::{data::*, *};
 use runtrell_postgres::PgStore;
-use sqlx::postgres::PgPoolOptions;
+
 use std::sync::Arc;
 
 #[tokio::test]
 async fn images_reopen_artifacts_with_one_settlement_per_billed_attempt() {
     let _outcomes = runtrell::test_outcomes::guard();
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("image Pg tests never skip");
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -19,7 +19,7 @@ async fn images_reopen_artifacts_with_one_settlement_per_billed_attempt() {
             .await
             .unwrap(),
     );
-    let independent = PgPoolOptions::new()
+    let independent = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await

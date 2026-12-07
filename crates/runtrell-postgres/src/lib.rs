@@ -4,7 +4,7 @@
 use runtrell::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row, postgres::PgPoolOptions};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
@@ -26,6 +26,40 @@ mod persistence;
 pub use erasure::RunErasureState;
 pub use observation::storage_error;
 use observation::storage_error as storage;
+
+/// Creates pool options that discard connections with abandoned transactions.
+///
+/// Use these options for pools passed to [`PgStore::initialize`] or
+/// [`PgStore::connect`]. Do not replace the release hook or set the reserved
+/// `runtrell.pool_probe` session parameter. Connection setup hooks must leave
+/// new connections idle.
+pub fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new().after_release(|conn, _| Box::pin(connection_is_idle(conn)))
+}
+
+async fn connection_is_idle(conn: &mut PgConnection) -> std::result::Result<bool, sqlx::Error> {
+    // The first query drains pending replies and any rollback queued by SQLx.
+    // Its local setting survives the statement only inside an explicit transaction.
+    let probe = sqlx::query("SELECT set_config('runtrell.pool_probe', 'active', true)")
+        .execute(&mut *conn)
+        .await;
+    if let Err(error) = probe {
+        if error
+            .as_database_error()
+            .and_then(|db| db.code())
+            .as_deref()
+            == Some("25P02")
+        {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    sqlx::query_scalar(
+        "SELECT current_setting('runtrell.pool_probe', true) IS DISTINCT FROM 'active'",
+    )
+    .fetch_one(conn)
+    .await
+}
 
 #[derive(Clone)]
 pub struct PgStore {
@@ -244,12 +278,12 @@ impl PgStore {
         let store = Self::new(pool, schema, capacity)?;
         let mut tx = store
             .pool
-            .begin()
+            .begin_with("BEGIN READ ONLY")
             .await
             .map_err(|e| storage("PgStore::connect", e))?;
         sqlx::Executor::execute(
             &mut *tx,
-            "SET TRANSACTION READ ONLY; SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'",
+            "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'",
         )
         .await
         .map_err(|e| storage("PgStore::connect", e))?;

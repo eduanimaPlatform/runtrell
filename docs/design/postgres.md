@@ -7,6 +7,15 @@ same transaction. Child admission uses the same parent lock and scopes identity
 to the current phase. The seal and final completion check descendant state
 under that parent lock before allowing the conversation to close. See [Intermediate finalization](completion.md#intermediate-finalization).
 
+## Connection pools
+
+Create pools passed to the PostgreSQL adapter or execution service with
+`runtrell_postgres::pool_options()`, then apply the host's limits and connection
+settings. The release hook discards sessions that still have an open or
+failed transaction after pending SQLx work is flushed. Keep the release hook,
+reserve the `runtrell.pool_probe` setting for it, and leave new sessions idle
+after connection setup.
+
 ## Model outcome recovery
 
 `PgStore::initialize` applies `0006_outcome_retry.sql` to schema version 9.

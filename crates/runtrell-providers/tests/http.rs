@@ -2822,13 +2822,16 @@ async fn managed_background_reserves_before_submit_and_settles_only_once() {
 async fn managed_background_resumes_on_an_independent_postgres_pool() {
     let _outcomes = runtrell::test_outcomes::guard();
     use runtrell_postgres::PgStore;
-    use sqlx::postgres::PgPoolOptions;
+
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated test DB");
     let tick = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
     let schema = format!("background_{}", tick.as_nanos());
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let first = Arc::new(
         PgStore::initialize(pool, &schema, Capacity::default())
             .await
@@ -2837,7 +2840,10 @@ async fn managed_background_resumes_on_an_independent_postgres_pool() {
     managed_background_contract(
         first,
         async {
-            let other_pool = PgPoolOptions::new().connect(&url).await.unwrap();
+            let other_pool = runtrell_postgres::pool_options()
+                .connect(&url)
+                .await
+                .unwrap();
             Arc::new(
                 PgStore::connect(other_pool, &schema, Capacity::default())
                     .await

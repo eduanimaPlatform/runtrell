@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 use runtrell::*;
 use runtrell_postgres::PgStore;
-use sqlx::postgres::PgPoolOptions;
 
 #[tokio::test]
 async fn atomic_claim_rollback_and_generation_handoff() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = format!("service_queue_{}", uuid::Uuid::new_v4().simple());
     let first = PgStore::initialize(pool.clone(), &schema, Capacity::default())
         .await
         .unwrap();
     let second = PgStore::connect(
-        PgPoolOptions::new().connect(&url).await.unwrap(),
+        runtrell_postgres::pool_options()
+            .connect(&url)
+            .await
+            .unwrap(),
         &schema,
         Capacity::default(),
     )
@@ -106,7 +111,7 @@ impl RunHandler for StopHandler {
 #[tokio::test]
 async fn one_worker_advances_two_runs_and_drains_without_claiming_a_third() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(2)
         .connect(&url)
         .await
@@ -211,7 +216,10 @@ async fn one_worker_advances_two_runs_and_drains_without_claiming_a_third() {
 #[tokio::test]
 async fn rotation_skips_saturated_lanes_and_preserves_equal_priority_fifo() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = format!("service_rotation_{}", uuid::Uuid::new_v4().simple());
     let store = PgStore::initialize(
         pool.clone(),
@@ -269,7 +277,10 @@ async fn rotation_skips_saturated_lanes_and_preserves_equal_priority_fifo() {
 #[tokio::test]
 async fn cancellation_racing_claim_closes_new_work() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = format!("service_cancel_{}", uuid::Uuid::new_v4().simple());
     let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
         .await
@@ -328,7 +339,10 @@ async fn cancellation_racing_claim_closes_new_work() {
 #[tokio::test]
 async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = format!("service_dispatch_cancel_{}", uuid::Uuid::new_v4().simple());
     let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
         .await
@@ -488,7 +502,7 @@ impl RunHandler for DriverHandler {
 #[tokio::test]
 async fn one_worker_reaches_two_fake_model_calls_before_either_returns() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(2)
         .connect(&url)
         .await
@@ -500,7 +514,7 @@ async fn one_worker_reaches_two_fake_model_calls_before_either_returns() {
         .await
         .unwrap();
     let handler_store = PgStore::connect(
-        PgPoolOptions::new()
+        runtrell_postgres::pool_options()
             .max_connections(2)
             .connect(&url)
             .await
@@ -638,7 +652,7 @@ impl RunHandler for TimedHandler {
 
 async fn timed_batch(worker_count: usize) -> Duration {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(3)
         .connect(&url)
         .await
@@ -670,7 +684,7 @@ async fn timed_batch(worker_count: usize) -> Duration {
     let (stop, shutdown) = watch::channel(false);
     let mut controls = Vec::new();
     for _ in 0..worker_count {
-        let pool = PgPoolOptions::new()
+        let pool = runtrell_postgres::pool_options()
             .max_connections(2)
             .connect(&url)
             .await
@@ -781,7 +795,7 @@ impl RunHandler for RunWriteDuringRenewal {
 #[tokio::test]
 async fn renewal_does_not_block_its_handler_from_releasing_a_run_lock() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(2)
         .connect(&url)
         .await
@@ -839,7 +853,10 @@ async fn renewal_does_not_block_its_handler_from_releasing_a_run_lock() {
 #[tokio::test]
 async fn child_progresses_when_parent_yields_the_only_run_slot() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = format!("worker_children_{}", uuid::Uuid::new_v4().simple());
     let mut capacity = Capacity::default();
     capacity.global.insert(OperationKind::Run, 1);
@@ -917,12 +934,15 @@ impl RunHandler for PendingHandler {
 
 async fn worker_storage_fixture() -> (PgStore, sqlx::PgPool, PgStore) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
     let schema = format!("worker_storage_{}", uuid::Uuid::new_v4().simple());
     let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
         .await
         .unwrap();
-    let control_pool = PgPoolOptions::new()
+    let control_pool = runtrell_postgres::pool_options()
         .max_connections(1)
         .acquire_timeout(Duration::from_millis(100))
         .connect(&url)

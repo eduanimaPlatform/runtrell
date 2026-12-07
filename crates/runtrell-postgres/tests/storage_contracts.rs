@@ -6,7 +6,7 @@ use runtrell_testkit::{
     BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -14,7 +14,7 @@ use std::sync::{
 
 async fn open() -> (PgPool, String, Arc<PgStore>) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
@@ -29,7 +29,7 @@ async fn open() -> (PgPool, String, Arc<PgStore>) {
 }
 async fn reopen(schema: &str) -> Arc<PgStore> {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
-    let pool = PgPoolOptions::new()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(4)
         .connect(&url)
         .await
