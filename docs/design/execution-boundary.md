@@ -35,6 +35,13 @@ Every account in the chain must permit spending while the original attempt
 remains unknown through `AccountPolicy::continue_with_unknown`. The original
 attempt retains its reservation.
 
+An outcome retry has a 120-second window measured from the first attempt,
+capped by the absolute run deadline and the per-send timeout. This allows
+for a 20-second first send, 60 seconds for lease takeover, a 20-second retry,
+and 20 seconds for scheduling and persistence. A shorter run deadline leaves
+less time for recovery. `RetryPolicy.max_elapsed` governs ordinary retries
+authorized by a received failure.
+
 Record the additional attempt and its send authorization durably so concurrent
 resumes or a worker handoff cannot exceed the send limit. Fence result
 application so the logical operation advances once. Late evidence for the

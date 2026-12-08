@@ -83,6 +83,11 @@ driver settles that provably never-sent attempt at measured zero, keeps its
 failed no-send audit record, and releases only its reservation and slot. Sent
 or observed attempts cannot use that resolution.
 
+A permanent structured HTTP failure ends the run once the failure is recorded,
+even when settlement still needs evidence. A plain-text HTTP 400 can therefore
+end the run with the charge unresolved. Reported usage is settled when usable,
+and a proven rejection before execution releases the reservation at zero.
+
 Responses model calls retain a reservation for unresolved usage on HTTP 429
 and on 2xx error envelopes, including when the rejection itself is definite.
 When Responses or chat replies include both component counts and a total,

@@ -9,6 +9,11 @@ payloads require reinitialization. Preserve originals in the host file service
 and link their immutable versions when rebuilding the workspace. The
 PostgreSQL control and queue schema version remains 10.
 
+Starting with 0.13.0-rc.15, allow terminal model failures to reach the
+application while unresolved usage remains reserved for settlement. The
+model outcome retry window is 120 seconds. Review per-send timeouts and worker
+lease and drain durations together with the absolute run deadline.
+
 1. Start from a trusted Runtrell release checkout. Record the repository URL, the
    release tag, and its resolved commit. Confirm the trusted tag and checkout
    resolve to the same commit. Pin direct Git dependencies to the full commit

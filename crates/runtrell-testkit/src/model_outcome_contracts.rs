@@ -7,6 +7,7 @@ pub enum RecoveryCase {
     Disabled,
     Lookup,
     Replace,
+    DelayedTakeover,
     UnqueryableReceipt,
     Budget,
     Deadline,
@@ -80,6 +81,9 @@ impl ModelPort for InterruptedModel {
             }
             4 => {
                 assert_eq!(context.attempt, 2);
+                if self.case == RecoveryCase::DelayedTakeover {
+                    assert_eq!(context.deadline, Some(81_000));
+                }
                 if self.case == RecoveryCase::LostAgain {
                     Ok(ExternalResult::ambiguous(
                         AmbiguityEvidence::InvocationStarted,
@@ -155,6 +159,8 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
     );
     spec.deadline = Some(if case == RecoveryCase::Deadline {
         20
+    } else if case == RecoveryCase::DelayedTakeover {
+        81_000
     } else {
         30_000
     });
@@ -182,7 +188,12 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
         validator: Arc::new(DecisionValidator::default()),
         finalizer: Arc::new(DecisionFinalizer),
     };
-    let claim = store.claim(&run, "first", 0, 20).await.unwrap();
+    let takeover_at = if case == RecoveryCase::DelayedTakeover {
+        61_000
+    } else {
+        20
+    };
+    let claim = store.claim(&run, "first", 0, takeover_at).await.unwrap();
     let first = runtime(store.clone());
     let accepted = case == RecoveryCase::UnqueryableReceipt;
     if accepted {
@@ -214,9 +225,9 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
         store.cancel(&run, "operator cancelled").await.unwrap();
     }
 
-    clock.set(20);
+    clock.set(takeover_at);
     let next = successor
-        .claim(&run, "replacement", 20, 20_000)
+        .claim(&run, "replacement", takeover_at, 20_000)
         .await
         .unwrap();
     let restarted = runtime(successor.clone());
@@ -231,7 +242,10 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
     }
     let replacement_sent = matches!(
         case,
-        RecoveryCase::Replace | RecoveryCase::UnqueryableReceipt | RecoveryCase::LostAgain
+        RecoveryCase::Replace
+            | RecoveryCase::DelayedTakeover
+            | RecoveryCase::UnqueryableReceipt
+            | RecoveryCase::LostAgain
     );
     assert_eq!(
         model.calls.load(Ordering::SeqCst),
@@ -260,7 +274,10 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
         )
     };
     let terminal_unknown = match case {
-        RecoveryCase::Lookup | RecoveryCase::Replace | RecoveryCase::UnqueryableReceipt => {
+        RecoveryCase::Lookup
+        | RecoveryCase::Replace
+        | RecoveryCase::DelayedTakeover
+        | RecoveryCase::UnqueryableReceipt => {
             assert_eq!(result.state, RunState::Terminal(Terminal::Succeeded));
             false
         }
@@ -334,7 +351,9 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
                 .at_attempt(2),
             ]
         }
-        RecoveryCase::Replace | RecoveryCase::UnqueryableReceipt => {
+        RecoveryCase::Replace
+        | RecoveryCase::DelayedTakeover
+        | RecoveryCase::UnqueryableReceipt => {
             assert_eq!(after.reserved, before.reserved);
             let captured = result.completion.clone().expect("output committed");
             let output = result.output.clone();
@@ -363,6 +382,168 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
                 terminal_unknown,
                 operator_wait: false,
             },
+        );
+    }
+}
+
+struct RejectedModel {
+    usage: Usage,
+    status: u16,
+    retryable: bool,
+    sends: AtomicU64,
+}
+
+impl ModelPort for RejectedModel {
+    fn limits(&self) -> ModelLimits {
+        FakeModel::default().limits()
+    }
+
+    fn input_upper_bound(&self, request: &PreparedModelRequest) -> Result<u64> {
+        FakeModel::default().input_upper_bound(request)
+    }
+
+    async fn invoke(&self, _: &ToolContext, _: PreparedModelRequest) -> Result<ExternalResult> {
+        if self.sends.fetch_add(1, Ordering::SeqCst) > 0 {
+            assert!(self.retryable);
+            return Ok(InterruptedModel::decision());
+        }
+        Ok(ExternalResult::Failed {
+            physical_evidence: None,
+            code: format!("HTTP_{}", self.status),
+            usage: self.usage.clone(),
+            repair_hint: None,
+            retry_after: self.retryable.then_some(1_000),
+            provider_diagnostic: Some(ProviderDiagnostic {
+                phase: ProviderFailurePhase::HttpError,
+                send_certainty: ProviderSendCertainty::Sent,
+                http_status: Some(self.status),
+                provider_type: None,
+                provider_code: None,
+                provider_param: None,
+                request_id: None,
+            }),
+        })
+    }
+
+    async fn lookup(&self, _: &ToolContext, _: PreparedModelRequest) -> Result<Lookup> {
+        Ok(Lookup::Unknown)
+    }
+}
+
+pub async fn model_http_rejection<S: ControlStore + 'static>(store: Arc<S>) {
+    use runtrell::test_outcomes::expect_operations;
+
+    for (name, status, usage, initial_used, retryable) in [
+        ("plain-400", 400, Usage::default(), 0, false),
+        (
+            "measured-400",
+            400,
+            Usage {
+                model: "fake".into(),
+                cached: Some(0),
+                ..Usage::measured(3, 1, 4)
+            },
+            4,
+            false,
+        ),
+        (
+            "nonbillable-400",
+            400,
+            Usage::non_billable(NonBillableReason::RejectedBeforeExecution),
+            0,
+            false,
+        ),
+        ("retryable-429", 429, Usage::default(), 0, true),
+        ("retryable-503", 503, Usage::default(), 0, true),
+    ] {
+        let unresolved = usage.amount().is_err();
+        let account = store
+            .create_account_with_policy(
+                "t",
+                Amount::new(10_000, 10_000),
+                None,
+                AccountPolicy {
+                    continue_with_unknown: retryable,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let run = store
+            .start(RunSpec::new("t", name, account.clone(), "judge"))
+            .await
+            .unwrap();
+        let claim = store.claim(&run, "worker", 0, 10_000).await.unwrap();
+        let clock = TestClock::default();
+        let runtime = Runtime {
+            store: store.clone(),
+            model: RejectedModel {
+                usage,
+                status,
+                retryable,
+                sends: AtomicU64::default(),
+            },
+            tools: Vec::<BusinessTool>::new(),
+            clock: clock.clone(),
+            policy: RecoveryPolicy(false),
+            validator: Arc::new(DecisionValidator::default()),
+            finalizer: Arc::new(DecisionFinalizer),
+        };
+        if unresolved {
+            expect_operations(
+                &run,
+                [OutcomeException::unresolved_usage(
+                    "model:1",
+                    OperationKind::Model,
+                    OperationState::Failed,
+                    UsageIssue::Missing,
+                )],
+            );
+        }
+        let result = runtime.drive(&claim).await.unwrap();
+        let first = store.operation(&run, "model:1").await.unwrap().unwrap();
+        assert_eq!(first.state, OperationState::Failed, "{name}");
+        assert_eq!(first.settled, !unresolved, "{name}");
+        assert_eq!(first.unknown_usage, unresolved, "{name}");
+        let totals = store.account(&account).await.unwrap();
+        assert_eq!(
+            totals.used,
+            Amount::new(initial_used, initial_used),
+            "{name}"
+        );
+        assert_eq!(
+            totals.reserved,
+            if unresolved {
+                first.request.reserve
+            } else {
+                Amount::default()
+            },
+            "{name}"
+        );
+        if retryable {
+            assert!(matches!(result.state, RunState::Waiting(_)), "{name}");
+            clock.set(1_000);
+            assert_eq!(
+                runtime.drive(&claim).await.unwrap().state,
+                RunState::Terminal(Terminal::Succeeded),
+                "{name}"
+            );
+            assert_eq!(
+                store.account(&account).await.unwrap().reserved,
+                totals.reserved,
+                "{name}"
+            );
+        } else {
+            assert_eq!(
+                result.state,
+                RunState::Terminal(Terminal::Failed("invalid input: HTTP_400".into())),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            runtime.model.sends.load(Ordering::SeqCst),
+            if retryable { 2 } else { 1 },
+            "{name}"
         );
     }
 }

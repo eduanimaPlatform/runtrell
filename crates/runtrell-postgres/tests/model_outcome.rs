@@ -27,6 +27,7 @@ async fn model_outcome_recovery() {
         RecoveryCase::Disabled,
         RecoveryCase::Lookup,
         RecoveryCase::Replace,
+        RecoveryCase::DelayedTakeover,
         RecoveryCase::UnqueryableReceipt,
         RecoveryCase::Budget,
         RecoveryCase::Deadline,
@@ -35,4 +36,5 @@ async fn model_outcome_recovery() {
     ] {
         recover_model_outcome(first.clone(), second.clone(), case).await;
     }
+    model_http_rejection(first).await;
 }

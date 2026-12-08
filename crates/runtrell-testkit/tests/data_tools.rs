@@ -925,7 +925,9 @@ impl ModelPort for AttachmentLimitModel {
     }
 }
 
-struct NearLimitAttachmentTool;
+struct NearLimitAttachmentTool {
+    output_cap: usize,
+}
 
 impl NearLimitAttachmentTool {
     fn output() -> Value {
@@ -943,7 +945,7 @@ impl NearLimitAttachmentTool {
 impl Tool for NearLimitAttachmentTool {
     fn descriptor(&self) -> ToolDescriptor {
         let mut descriptor = BusinessTool::new("near-limit-attachment").descriptor();
-        descriptor.max_output_bytes = serde_json::to_vec(&Self::output()).unwrap().len() + 1;
+        descriptor.max_output_bytes = self.output_cap;
         descriptor
     }
 
@@ -978,7 +980,12 @@ fn attachment_limit_feedback_respects_serialized_output_cap() {
         let runtime = Runtime {
             store,
             model: AttachmentLimitModel(scripted.clone()),
-            tools: vec![NearLimitAttachmentTool],
+            tools: vec![NearLimitAttachmentTool {
+                output_cap: serde_json::to_vec(&NearLimitAttachmentTool::output())
+                    .unwrap()
+                    .len()
+                    + 1,
+            }],
             policy: FakePolicy::default(),
             clock: TestClock::default(),
             validator: Arc::new(DecisionValidator::default()),
@@ -1125,4 +1132,44 @@ fn correctable_input_authorization() {
     block_on(tool_failure_contracts::correctable_input_authorization(
         Arc::new(MemoryStore::default()),
     ));
+}
+
+#[test]
+fn repeated_attachment_rejection_stalls_with_persisted_repair_progress() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(async {
+        let store = Arc::new(MemoryStore::default());
+        let (_, claim) = start(&store).await;
+        let mut replies: Vec<_> = (0..3)
+            .map(|index| {
+                FakeModel::calls(vec![ToolCall {
+                    id: format!("document-{index}"),
+                    name: "near-limit-attachment".into(),
+                    arguments: json!({}),
+                }])
+            })
+            .collect();
+        replies.push(FakeModel::decision(json!({"decision":"keep"})));
+        let scripted = FakeModel::scripted(replies);
+        let runtime = Runtime {
+            store,
+            model: AttachmentLimitModel(scripted.clone()),
+            tools: vec![NearLimitAttachmentTool { output_cap: 4096 }],
+            policy: FakePolicy::default(),
+            clock: TestClock::default(),
+            validator: Arc::new(DecisionValidator::default()),
+            finalizer: Arc::new(DecisionFinalizer),
+        };
+        let outcome = runtime.drive(&claim).await.unwrap();
+        assert_eq!(
+            outcome.state,
+            RunState::Terminal(Terminal::Stalled(ProgressStop::Validation {
+                codes: vec!["MODEL_ATTACHMENT_LIMIT".into()]
+            }))
+        );
+        let payload = outcome.checkpoint.unwrap().payload;
+        assert_eq!(payload["tool_repair"]["count"], 2);
+        assert_eq!(payload["repair_progress"]["occurrences"], 3);
+        assert_eq!(scripted.requests.lock().unwrap().len(), 3);
+    });
 }

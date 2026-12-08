@@ -65,6 +65,12 @@ again. Invocation and reconciliation read the receipt and check live
 authorization before exposing its result. Keep checkpoint receipts available
 until the operation has settled.
 
+If model attachment admission rejects a tool result, the runtime retains the
+references as text and records the repair attempt with the tool answer.
+The tool correction limit and the configured no-progress threshold bound
+further selection attempts. Repeated rejection of the same selection can end
+the run with a typed progress stop.
+
 Hosts that call the tool directly supply the same operation context and input
 to `Tool::prepare_dispatch` before `Tool::invoke`. Host approval applies before
 the preparation call.

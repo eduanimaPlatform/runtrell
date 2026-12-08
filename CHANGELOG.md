@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.0-rc.15
+
+- End runs on permanent model HTTP rejections while preserving unresolved
+  usage and reservations for reconciliation.
+- Bound model attachment repair with persisted correction and progress checks.
+- Allow up to 120 seconds from the first model attempt for lease takeover and
+  one authorized outcome retry within the run deadline.
+
 ## 0.13.0-rc.14
 
 - Cache verification of immutable external bodies within a `DataStore` so later
