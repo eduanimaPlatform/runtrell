@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use sha2::{Digest, Sha256};
-use std::ops::Range;
+use std::{collections::VecDeque, ops::Range};
+
+const VERIFIED_BODY_CAPACITY: usize = 256;
+pub(super) type VerifiedBodies = VecDeque<(Namespace, ExternalBody)>;
 
 /// An immutable version in the host's file service. The identifier is opaque
 /// and must never be interpreted as a URL or a filesystem path by Runtrell.
@@ -34,7 +37,9 @@ impl ExternalBody {
 
 /// Range access to an immutable body. Implementations must authorize every
 /// call using the trusted actor and namespace and return exactly the requested
-/// interval. The caller runs this method on a blocking thread.
+/// interval of the specified version. After verifying the body, a DataStore
+/// can trust the same immutable version for subsequent reads. The caller runs
+/// this method on a blocking thread.
 pub trait BodySource: Send + Sync {
     fn read_range(
         &self,
@@ -125,6 +130,7 @@ impl BodySource for MemoryBodySource {
 impl DataStore {
     pub fn with_body_source(mut self, source: Arc<dyn BodySource>) -> Self {
         self.body_source = Some(source);
+        self.verified_bodies = Arc::default();
         if self.inline_body_limit == usize::MAX {
             self.inline_body_limit = self.policy.max_read;
         }
@@ -249,15 +255,31 @@ impl DataStore {
         }
         let capacity = usize::try_from(wanted.end - wanted.start).map_err(|_| invalid("RANGE"))?;
         let mut output = Vec::with_capacity(capacity);
-        let mut hasher = Sha256::new();
-        let mut start = 0;
-        while start < body.bytes {
-            let end = start.saturating_add(chunk_size as u64).min(body.bytes);
+        let namespace = access.namespace();
+        let matches_body =
+            |(ns, verified): &(Namespace, ExternalBody)| ns == namespace && verified == body;
+        let verified = self
+            .verified_bodies
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .iter()
+            .any(matches_body);
+        let mut hasher = (!verified).then(Sha256::new);
+        let scan = if verified {
+            wanted.clone()
+        } else {
+            0..body.bytes
+        };
+        let mut start = scan.start;
+        while start < scan.end {
+            let end = start.saturating_add(chunk_size as u64).min(scan.end);
             let bytes = source.read_range(access, body, start..end)?;
             if bytes.len() as u64 != end - start {
                 return Err(Error::Conflict);
             }
-            hasher.update(&bytes);
+            if let Some(hasher) = &mut hasher {
+                hasher.update(&bytes);
+            }
             let first = wanted.start.max(start);
             let last = wanted.end.min(end);
             if first < last {
@@ -265,8 +287,17 @@ impl DataStore {
             }
             start = end;
         }
-        if format!("{:x}", hasher.finalize()) != body.hash {
-            return Err(Error::Conflict);
+        if let Some(hasher) = hasher {
+            if format!("{:x}", hasher.finalize()) != body.hash {
+                return Err(Error::Conflict);
+            }
+            let mut verified = self.verified_bodies.lock().map_err(|_| Error::Storage)?;
+            if !verified.iter().any(matches_body) {
+                if verified.len() == VERIFIED_BODY_CAPACITY {
+                    verified.pop_front();
+                }
+                verified.push_back((namespace.clone(), body.clone()));
+            }
         }
         Ok(output)
     }

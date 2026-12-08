@@ -143,10 +143,15 @@ denial, `NotFound` for an absent version, `Conflict` for a version or integrity
 mismatch, and `Storage` for transport or service failures. A source never
 receives provider credentials or model-chosen URLs.
 
-A verified open loads authorized metadata once, then incrementally hashes
-bounded source ranges before exposing any bytes. A standalone bounded range
-retains only the requested interval while verifying the full immutable
-version. Snapshots and namespace authorization do not call the body source.
+The source must serve the exact immutable version for every range. Runtrell
+verifies the full length and SHA-256 before exposing bytes on the first read
+of a version in a `DataStore`. A bounded cache shared by its clones remembers
+successful verification per namespace and body identity. While an entry is
+cached, Runtrell trusts the version and fetches only the requested interval,
+checking the length of each chunk. Reading the entire body still fetches every
+byte. Eviction requires full verification again, and concurrent first reads
+may each verify the same version. Snapshots and namespace authorization do not
+call the body source.
 
 Attaching a body source sets the inline cap to the configured maximum range
 length by default. Override it with `DataStore::with_inline_body_limit`. New

@@ -455,6 +455,7 @@ pub struct DataStore {
     backend: Backend,
     policy: StoragePolicy,
     body_source: Option<Arc<dyn BodySource>>,
+    verified_bodies: Arc<Mutex<body::VerifiedBodies>>,
     preparation_budget: Option<preparation::MemoryBudget>,
     inline_body_limit: usize,
 }
@@ -470,6 +471,7 @@ impl DataStore {
             backend: Backend::External(backend),
             policy,
             body_source: None,
+            verified_bodies: Arc::default(),
             preparation_budget: None,
             inline_body_limit: usize::MAX,
         }
@@ -479,6 +481,7 @@ impl DataStore {
             backend: Backend::Memory(Arc::default()),
             policy,
             body_source: None,
+            verified_bodies: Arc::default(),
             preparation_budget: None,
             inline_body_limit: usize::MAX,
         }
@@ -488,6 +491,7 @@ impl DataStore {
             backend: Backend::Local(Arc::new(Local::open(root)?)),
             policy,
             body_source: None,
+            verified_bodies: Arc::default(),
             preparation_budget: None,
             inline_body_limit: usize::MAX,
         })
