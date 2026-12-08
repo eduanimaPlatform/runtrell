@@ -14,9 +14,10 @@ changing annotation placement. No new appearance is synthesized; XFA is rejected
 because silently dropping dynamic form content would lose visible information.
 Optional-content configuration is retained for layer visibility.
 
-Actions (`A`, `AA`, `OpenAction`), JavaScript, URI/Launch payloads, embedded-file
-references and multimedia activation are disabled before pruning unreachable
-objects. Action entry points are removed from semantic PDF dictionaries;
+The transformer follows references from selected pages and their display
+resources. It disables actions (`A`, `AA`, `OpenAction`), JavaScript, URI/Launch
+payloads, embedded-file references and multimedia activation before following
+references from each copied object. Action entry points are removed from semantic PDF dictionaries;
 arbitrary resource/appearance names such as `A` and `AA` remain valid names.
 Visible annotation data and active behavior are separate concerns. This is a
 bounded view transformation, not a general-purpose PDF security certification.
@@ -74,3 +75,24 @@ the run with a typed progress stop.
 Hosts that call the tool directly supply the same operation context and input
 to `Tool::prepare_dispatch` before `Tool::invoke`. Host approval applies before
 the preparation call.
+
+
+## Extracting individual pages
+
+Use `PdfPages::parse` to preflight and parse the original once. The
+`pages` iterator yields one bounded, sanitized PDF per selected page in source
+order. Pass an inclusive, one-based `PageRange` for a subset, or `None` for
+all pages. The caller supplies a maximum number of pages for each iteration
+and can consume each result before requesting the next one.
+
+```rust
+use runtrell::document_view::PdfPages;
+
+let pdf = PdfPages::parse(original_bytes, max_pdf_bytes)?;
+for page in pdf.pages(None, max_pages)? {
+    process_page(&page?)?;
+}
+```
+
+Use `PdfPages::page_count` to inspect the physical page count and
+`select_pdf` to produce a single PDF containing a contiguous range.
