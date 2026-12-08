@@ -19,6 +19,9 @@ mod host;
 mod progress;
 
 const MAX_TOOL_INPUT_CORRECTIONS: u64 = 8;
+// Allow a 20 s send, 60 s lease takeover, 20 s retry, and 20 s for
+// scheduling and persistence. The run deadline still caps dispatch.
+const MODEL_OUTCOME_RETRY_WINDOW_MS: u64 = 120_000;
 
 fn child_result(handle: &RunHandle) -> ExternalResult {
     ExternalResult::Applied {
@@ -384,6 +387,11 @@ impl<
                 request.kind,
                 OperationKind::Model | OperationKind::Compaction
             ) {
+            let max_elapsed = if request.outcome_retry {
+                MODEL_OUTCOME_RETRY_WINDOW_MS
+            } else {
+                self.model.retry_policy().max_elapsed
+            };
             Some(
                 bx(|| self.store.list_operations(&c.run))
                     .await?
@@ -392,7 +400,7 @@ impl<
                     .map(|op| op.created_at)
                     .min()
                     .ok_or(Error::Conflict)?
-                    .saturating_add(self.model.retry_policy().max_elapsed),
+                    .saturating_add(max_elapsed),
             )
         } else {
             None
@@ -1642,13 +1650,15 @@ impl<
                     code,
                     provider_diagnostic:
                         Some(ProviderDiagnostic {
-                            phase: ProviderFailurePhase::PollHttpError,
+                            phase:
+                                ProviderFailurePhase::HttpError | ProviderFailurePhase::PollHttpError,
                             ..
                         }),
+                    retry_after: None,
                     ..
                 }) => {
-                    // Retrieval failed permanently. The run can fail while usage
-                    // of the already accepted generation remains unresolved.
+                    // The rejection is durable. Its billing can be reconciled
+                    // independently after the run reaches a terminal state.
                     return Err(Error::Invalid(code));
                 }
                 Ok(result) => {
@@ -2084,10 +2094,10 @@ impl<
         &self,
         c: &Claim,
         current: &RunRecord,
+        mut cp: Checkpoint,
         diagnostic: Value,
     ) -> Result<Checkpoint> {
         let policy = self.checked_repair_policy(current)?;
-        let mut cp = current.checkpoint.clone().ok_or(Error::Conflict)?;
         cp.payload["last_tool_validation"] = diagnostic.clone();
         let diagnostics: Vec<Diagnostic> = diagnostic
             .get("diagnostics")
@@ -2250,7 +2260,8 @@ impl<
                 {
                     return Err(Error::Invalid("tool output exceeds declared limit".into()));
                 }
-                let mut cp = self.prepare_tool_repair(c, &current, serde_json::json!({"tool":name,"candidate":input,"repairable":true,"diagnostics":diagnostics})).await?;
+                let checkpoint = current.checkpoint.clone().ok_or(Error::Conflict)?;
+                let mut cp = self.prepare_tool_repair(c, &current, checkpoint, serde_json::json!({"tool":name,"candidate":input,"repairable":true,"diagnostics":diagnostics})).await?;
                 messages.push(Message {
                     role: "tool".into(),
                     text: String::new(),
@@ -2365,8 +2376,9 @@ impl<
                     }
                 }
                 let current = bx(|| self.store.check(c, self.clock.now(), true)).await?;
+                let checkpoint = current.checkpoint.clone().ok_or(Error::Conflict)?;
                 let mut cp = self
-                    .prepare_tool_repair(c, &current, serde_json::json!({"tool":name,"candidate":tool_input,"code":code,"repairable":true,"hint": output["hint"]}))
+                    .prepare_tool_repair(c, &current, checkpoint, serde_json::json!({"tool":name,"candidate":tool_input,"code":code,"repairable":true,"hint": output["hint"]}))
                     .await?;
                 let op = bx(|| self.store.operation(&c.run, &key))
                     .await?
@@ -2406,7 +2418,7 @@ impl<
                 return Err(Error::Invalid("tool output exceeds declared limit".into()));
             }
             let call_id = call.id().to_string();
-            let (cp, projected) = bx(|| {
+            let (mut cp, projected) = bx(|| {
                 self.checkpoint_tool_progress(c, &current, tool, &tool_input, &output, &call_id)
             })
             .await?;
@@ -2444,6 +2456,24 @@ impl<
                     {
                         return Err(Error::Invalid("tool output exceeds declared limit".into()));
                     }
+                    let checkpoint = cp
+                        .take()
+                        .or_else(|| current.checkpoint.clone())
+                        .ok_or(Error::Conflict)?;
+                    cp = Some(
+                        bx(|| {
+                            self.prepare_tool_repair(
+                                c,
+                                &current,
+                                checkpoint,
+                                serde_json::json!({
+                                    "tool": descriptor.name, "candidate": tool_input, "code": code,
+                                    "repairable": true, "hint": feedback["hint"],
+                                }),
+                            )
+                        })
+                        .await?,
+                    );
                     let answer = ToolResult::failed(ToolExecutionError::new(
                         ToolErrorKind::InvalidArgs,
                         feedback.to_string(),
@@ -2546,7 +2576,7 @@ impl<
                     .await?;
                     return Err(Error::Invalid("VALIDATION_UNREPAIRABLE".into()));
                 }
-                cp = bx(|| self.prepare_tool_repair(c, current, serde_json::json!({
+                cp = bx(|| self.prepare_tool_repair(c, current, cp, serde_json::json!({
                     "tool":name,"candidate":feedback.candidate,"diagnostics":feedback.receipt.diagnostics,
                     "validation":true,"target":feedback.repair_target,
                 }))).await?;

@@ -411,6 +411,51 @@ async fn provider_http_error_exposes_safe_typed_diagnostic() {
 }
 #[cfg(feature = "openai")]
 #[tokio::test]
+async fn http_400_preserves_distinct_usage_evidence() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let error = json!({"type":"invalid_request_error","code":"invalid_parameter"});
+    for (body, expected_usage) in [
+        ("invalid request".to_owned(), Usage::default()),
+        (
+            json!({"error":error,"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}})
+                .to_string(),
+            Usage::measured(3, 1, 4),
+        ),
+        (
+            json!({"error":error}).to_string(),
+            Usage::non_billable(NonBillableReason::RejectedBeforeExecution),
+        ),
+    ] {
+        let (url, peer) = raw_server(format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        ))
+        .await;
+        let result = OpenAi::new(config(url))
+            .unwrap()
+            .invoke(&context(), text(request()))
+            .await
+            .unwrap();
+        let diagnostic = result.provider_diagnostic().unwrap();
+        assert_eq!(diagnostic.phase, ProviderFailurePhase::HttpError);
+        assert_eq!(diagnostic.http_status, Some(400));
+        let ExternalResult::Failed {
+            usage,
+            retry_after: None,
+            ..
+        } = result
+        else {
+            panic!("expected a permanent HTTP failure");
+        };
+        assert_eq!(usage.input, expected_usage.input);
+        assert_eq!(usage.output, expected_usage.output);
+        assert_eq!(usage.non_billable, expected_usage.non_billable);
+        assert_eq!(peer.await.unwrap().len(), 1);
+    }
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
 async fn provider_diagnostic_distinguishes_transport_and_effective_status() {
     let _outcomes = runtrell::test_outcomes::guard();
     let (url, server) = server(

@@ -12,6 +12,7 @@ fn model_outcome_recovery() {
             RecoveryCase::Disabled,
             RecoveryCase::Lookup,
             RecoveryCase::Replace,
+            RecoveryCase::DelayedTakeover,
             RecoveryCase::UnqueryableReceipt,
             RecoveryCase::Budget,
             RecoveryCase::Deadline,
@@ -21,4 +22,10 @@ fn model_outcome_recovery() {
             recover_model_outcome(store.clone(), store.clone(), case).await;
         }
     });
+}
+
+#[test]
+fn http_rejections_preserve_usage_and_retry_evidence() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(model_http_rejection(Arc::new(MemoryStore::default())));
 }

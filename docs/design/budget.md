@@ -195,7 +195,9 @@ so the Run normally enters `Waiting(OPERATOR_ACTION_WAIT)` once the operation ha
 (`Operation::stalled`: `now >= recovery_until` in Unix milliseconds, or never had one) and the
 same evidence was just confirmed: a Run that is not yet parked (new worker, or another wait) looks
 the unsettled operations up once and parks only if nothing changed; a parked Run asks nothing and
-sends nothing until the owner changes it. An explicitly retryable Failed model or compaction
+sends nothing until the owner changes it. A recorded permanent HTTP rejection
+terminates model execution while unresolved usage stays reserved. An explicitly
+retryable Failed model or compaction
 attempt may instead start a distinct bounded attempt under the [provider retry
 contract](providers.md#explicit-transient-http-failures). Its unknown charge stays reserved;
 a later successful attempt may finalize the business result while the failed attempt still needs
