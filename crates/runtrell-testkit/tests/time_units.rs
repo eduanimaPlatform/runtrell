@@ -36,6 +36,15 @@ fn capacity_wait_default_is_sixty_seconds_in_ms() {
 }
 
 #[test]
+fn terminal_claim_backoff() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let store = Arc::new(MemoryStore::default());
+    block_on(settlement_contracts::terminal_claim_backoff(
+        store.clone(),
+        store,
+    ));
+}
+#[test]
 fn image_usage_operator_recovery() {
     let _outcomes = runtrell::test_outcomes::guard();
     let store = Arc::new(MemoryStore::default());

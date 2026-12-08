@@ -452,7 +452,7 @@ async fn queue_slots_fairness_and_cleanup_survive_all_connections_being_discarde
     assert_eq!(s.account(&a).await.unwrap().reserved, Amount::new(10, 10));
     assert_eq!(s.account(&a).await.unwrap().unknown, 1);
     assert_eq!(s.slot_count(OperationKind::Sandbox).await.unwrap(), 1);
-    assert_eq!(s.recovery_candidates().await.unwrap(), vec![c.run.clone()]);
+    assert_eq!(s.recovery_candidates(0).await.unwrap(), vec![c.run.clone()]);
     let next = s.claim(&c.run, "reclaimer", 101, 100).await.unwrap();
     s.record(&next, &op.id, applied(), 101).await.unwrap();
     s.cleanup(&next, Progress::Confirmed, Progress::Confirmed, 101)
@@ -463,12 +463,15 @@ async fn queue_slots_fairness_and_cleanup_survive_all_connections_being_discarde
         .unwrap();
     // The Run lease slot also survived the crash; terminal status alone does not
     // prove that the worker completed its post-drive release barrier.
-    assert_eq!(s.recovery_candidates().await.unwrap(), vec![c.run.clone()]);
+    assert_eq!(
+        s.recovery_candidates(101).await.unwrap(),
+        vec![c.run.clone()]
+    );
     let slots = s.held_slots(&c.run).await.unwrap();
     assert_eq!(slots.len(), 1);
     assert_eq!(slots[0].kind, OperationKind::Run);
     s.release_slot(&slots[0].key).await.unwrap();
-    assert!(s.recovery_candidates().await.unwrap().is_empty());
+    assert!(s.recovery_candidates(101).await.unwrap().is_empty());
     assert_eq!(s.slot_count(OperationKind::Sandbox).await.unwrap(), 0);
 }
 
@@ -1160,7 +1163,7 @@ async fn terminal_run_slot_left_by_crashed_worker_is_rediscoverable() {
         .await
         .unwrap();
     assert_eq!(
-        reopened.recovery_candidates().await.unwrap(),
+        reopened.recovery_candidates(0).await.unwrap(),
         vec![c.run.clone()]
     );
     let slots = reopened.held_slots(&c.run).await.unwrap();
@@ -1168,7 +1171,7 @@ async fn terminal_run_slot_left_by_crashed_worker_is_rediscoverable() {
     assert_eq!(slots[0].kind, OperationKind::Run);
     reopened.release_slot(&slots[0].key).await.unwrap();
     reopened.release_slot(&slots[0].key).await.unwrap();
-    assert!(reopened.recovery_candidates().await.unwrap().is_empty());
+    assert!(reopened.recovery_candidates(0).await.unwrap().is_empty());
 }
 
 #[tokio::test]

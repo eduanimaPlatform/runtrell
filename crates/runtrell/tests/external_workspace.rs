@@ -175,3 +175,106 @@ async fn external_range_retries_failed_hash_verification() {
         [0..8, 8..16, 16..20, 0..8, 8..16, 16..20]
     );
 }
+
+#[tokio::test]
+async fn search_pages_mix_verified_external_and_inline_text() {
+    let (_, access, _, source) = counting_workspace();
+    let store = DataStore::memory(StoragePolicy {
+        max_read: 128,
+        ..StoragePolicy::default()
+    })
+    .with_body_source(source.clone());
+    let bytes = format!("{}\n語 hit\n", "x".repeat(126)).into_bytes();
+    let body = ExternalBody {
+        version_id: "text".into(),
+        media_type: "text/plain".into(),
+        bytes: bytes.len() as u64,
+        hash: content_digest(&bytes),
+    };
+    source.inner.insert(&access, &body, bytes).unwrap();
+    let external = store.link_external(&access, "a", None, body).await.unwrap();
+    let inline = store.write(&access, "b", None, b"hit").await.unwrap();
+    assert_eq!(
+        store.list(&access, None, 2).await.unwrap().entries,
+        [external, inline]
+    );
+    let unauthorized = Access::for_actor(
+        Namespace {
+            agent: "other".into(),
+            ..access.namespace().clone()
+        },
+        access.namespace().clone(),
+    );
+    assert_eq!(
+        store.list(&unauthorized, None, 2).await,
+        Err(Error::PermissionDenied)
+    );
+    assert_eq!(
+        store.search(&unauthorized, "hit", None, 1, 128).await,
+        Err(Error::PermissionDenied)
+    );
+    assert!(source.reads.lock().unwrap().is_empty());
+    let first = store.search(&access, "hit", None, 1, 128).await.unwrap();
+    assert_eq!(first.entries[0].path, "a");
+    assert_eq!(first.entries[0].line, 2);
+    assert_eq!(first.entries[0].text, "語 hit");
+    let second = store
+        .search(&access, "hit", first.next, 1, 128)
+        .await
+        .unwrap();
+    assert_eq!(second.entries[0].path, "b");
+    assert_eq!(second.next, None);
+    assert_eq!(*source.reads.lock().unwrap(), [0..128, 128..135]);
+}
+
+#[tokio::test]
+async fn search_bounds_external_verification_before_reading() {
+    let (_, access, mut body, source) = counting_workspace();
+    body.bytes = StoragePolicy::default().classes[&DataClass::Workspace].max_bytes as u64 + 1;
+    let store = DataStore::memory(StoragePolicy::default()).with_body_source(source.clone());
+    store
+        .link_external(&access, "oversized", None, body)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.search(&access, "hit", None, 1, 128).await,
+        Err(Error::Invalid("SEARCH_SCAN_LIMIT".into()))
+    );
+    assert!(source.reads.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn search_scan_budget_resumes_at_the_next_file() {
+    let (_, access, _, source) = counting_workspace();
+    let mut policy = StoragePolicy::default();
+    policy
+        .classes
+        .get_mut(&DataClass::Workspace)
+        .unwrap()
+        .max_bytes = 5;
+    let store = DataStore::memory(policy).with_body_source(source.clone());
+    for (path, bytes) in [("a", b"skip"), ("b", b"hit!")] {
+        let body = ExternalBody {
+            version_id: path.into(),
+            media_type: "text/plain".into(),
+            bytes: bytes.len() as u64,
+            hash: content_digest(bytes),
+        };
+        source.inner.insert(&access, &body, bytes.to_vec()).unwrap();
+        store
+            .link_external(&access, path, None, body)
+            .await
+            .unwrap();
+    }
+    let first = store.search(&access, "hit", None, 1, 128).await.unwrap();
+    assert!(first.entries.is_empty());
+    assert!(first.truncated);
+    assert_eq!(source.reads.lock().unwrap().len(), 1);
+    let second = store
+        .search(&access, "hit", first.next, 1, 128)
+        .await
+        .unwrap();
+    assert_eq!(second.entries[0].path, "b");
+    assert_eq!(second.next, None);
+    assert_eq!(source.reads.lock().unwrap().len(), 2);
+}

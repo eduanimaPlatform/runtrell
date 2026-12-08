@@ -4,6 +4,9 @@ use crate::*;
 use engine::{ancestors, key, session_key};
 use execution::WRITE_SETTINGS;
 
+pub(crate) const SETTLEMENT_DUE: &str =
+    "COALESCE((r.settlement_retry->>'next_at')::numeric <= $1::text::numeric, true)";
+
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
     Bare,
@@ -716,7 +719,7 @@ impl PgStore {
                 let mut value = json!(r);
                 value["request_spec"] = json!(s.requests.get(k).ok_or(Error::Storage)?);
                 value["service_root"] = json!(s.service_roots.contains(k));
-                self.put(conn,"runs","handle,spec,request_spec,service_root,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,delivery,output,receipt,completion,phase","tenant,id",value).await?;
+                self.put(conn,"runs","handle,spec,request_spec,service_root,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,settlement_retry,delivery,output,receipt,completion,phase","tenant,id",value).await?;
                 if matches!(r.state, RunState::Terminal(_))
                     && !before
                         .runs
@@ -1158,8 +1161,23 @@ impl PgStore {
         });
     }
 
-    pub async fn recovery_candidates(&self) -> Result<Vec<RunHandle>> {
-        let values:Vec<Value>=sqlx::query_scalar(&format!("SELECT handle FROM {}.runs r WHERE NOT (state ? 'Terminal') OR stop IN ('\"Pending\"'::jsonb,'\"Unknown\"'::jsonb) OR cleanup IN ('\"Pending\"'::jsonb,'\"Unknown\"'::jsonb) OR settlement IN ('\"Pending\"'::jsonb,'\"Unknown\"'::jsonb) OR EXISTS(SELECT 1 FROM {}.slots s WHERE s.tenant=r.tenant AND s.run=r.id) ORDER BY tenant,id",self.schema,self.schema)).fetch_all(&self.pool).await.map_err(|e| storage("PgStore::recovery_candidates", e))?;
+    /// Discover Runs with outstanding work or held slots at the caller's Unix
+    /// millisecond timestamp, omitting terminal settlement retries before their due time.
+    pub async fn recovery_candidates(&self, now: u64) -> Result<Vec<RunHandle>> {
+        let values: Vec<Value> = sqlx::query_scalar(&format!(
+            "SELECT r.handle FROM {0}.runs r
+             WHERE {SETTLEMENT_DUE} AND (
+                NOT (r.state ? 'Terminal') OR r.stop IN ('\"Pending\"','\"Unknown\"')
+                OR r.cleanup IN ('\"Pending\"','\"Unknown\"')
+                OR r.settlement IN ('\"Pending\"','\"Unknown\"')
+                OR EXISTS(SELECT 1 FROM {0}.slots s WHERE s.tenant=r.tenant AND s.run=r.id)
+             ) ORDER BY r.tenant,r.id",
+            self.schema,
+        ))
+        .bind(now.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| storage("PgStore::recovery_candidates", e))?;
         values.into_iter().map(decode).collect()
     }
     pub async fn held_slots(&self, run: &RunHandle) -> Result<Vec<SlotRequest>> {

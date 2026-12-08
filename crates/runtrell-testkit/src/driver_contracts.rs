@@ -621,3 +621,164 @@ pub async fn automatic_compaction<S: ControlStore>(store: Arc<S>, reopened: Arc<
     );
     assert_eq!(main.requests.lock().unwrap().len(), 3);
 }
+
+struct DispatchStopPolicy(DispatchStop);
+
+impl Policy for DispatchStopPolicy {
+    fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn dispatch_stop(&self) -> Option<DispatchStop> {
+        Some(self.0.clone())
+    }
+}
+
+struct DispatchStopModel {
+    binding: models::ResolvedModel,
+    sends: Arc<AtomicU64>,
+    stop: DispatchStop,
+    stop_at: StopAt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopAt {
+    Pending,
+    BeforeBody,
+    AfterBody,
+    Never,
+}
+
+impl ModelPort for DispatchStopModel {
+    fn limits(&self) -> ModelLimits {
+        ModelLimits {
+            model: self.binding.id().into(),
+            price: None,
+            ..FakeModel::default().limits()
+        }
+    }
+
+    fn pricing_snapshot(&self, _: &str) -> Option<models::PricingSnapshot> {
+        Some(self.binding.pricing())
+    }
+
+    fn input_upper_bound(&self, request: &PreparedModelRequest) -> Result<u64> {
+        FakeModel::default().input_upper_bound(request)
+    }
+
+    async fn invoke(
+        &self,
+        context: &ToolContext,
+        _: PreparedModelRequest,
+    ) -> Result<ExternalResult> {
+        let send = context.managed_send.as_ref().unwrap();
+        send.authorize_tracked(context, &self.binding.pricing(), Amount::default())?;
+        if self.stop_at == StopAt::Pending {
+            self.stop.request();
+            std::future::pending::<()>().await;
+        }
+        if self.stop_at == StopAt::BeforeBody {
+            self.stop.request();
+            assert!(
+                !send.begin_body(),
+                "a stopped worker released the request body"
+            );
+            // A transport can report an ordinary failure after the body gate closes.
+            return Ok(ExternalResult::retryable_not_sent());
+        }
+        assert!(send.begin_body());
+        self.sends.fetch_add(1, Ordering::SeqCst);
+        if self.stop_at == StopAt::AfterBody {
+            self.stop.request();
+        }
+        let mut usage = Usage::measured(3, 1, 4);
+        usage.model = self.binding.wire_model().into();
+        usage.cached = Some(0);
+        usage.quantities.insert(models::CACHE_WRITE.into(), 0);
+        self.binding.pricing().record_cost(&mut usage);
+        Ok(ExternalResult::Applied {
+            physical_evidence: None,
+            output: serde_json::to_value(FakeModel::decision(json!({"decision":"keep"}))).unwrap(),
+            usage,
+            external_id: None,
+        })
+    }
+
+    async fn lookup(&self, _: &ToolContext, _: PreparedModelRequest) -> Result<Lookup> {
+        panic!("an unsent intent must be sent without recovery lookup")
+    }
+}
+
+/// A stopped worker hands off the same operation if its HTTP body has not begun.
+pub async fn stop_at_dispatch_body<S: ControlStore>(first: Arc<S>, second: Arc<S>) {
+    for stop_at in [StopAt::Pending, StopAt::BeforeBody, StopAt::AfterBody] {
+        let stop_before_body = stop_at != StopAt::AfterBody;
+        let account = first
+            .create_account("t", Amount::new(1000, 1000), None)
+            .await
+            .unwrap();
+        let run = first
+            .start(RunSpec::new(
+                "t",
+                &format!("stop-at-body-{stop_at:?}"),
+                account.clone(),
+                "finish",
+            ))
+            .await
+            .unwrap();
+        let claim = first.claim(&run, "first", 0, 100).await.unwrap();
+        let sends = Arc::new(AtomicU64::new(0));
+        let binding =
+            models::resolve("openai/gpt-6-luna", models::OperationKind::Completion).unwrap();
+        let runtime = |store, stop: DispatchStop, stop_at| Runtime {
+            store,
+            model: DispatchStopModel {
+                binding: binding.clone(),
+                sends: sends.clone(),
+                stop: stop.clone(),
+                stop_at,
+            },
+            tools: Vec::<BusinessTool>::new(),
+            policy: DispatchStopPolicy(stop),
+            clock: TestClock::default(),
+            validator: Arc::new(DecisionValidator::default()),
+            finalizer: Arc::new(DecisionFinalizer),
+        };
+        let stop = DispatchStop::default();
+        runtime(first.clone(), stop.clone(), stop_at)
+            .drive_claimed(&claim, &|| stop.is_requested())
+            .await
+            .unwrap();
+        assert_eq!(sends.load(Ordering::SeqCst), u64::from(!stop_before_body));
+        let operations = first.list_operations(&run).await.unwrap();
+        let [original] = operations.as_slice() else {
+            panic!("expected one operation, got {operations:?}");
+        };
+        let balance = first.account(&account).await.unwrap();
+        if stop_before_body {
+            assert!(original.is_unsent_intent(), "{original:?}");
+            assert_eq!(balance.reserved, original.request.reserve);
+        } else {
+            assert!(original.settled);
+            assert_eq!(original.send_count, 1);
+            assert_eq!(balance.used.tokens, 4);
+        }
+        let successor = second.claim(&run, "second", 101, 100).await.unwrap();
+        let resumed = runtime(second.clone(), DispatchStop::default(), StopAt::Never);
+        resumed.clock.set(101);
+        assert_eq!(
+            resumed
+                .drive_claimed(&successor, &|| false)
+                .await
+                .unwrap()
+                .state,
+            RunState::Terminal(Terminal::Succeeded)
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        let operations = second.list_operations(&run).await.unwrap();
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].id, original.id);
+        assert_eq!(operations[0].send_count, 1);
+        assert!(operations[0].settled);
+    }
+}

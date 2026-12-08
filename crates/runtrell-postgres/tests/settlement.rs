@@ -40,6 +40,14 @@ async fn stores_with_capacity(capacity: Capacity) -> (Arc<PgStore>, Arc<PgStore>
 }
 
 #[test]
+fn terminal_claim_backoff() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(async {
+        let (store, restarted) = two_stores().await;
+        settlement_contracts::terminal_claim_backoff(store, restarted).await;
+    });
+}
+#[test]
 fn image_usage_operator_recovery() {
     let _outcomes = runtrell::test_outcomes::guard();
     support::block_on(async {

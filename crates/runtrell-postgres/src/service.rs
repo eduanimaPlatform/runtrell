@@ -2,7 +2,7 @@
 //! Durable dispatch for Runs registered by execution-service admission.
 use crate::{
     engine::{claim_run, fence, get_mut},
-    persistence::{Mode, Scope},
+    persistence::{Mode, SETTLEMENT_DUE, Scope},
     *,
 };
 use sqlx::{Acquire, Postgres, Transaction};
@@ -20,7 +20,7 @@ pub(crate) const SERVICE_READY_CHANNEL: &str = "runtrell_service_ready";
 // Configured limits also account for scopes whose slot rows are seeded lazily.
 fn readiness(schema: &str) -> String {
     format!(
-        "(CASE WHEN s.capacity_scopes IS NULL THEN s.ready_at <= $1::text::numeric
+        "({SETTLEMENT_DUE} AND (CASE WHEN s.capacity_scopes IS NULL THEN s.ready_at <= $1::text::numeric
          ELSE (COALESCE((r.spec->>'deadline')::numeric <= $1::text::numeric, false) OR NOT EXISTS (
            SELECT 1 FROM jsonb_each_text(s.capacity_scopes) AS required(scope, capacity)
            WHERE required.capacity::bigint <=
@@ -32,7 +32,7 @@ fn readiness(schema: &str) -> String {
                     AND owned.lease_until > $1::text::numeric
                     AND (retry.tenant,retry.run_id)<>(s.tenant,s.run_id))
          )) END
-         OR (r.cancel IS NOT NULL AND (s.yield_revision IS NULL OR r.revision > s.yield_revision)))"
+         OR (r.cancel IS NOT NULL AND (s.yield_revision IS NULL OR r.revision > s.yield_revision))))"
     )
 }
 
@@ -421,7 +421,8 @@ impl PgStore {
         let ready = readiness(&self.schema);
         let row = sqlx::query(&format!(
             "WITH work AS (
-               SELECT r.stop,r.cleanup,r.settlement,s.ready_at,
+               SELECT r.stop,r.cleanup,r.settlement,
+                      GREATEST(s.ready_at,(r.settlement_retry->>'next_at')::numeric) AS ready_at,
                       COALESCE(r.lease_until > $1::text::numeric, false) AS active,
                       r.cancel IS NULL AND COALESCE(r.state->>'Waiting' = $2,false) AS operator,
                       {ready} AS ready

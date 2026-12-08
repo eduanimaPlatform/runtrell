@@ -44,3 +44,12 @@ fn tool_schema_diagnostics_obey_tool_input_correction_limit() {
         MemoryStore::default(),
     )));
 }
+
+#[test]
+fn worker_stop_at_body_gate_preserves_the_same_intent() {
+    let store = Arc::new(MemoryStore::default());
+    block_on(driver_contracts::stop_at_dispatch_body(
+        store.clone(),
+        store,
+    ));
+}

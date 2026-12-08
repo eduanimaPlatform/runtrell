@@ -257,4 +257,32 @@ async fn external_workspace_and_derived_bodies_round_trip_through_postgres_metad
             ),
         ],
     );
+    let text = b"external-needle";
+    let metadata = ExternalBody {
+        version_id: "external-text".into(),
+        bytes: text.len() as u64,
+        hash: content_digest(text),
+        media_type: "text/plain".into(),
+    };
+    source
+        .bodies
+        .insert(&access, &metadata, text.to_vec())
+        .unwrap();
+    let store = open();
+    let linked = store
+        .link_external(&access, "notes", None, metadata)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list(&access, None, 10).await.unwrap().entries[1],
+        linked
+    );
+    let page = open()
+        .search(&access, "needle", None, 10, 1024)
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].path, "notes");
+    assert_eq!(page.entries[0].text, "external-needle");
+    assert!(!String::from_utf8_lossy(&backend.payload().await).contains("external-needle"));
 }

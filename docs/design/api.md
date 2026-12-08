@@ -191,7 +191,7 @@ shared limits and recovery without re-executing a saved operation.
 | Workspace `Conflict`, `NotFound` | Repair: refresh list/read revision/digest/cursor or select/create the correct path |
 | Artifact `Conflict`, `NotFound` | Fatal: do not reinterpret missing/inconsistent owned references as workspace CAS |
 | `EDIT_LIMIT`, `PAGE_LIMIT`, `RANGE_LIMIT`, `SEARCH_LIMIT` | Repair: correct argument count/byte range using a safe hint generated from the store policy; limits are unchanged |
-| `INPUT_LIMIT`, `SEARCH_MATCH_TOO_LARGE` | Fatal serialized-input/output resource stop; limits are unchanged |
+| `INPUT_LIMIT`, `SEARCH_MATCH_TOO_LARGE`, `SEARCH_SCAN_LIMIT` | Fatal serialized-input/output resource stop; limits are unchanged |
 | `CAPACITY`, other capacity/identity/metadata errors, decoder errors, unknown invalid codes | Fatal; no guessed classification |
 | `Storage`, `PermissionDenied`, other errors | Fatal; never ask the model to repair host authority or storage |
 
@@ -498,6 +498,10 @@ pub trait Clock: Send + Sync {
 }
 pub trait Policy: Send + Sync {
     fn authorize(&self, run: &RunRecord, target: &str, permission: &str) -> Result<()>;
+    /// Clone the host worker's shared, one-way shutdown signal.
+    fn dispatch_stop(&self) -> Option<DispatchStop> {
+        None
+    }
     /// Selects the quota group for an authorized new operation, including an
     /// image tool or model compaction. Hosts must route the actual provider
     /// call within that group. Recovery and retries keep the stored group.
@@ -754,6 +758,19 @@ pub trait Finalizer: Send + Sync {
         candidate: Value,
         receipt: ValidationReceipt,
     ) -> Result<Completion>;
+
+    /// Confirm an intermediate phase's owner operation before sealing.
+    /// The stable ID survives retry and lease takeover.
+    fn complete_phase(
+        &self,
+        _claim: &Claim,
+        _operation_id: &str,
+        _run: &RunRecord,
+        _candidate: &Value,
+        _receipt: &ValidationReceipt,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Erase phase-owned payloads outside the control store, close old grants,
     /// and return the authorized projection for the next conversation.
@@ -1025,6 +1042,17 @@ pub trait OperationStore: Send + Sync {
         _now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send {
         async { Err(Error::Unsupported("approved operation dispatch".into())) }
+    }
+    /// Roll back the current dispatch when invocation or body release was prevented.
+    /// Keep its operation identity and reservation for takeover.
+    fn defer_unsent(
+        &self,
+        _claim: &Claim,
+        _id: &str,
+        _prior_send_count: u32,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Err(Error::Unsupported("worker dispatch stop".into())) }
     }
     /// Every send, including a proven-not-sent replay, requires a fresh fence.
     /// A replay acquires a send slot again if result recording released it.

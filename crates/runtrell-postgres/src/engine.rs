@@ -54,19 +54,6 @@ pub(crate) fn claim_run(
     now: u64,
     lease: u64,
 ) -> Result<Claim> {
-    if let Some(i) = s.queue.iter().position(|e| e.key == key(h)) {
-        s.queue.remove(i);
-    }
-    acquire(
-        s,
-        SlotRequest {
-            key: format!("active:{}:{}", h.tenant, h.id),
-            tenant: h.tenant.clone(),
-            run: h.id.clone(),
-            kind: OperationKind::Run,
-            provider_quota_group: None,
-        },
-    )?;
     let r = get_mut(s, h)?;
     if lease == 0 {
         return Err(Error::Invalid("zero lease".into()));
@@ -74,6 +61,7 @@ pub(crate) fn claim_run(
     if r.owner.as_ref().is_some_and(|c| now < c.lease_until) {
         return Err(Error::OwnershipLost);
     }
+    r.schedule_terminal_settlement_retry(now)?;
     r.generation = r.generation.checked_add(1).ok_or(Error::Conflict)?;
     let c = Claim {
         run: h.clone(),
@@ -89,6 +77,19 @@ pub(crate) fn claim_run(
         r.state = RunState::Running;
     }
     r.revision += 1;
+    if let Some(i) = s.queue.iter().position(|e| e.key == key(h)) {
+        s.queue.remove(i);
+    }
+    acquire(
+        s,
+        SlotRequest {
+            key: format!("active:{}:{}", h.tenant, h.id),
+            tenant: h.tenant.clone(),
+            run: h.id.clone(),
+            kind: OperationKind::Run,
+            provider_quota_group: None,
+        },
+    )?;
     Ok(c)
 }
 
@@ -177,6 +178,7 @@ pub(crate) fn refresh_settlement(s: &mut Ledger, h: &RunHandle) {
         } else if pending {
             Progress::Pending
         } else {
+            r.settlement_retry = None;
             Progress::Confirmed
         };
     }
@@ -279,6 +281,7 @@ fn start(s: &mut Ledger, mut spec: RunSpec, admitted_child: bool) -> Result<RunH
             stop: Progress::NotRequired,
             cleanup: Progress::NotRequired,
             settlement: Progress::NotRequired,
+            settlement_retry: None,
             delivery: Delivery::None,
             output: None,
             receipt: None,
@@ -839,6 +842,23 @@ impl PgStore {
     }
 }
 impl OperationStore for PgStore {
+    async fn defer_unsent(
+        &self,
+        c: &Claim,
+        id: &str,
+        prior_send_count: u32,
+        now: u64,
+    ) -> Result<()> {
+        self.tx(Scope::Attempt(&c.run, id, false), |s| {
+            fence(s, c, now, false)?;
+            let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
+            op.defer_unsent(c, prior_send_count)?;
+            s.slots.remove(id);
+            Ok(())
+        })
+        .await
+    }
+
     async fn record_lookup_failure(
         &self,
         c: &Claim,

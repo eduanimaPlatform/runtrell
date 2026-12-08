@@ -11,9 +11,28 @@ const FIRST_INPUT: &str = "source-only material";
 const FIRST_TOOL: &str = "source_lookup";
 const NEXT_TOOL: &str = "publish_preview";
 
+#[derive(Default)]
+struct PhaseValidator {
+    validations: AtomicUsize,
+    decision: DecisionValidator,
+}
+
+impl Validator for PhaseValidator {
+    fn validate(&self, run: &RunRecord, output: &Value) -> Result<ValidationReceipt> {
+        if run
+            .active_phase()
+            .is_some_and(|phase| phase.id == "collect")
+        {
+            assert_eq!(self.validations.fetch_add(1, Ordering::SeqCst), 0);
+        }
+        self.decision.validate(run, output)
+    }
+}
+
 struct Handoff {
     prior_workspace: DataStore,
     tries: AtomicUsize,
+    completion_attempts: std::sync::Mutex<Vec<(u64, String)>>,
 }
 
 impl Finalizer for Handoff {
@@ -24,6 +43,31 @@ impl Finalizer for Handoff {
         receipt: ValidationReceipt,
     ) -> Result<Completion> {
         DecisionFinalizer.finalize(run, output, receipt)
+    }
+
+    fn complete_phase(
+        &self,
+        claim: &Claim,
+        operation_id: &str,
+        run: &RunRecord,
+        output: &Value,
+        receipt: &ValidationReceipt,
+    ) -> Result<()> {
+        assert_eq!(run.owner.as_ref(), Some(claim));
+        assert!(run.checkpoint.is_some());
+        assert_eq!(run.spec.input, FIRST_INPUT);
+        assert_eq!(run.active_phase().unwrap().id, "collect");
+        assert_eq!(output, &json!({"decision":"sealed"}));
+        assert!(receipt.passed);
+        assert_eq!(receipt.hash, digest(output));
+        let mut attempts = self.completion_attempts.lock().unwrap();
+        attempts.push((claim.generation, operation_id.into()));
+        if attempts.len() == 1 {
+            return Err(Error::Invalid("unconfirmed owner receipt".into()));
+        }
+        assert_ne!(attempts[0].0, claim.generation);
+        assert_eq!(attempts[0].1, operation_id);
+        Ok(())
     }
 
     fn prepare_next_phase(&self, run: &RunRecord, seal: &PhaseSeal) -> Result<PhaseInput> {
@@ -67,7 +111,7 @@ pub async fn intermediate_completion_reopens_only_after_purge<S: ControlStore>(
         },
     ];
     let run = store.start(spec.clone()).await.unwrap();
-    let first = store.claim(&run, "first", 0, 100).await.unwrap();
+    let initial = store.claim(&run, "initial", 0, 1).await.unwrap();
     let prior_workspace = DataStore::memory(StoragePolicy::default());
     let prior_access = Access::owner(Namespace {
         owner: run.clone(),
@@ -98,15 +142,27 @@ pub async fn intermediate_completion_reopens_only_after_purge<S: ControlStore>(
         tools: vec![BusinessTool::new(FIRST_TOOL), BusinessTool::new(NEXT_TOOL)],
         policy: FakePolicy::default(),
         clock: clock.clone(),
-        validator: Arc::new(DecisionValidator::default()),
+        validator: Arc::new(PhaseValidator::default()),
         finalizer: Arc::new(Handoff {
             prior_workspace: prior_workspace.clone(),
             tries: AtomicUsize::new(0),
+            completion_attempts: Default::default(),
         }),
     };
+    let pending = runtime.drive(&initial).await.unwrap();
+    assert!(matches!(pending.state, RunState::Waiting(_)));
+    assert!(pending.pending_phase().is_none());
+    assert!(pending.checkpoint.is_some());
+    assert_eq!(pending.spec.input, FIRST_INPUT);
+    assert_eq!(pending.active_phase().unwrap().id, "collect");
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+
+    clock.set(1);
+    runtime.store = reopened.clone();
+    let first = reopened.claim(&run, "first", 1, 100).await.unwrap();
     // Fix the heartbeat request before seal and observe it after commit. This
     // is the order of a heartbeat whose locked read is serialized behind seal.
-    let renewal = reopened.renew(&first, 0, 100);
+    let renewal = reopened.renew(&first, 1, 100);
     let sealed = runtime.drive(&first).await.unwrap();
     assert_eq!(renewal.await, Ok(RenewOutcome::Released));
     assert_eq!(reopened.get(&run).await.unwrap(), sealed);

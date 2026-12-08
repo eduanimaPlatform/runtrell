@@ -128,7 +128,7 @@ const SCHEMA_TABLES: [&str; 17] = [
     "executions",
     "service_runs",
 ];
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 impl PgStore {
     fn new(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
@@ -361,15 +361,15 @@ impl PgStore {
         if !has_attempt_columns {
             return Err(Error::NotFound);
         }
-        let has_erasure: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname = 'erasure' AND NOT attisdropped)",
+        let has_run_columns: bool = sqlx::query_scalar(
+            "SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = to_regclass($1) \
+             AND attname IN ('erasure', 'settlement_retry') AND NOT attisdropped",
         )
         .bind(format!("{}.runs", store.schema))
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| storage("PgStore::connect", e))?;
-        if !has_erasure {
+        if !has_run_columns {
             return Err(Error::NotFound);
         }
         let has_capacity_scopes: bool = sqlx::query_scalar(

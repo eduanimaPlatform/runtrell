@@ -1,4 +1,4 @@
-# PostgreSQL adapter (schema 10)
+# PostgreSQL adapter (schema 11)
 
 Phase seals are stored on the Run row. The seal transaction retires previous
 attempt payloads under the Run lock, releases the old claim and slot, and queues
@@ -124,7 +124,7 @@ The host owns the `PgPool` and tracing subscriber. It must disable sqlx statemen
 
 For example, a `tracing_subscriber::filter::Targets` filter can set `sqlx` to `LevelFilter::OFF` while enabling `runtrell_postgres::storage` at `LevelFilter::ERROR`. The `sqlx` target prefix covers query and `sqlx::postgres::notice` events. `storage_canary_host_filter_suppresses_sqlx_query_and_notice` exercises this at a TRACE default level with both canary SQL and a PostgreSQL warning.
 
-Provision database schema version 10 in an empty schema. The Run and checkpoint wire schema remains version 1.
+Provision database schema version 11 in an empty schema. The Run and checkpoint wire schema remains version 1.
 
 Call `PgStore::initialize` with a schema owner role to apply migrations, store
 the capacity configuration and seed shared permits in one transaction. To
@@ -139,18 +139,29 @@ or underscore, have at most 63 bytes and cannot begin with `pg_`. The adapter
 validates and quotes identifiers and binds values. The host supplies the pool
 and manages the PostgreSQL deployment.
 
+Schema 11 adds the nullable `runs.settlement_retry` record. A terminal
+Run with outstanding settlement is immediately eligible for its first recovery
+claim. Each such claim records the earliest time of the next claim and doubles
+the interval, starting at 4 seconds and capped at 120 seconds. A live lease
+still takes precedence. The PostgreSQL service scheduler skips these Runs
+until they are due. An embedded host can pass its Unix millisecond clock to
+`PgStore::recovery_candidates(now)`. A direct claim made before the stored time
+returns `Error::Pending("terminal settlement")`. When all operations settle,
+the store clears the retry record. Operation reservations, lookup evidence,
+and owner-authorized settlement retain their existing lifecycle.
+
 ## 接続専用入口（connect）と必要権限
 
-`connect(pool, schema, capacity)` verifies schema version 10 and matching
+`connect(pool, schema, capacity)` verifies schema version 11 and matching
 capacity in `schema_config`. It checks for the required tables and columns
 through the PostgreSQL catalog. A missing required table or column returns
-`NotFound`. Initialize version 10 in a fresh schema.
+`NotFound`. Initialize version 11 in a fresh schema.
 
 | 状況 | 結果 |
 |---|---|
 | schemaまたはtable、`schema_config`行が無い | `NotFound` |
 | schemaへのUSAGE、または`schema_config`のSELECTが無い | `PermissionDenied` |
-| version differs from 10 | `Unsupported("postgres schema")` |
+| version differs from 11 | `Unsupported("postgres schema")` |
 | 渡したCapacityが保存済みと異なる | `Conflict` |
 | schema識別子が不正 | `Invalid`（SQL実行前） |
 
@@ -284,7 +295,7 @@ delivered warnings in JSONB columns on `budget_accounts`. It updates the
 accounts in the same transaction and follows the existing ancestor lock order.
 Run policy lives in the spec. Priority and fairness weight live in
 `queue_entries.scheduling`. The scheduler uses the same `budget::queue_index`
-as the memory store. Provision schema 10 in an empty namespace.
+as the memory store. Provision schema 11 in an empty namespace.
 
 ## Host-owned transaction
 

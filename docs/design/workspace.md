@@ -164,10 +164,24 @@ checkpoint receipts use their separate class capacity. If a host implements
 and saved metadata no longer reference the derived version. Reclaim
 unreferenced puts with host-side lifecycle management, including puts whose
 namespace CAS failed. Linking, unlinking and erasing run metadata do not
-delete the host's original file versions. Text search and exact replacement
-operate on inline workspace entries.
+delete the host's original file versions.
+
+Workspace listing includes linked versions by path and reads only metadata.
+Text search considers inline and linked bodies in path and line order. The
+same namespace grants apply, and the body source authorizes each external range.
+Search uses the verified range reader and never writes linked content into the
+workspace. It skips bodies that are not UTF-8 or that contain a NUL byte.
+Exact replacement still requires an inline entry.
+
+Each search page scans at most the configured Workspace class capacity
+(16 MiB by default), including bytes read to verify an external version.
+Each external range is limited by `StoragePolicy::max_read`. A page can be
+empty and still have a continuation cursor when it reaches the scan budget.
+A single body larger than the scan budget returns `SEARCH_SCAN_LIMIT`. Use
+the cursor from the previous page with the same query and workspace revision.
+The separate `max_bytes` argument limits the serialized result page.
 
 Create a fresh namespace store for schema 4 and relink originals before
-starting new Runs. Schema 3 metadata is rejected. The PostgreSQL control and
-queue SQL schema remains 10. Neither the range source nor a PostgreSQL body
+starting new Runs. Schema 3 metadata is rejected. PostgreSQL control and
+queue schema 11 is initialized separately. Neither the range source nor a PostgreSQL body
 table is required for hosts using inline storage only.
