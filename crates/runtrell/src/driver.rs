@@ -19,6 +19,7 @@ mod host;
 mod progress;
 
 const MAX_TOOL_INPUT_CORRECTIONS: u64 = 8;
+const PENDING_PHASE_COMPLETION: &str = "pending_phase_completion";
 // Allow a 20 s send, 60 s lease takeover, 20 s retry, and 20 s for
 // scheduling and persistence. The run deadline still caps dispatch.
 const MODEL_OUTCOME_RETRY_WINDOW_MS: u64 = 120_000;
@@ -706,6 +707,10 @@ impl<
         if op.request.extension_expired(now) && !recovery {
             return bx(|| self.store.abort_unsent(c, &op.id, now)).await;
         }
+        let stop = self.policy.dispatch_stop();
+        if stop.as_ref().is_some_and(DispatchStop::is_requested) {
+            return Err(Error::WorkerStopping);
+        }
         if let Err(error) = bx(|| self.dispatch_commit(c, &op, permit, now)).await {
             if matches!(
                 error,
@@ -715,18 +720,29 @@ impl<
             }
             return Err(error);
         }
+        if stop.as_ref().is_some_and(DispatchStop::is_requested) {
+            return bx(|| self.defer_dispatch(c, &op)).await;
+        }
         self.observe_dispatch(&op);
-        ctx.managed_send = ManagedSend::new(c, &op);
+        ctx.managed_send = ManagedSend::new(c, &op, stop);
         let send = ctx.managed_send.clone();
         let mut started = false;
-        let invoked = Box::pin(self.bounded(
+        let invocation = Box::pin(self.bounded(
             async {
                 started = true;
                 invoke(ctx).await
             },
             deadline,
-        ))
-        .await;
+        ));
+        let invoked = if let Some(send) = &send {
+            tokio::select! {
+                biased;
+                () = send.wait_for_stop_before_body() => None,
+                result = invocation => result,
+            }
+        } else {
+            invocation.await
+        };
         let domain_error = op.request.kind != OperationKind::Sandbox;
         let result = match invoked {
             Some(Ok(result)) if !op.request.matches_extension_receipt(&result) => {
@@ -759,7 +775,17 @@ impl<
                 AmbiguityReason::InvocationInterrupted,
             ),
         };
+        if send.as_ref().is_some_and(ManagedSend::stopped_before_body) {
+            return bx(|| self.defer_dispatch(c, &op)).await;
+        }
         bx(|| self.persist_result(c, &op, result)).await
+    }
+
+    async fn defer_dispatch(&self, claim: &Claim, op: &Operation) -> Result<ExternalResult> {
+        self.store
+            .defer_unsent(claim, &op.id, op.send_count, self.clock.now())
+            .await?;
+        Err(Error::WorkerStopping)
     }
 
     fn lookup_error(error: Error) -> Lookup {
@@ -996,6 +1022,7 @@ impl<
     /// Drive an already reserved Run through durable steps. The dispatcher owns
     /// the Run slot and hands it back with the claim. The stop predicate is
     /// sampled before starting another step after the previous one is saved.
+    /// Supply a shared signal through the policy to stop at dispatch as well.
     pub async fn drive_claimed(
         &self,
         c: &Claim,
@@ -1120,7 +1147,7 @@ impl<
         enqueue_capacity_wait: bool,
     ) -> Result<RunRecord> {
         if let Err(e) = &result {
-            if e == &Error::Closed {
+            if matches!(e, Error::Closed | Error::WorkerStopping) {
                 return bx(|| self.store.get(&c.run)).await;
             }
             if let Error::Pending(reason) = e {
@@ -1220,6 +1247,15 @@ impl<
             {
                 return Err(Error::Pending("children".into()));
             }
+        }
+        if r.checkpoint
+            .as_ref()
+            .is_some_and(|cp| cp.payload.get(PENDING_PHASE_COMPLETION).is_some())
+        {
+            if stopping() {
+                return bx(|| self.store.check(c, self.clock.now(), false)).await;
+            }
+            return bx(|| self.complete_phase(c)).await;
         }
         if let Some(stop) = r
             .checkpoint
@@ -1506,11 +1542,15 @@ impl<
             .await;
         }
         if current.next_phase().is_some() {
-            return bx(|| {
+            let mut checkpoint = current.checkpoint.clone().ok_or(Error::Conflict)?;
+            checkpoint.payload[PENDING_PHASE_COMPLETION] =
+                serde_json::to_value((output, receipt)).map_err(|_| Error::Storage)?;
+            bx(|| {
                 self.store
-                    .seal_phase(c, current.revision, output, receipt, self.clock.now())
+                    .checkpoint(c, current.revision, checkpoint, self.clock.now())
             })
-            .await;
+            .await?;
+            return bx(|| self.complete_phase(c)).await;
         }
         let finalizer = self.finalizer.clone();
         let completion =
@@ -1519,6 +1559,47 @@ impl<
                 .map_err(|_| Error::Storage)??;
         bx(|| self.store.finalize(c, completion, self.clock.now())).await?;
         bx(|| self.store.get(&c.run)).await
+    }
+
+    async fn complete_phase(&self, c: &Claim) -> Result<RunRecord> {
+        let run = bx(|| self.store.check(c, self.clock.now(), true)).await?;
+        self.policy.authorize(&run, "finalize", "finalize")?;
+        bx(|| self.store.finalization_allowed(c, self.clock.now())).await?;
+        let candidate = run
+            .checkpoint
+            .as_ref()
+            .and_then(|cp| cp.payload.get(PENDING_PHASE_COMPLETION))
+            .ok_or(Error::Conflict)?;
+        let (output, receipt): (Value, ValidationReceipt) =
+            serde_json::from_value(candidate.clone()).map_err(|_| Error::Conflict)?;
+        check_receipt(&run, &output, &receipt)?;
+        if !receipt.passed || run.next_phase().is_none() {
+            return Err(Error::Conflict);
+        }
+        let operations = bx(|| self.store.list_operations(&c.run)).await?;
+        crate::phase::check_phase_operations(&run, operations.iter())?;
+        let revision = run.revision;
+        let run = bx(|| self.store.check(c, self.clock.now(), true)).await?;
+        if run.revision != revision {
+            return Err(Error::Conflict);
+        }
+        let phase = &run.active_phase().ok_or(Error::Conflict)?.id;
+        let claim = run.owner.clone().ok_or(Error::OwnershipLost)?;
+        let operation_id = digest(&serde_json::json!(["phase_completion", run.handle, phase]));
+        let finalizer = self.finalizer.clone();
+        let confirmation = tokio::task::spawn_blocking(move || {
+            finalizer.complete_phase(&claim, &operation_id, &run, &output, &receipt)?;
+            Ok::<_, Error>((output, receipt))
+        })
+        .await;
+        let Ok(Ok((output, receipt))) = confirmation else {
+            return Err(Error::Pending("phase completion receipt".into()));
+        };
+        bx(|| {
+            self.store
+                .seal_phase(c, revision, output, receipt, self.clock.now())
+        })
+        .await
     }
 
     async fn resume_phase(&self, c: &Claim, run: RunRecord) -> Result<RunRecord> {

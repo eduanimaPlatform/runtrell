@@ -36,5 +36,6 @@ async fn model_outcome_recovery() {
     ] {
         recover_model_outcome(first.clone(), second.clone(), case).await;
     }
+    runtrell_testkit::driver_contracts::stop_at_dispatch_body(first.clone(), second).await;
     model_http_rejection(first).await;
 }

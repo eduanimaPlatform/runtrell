@@ -108,10 +108,20 @@ policy and a tool allowlist. An empty allowlist gives a tool-free phase. Use
 Tool adapters also check the current claim and scope saved results to the phase.
 The runtime intersects the allowlist with live host authorization.
 
-A passing intermediate submission seals the validated output and receipt in the
-Run. In the same transaction the control store purges the phase transcript,
-retires operation payloads and fences the old claim. A new claim resumes from
-the seal. The host acknowledges deletion of phase-owned copies outside the
+The runtime checkpoints a passing intermediate submission and calls
+`Finalizer::complete_phase` under the current claim. A host can use this hook
+to perform an owner operation before the phase is sealed. Return success once
+the owner confirms its receipt. Use the supplied operation ID to look up or
+retry the same operation if the outcome is unknown, and the claim to fence
+host-side writes. The operation ID and validated candidate survive lease
+takeover. A hook error leaves the phase open with its input and checkpoint
+available for retry. The runtime reuses the saved validation receipt when it
+retries the hook. The default hook succeeds for hosts with no such operation.
+
+After the hook succeeds, the control store seals the validated output and receipt,
+purges the phase transcript, retires operation payloads and fences the old claim
+in one transaction. A new claim resumes from the seal. The host fences the
+retired generation, acknowledges deletion of phase-owned copies outside the
 control store and builds the next phase's explicitly authorized input. The
 runtime opens a fresh conversation only after this acknowledgement commits.
 Artifact references in the sealed output identify immutable, readable content.

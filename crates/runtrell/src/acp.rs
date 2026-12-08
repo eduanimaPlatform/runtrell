@@ -129,6 +129,10 @@ impl<P: Policy> Policy for AcpPolicy<P> {
         self.inner.authorize(run, target, permission)
     }
 
+    fn dispatch_stop(&self) -> Option<crate::DispatchStop> {
+        self.inner.dispatch_stop()
+    }
+
     fn provider_quota_group(
         &self,
         run: &RunRecord,

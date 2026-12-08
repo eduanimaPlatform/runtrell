@@ -11,6 +11,17 @@
 | 7 checkpoint | protocol状態、公開履歴、operation cursor、context版 | CAS commit後次判断。結果保存済み/CP未保存なら台帳結果を再適用 |
 | 8 確定 | 検証hash/入力版/設定版、安定completion ID、Run終端 | Finalizer後CAS。Artifact seal、Run、業務反映・配送は別receipt |
 
+A worker can provide a shared `DispatchStop` through `Policy::dispatch_stop`.
+Request it when drain starts, and use the same signal for the
+`Runtime::drive_claimed` step predicate. When dispatch has committed and a stop
+wins before invocation or managed body release, the store reopens the intent
+under the current claim, preserves its reservation and frees its send slot.
+The next claim resumes from the saved intent under the ordinary send fence.
+For tracked HTTP, `ManagedSend::begin_body` orders first body release against
+the stop request. An already released body follows the existing grace and
+reconciliation path. Custom tracked adapters call `authorize_tracked` and
+withhold the required first body frame unless `begin_body` succeeds.
+
 NotFound再送は、同じscope・retention内の未実行保証がある場合だけ。同じrequest bytes、output cap、attempt、予約を再利用する。Lookup後に所有権・取消・deadline・認可を再検査する。古いowner更新はOwnershipLost。遅延外部応答は破棄せず現ownerのlookupへ収束させる。任意外部サービスのexactly-onceは保証しない。別Run間の効果key/digestは業務ownerが冪等処理し、runtimeの操作台帳とは別に検証する。
 
 取消・期限後は新規送信を止める。lookup/record/settlement/cleanupは業務開始と別の継続経路。停止不能・未知料金・残diskは終端Runと独立して未完了を残す。保存失敗の注入はtransaction適用前に失敗させ、部分更新を残さない。MemoryStoreのclone共有はworker再生成を試験するだけでOS再起動を試験しない。

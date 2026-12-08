@@ -1705,67 +1705,104 @@ impl WorkspaceStore for DataStore {
             {
                 return Err(invalid("SEARCH_LIMIT"));
             }
-            this.tx(a, false, |s| {
-                let start = decode_cursor(cursor, s.revision)?;
-                let mut index = 0;
-                let mut entries = Vec::new();
-                let mut truncated = false;
-                let mut next_index = start;
-                'files: for (path, file) in &s.files {
-                    let StoredBody::Inline(bytes) = &file.body else {
-                        continue;
-                    };
-                    if content_digest(bytes) != file.version.hash {
-                        return Err(Error::Storage);
+            let (revision, files) = this.tx(a, false, |s| Ok((s.revision, s.files.clone())))?;
+            let (start_file, start_line) = match cursor {
+                None => (0, 0),
+                Some(cursor) => {
+                    let (position, line) =
+                        cursor.rsplit_once(':').ok_or_else(|| invalid("CURSOR"))?;
+                    (
+                        decode_cursor(Some(position.into()), revision)?,
+                        line.parse::<usize>().map_err(|_| invalid("CURSOR"))?,
+                    )
+                }
+            };
+            if start_file > files.len() {
+                return Err(invalid("CURSOR"));
+            }
+            let scan_limit = this.class(DataClass::Workspace)?.max_bytes;
+            let mut remaining = scan_limit;
+            let mut entries = Vec::new();
+            let mut next = None;
+            // Keep the cursor length constant within the revision so that the
+            // serialized result check covers any subsequent resume position.
+            let file_width = files.len().to_string().len();
+            let line_width = scan_limit.to_string().len();
+            let cursor_at = |file: usize, line: usize| {
+                format!("{revision}:{file:0file_width$}:{line:0line_width$}")
+            };
+            'files: for (file_index, (path, file)) in files.into_iter().enumerate().skip(start_file)
+            {
+                let size = usize::try_from(file.version.bytes)
+                    .map_err(|_| invalid("SEARCH_SCAN_LIMIT"))?;
+                if size > scan_limit {
+                    return Err(invalid("SEARCH_SCAN_LIMIT"));
+                }
+                if size > remaining {
+                    next = Some(cursor_at(file_index, 0));
+                    break;
+                }
+                remaining -= size;
+                let bytes = match file.body {
+                    StoredBody::Inline(bytes) => {
+                        if content_digest(&bytes) != file.version.hash {
+                            return Err(Error::Storage);
+                        }
+                        bytes
                     }
-                    let Ok(text) = std::str::from_utf8(bytes) else {
-                        continue;
-                    };
-                    if text.contains('\0') {
+                    StoredBody::External(body) => {
+                        this.verified_range(a, &body, 0..body.bytes, this.policy.max_read)?
+                    }
+                };
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                if text.contains('\0') {
+                    continue;
+                }
+                let skip = if file_index == start_file {
+                    start_line
+                } else {
+                    0
+                };
+                for (line, text) in text.lines().enumerate().skip(skip) {
+                    if !text.contains(query) {
                         continue;
                     }
-                    for (line, text) in text.lines().enumerate() {
-                        if !text.contains(query) {
-                            continue;
+                    let resume = cursor_at(file_index, line);
+                    if entries.len() == limit {
+                        next = Some(resume);
+                        break 'files;
+                    }
+                    entries.push(Match {
+                        path: path.clone(),
+                        line: line + 1,
+                        text: text.into(),
+                    });
+                    let trial_page = Page {
+                        entries,
+                        next: Some(resume),
+                        truncated: true,
+                    };
+                    let fits = serde_json::to_vec(&trial_page)
+                        .map_err(|_| Error::Storage)?
+                        .len()
+                        <= max_bytes;
+                    entries = trial_page.entries;
+                    if !fits {
+                        entries.pop();
+                        if entries.is_empty() {
+                            return Err(invalid("SEARCH_MATCH_TOO_LARGE"));
                         }
-                        if index < start {
-                            index += 1;
-                            continue;
-                        }
-                        let m = Match {
-                            path: path.clone(),
-                            line: line + 1,
-                            text: text.into(),
-                        };
-                        let mut trial = entries.clone();
-                        trial.push(m.clone());
-                        let trial_page = Page {
-                            entries: trial,
-                            next: Some(format!("{}:{}", s.revision, index + 1)),
-                            truncated: true,
-                        };
-                        if entries.len() == limit
-                            || serde_json::to_vec(&trial_page)
-                                .map_err(|_| Error::Storage)?
-                                .len()
-                                > max_bytes
-                        {
-                            if entries.is_empty() {
-                                return Err(invalid("SEARCH_MATCH_TOO_LARGE"));
-                            }
-                            truncated = true;
-                            break 'files;
-                        }
-                        entries.push(m);
-                        index += 1;
-                        next_index = index;
+                        next = trial_page.next;
+                        break 'files;
                     }
                 }
-                Ok(Page {
-                    entries,
-                    next: truncated.then(|| format!("{}:{next_index}", s.revision)),
-                    truncated,
-                })
+            }
+            Ok(Page {
+                entries,
+                truncated: next.is_some(),
+                next,
             })
         })
         .await

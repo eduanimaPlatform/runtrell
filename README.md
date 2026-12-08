@@ -98,7 +98,7 @@ they touch; see [docs/design/postgres.md](docs/design/postgres.md).
 
 ## Execution service
 
-Provision a fresh PostgreSQL schema version 10 with
+Provision a fresh PostgreSQL schema version 11 with
 `runtrell_service::Store::initialize`. Mount both transports from a single
 `runtrell_service::Service` with a host policy that authenticates callers,
 derives runtime specifications from verified submission bodies and authorizes artifact references.

@@ -2711,7 +2711,7 @@ dependencies = [
 
 [[package]]
 name = "runtrell"
-version = "0.13.0-rc.16"
+version = "0.13.0-rc.17"
 dependencies = [
  "agent-client-protocol",
  "axum",
@@ -2742,7 +2742,7 @@ dependencies = [
 
 [[package]]
 name = "runtrell-postgres"
-version = "0.13.0-rc.16"
+version = "0.13.0-rc.17"
 dependencies = [
  "axum",
  "libc",
@@ -2761,7 +2761,7 @@ dependencies = [
 
 [[package]]
 name = "runtrell-protocol"
-version = "0.13.0-rc.16"
+version = "0.13.0-rc.17"
 dependencies = [
  "base64 0.22.1",
  "fastrand",
@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "runtrell-providers"
-version = "0.13.0-rc.16"
+version = "0.13.0-rc.17"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2801,7 +2801,7 @@ dependencies = [
 
 [[package]]
 name = "runtrell-service"
-version = "0.13.0-rc.16"
+version = "0.13.0-rc.17"
 dependencies = [
  "async-stream",
  "axum",
@@ -2830,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "runtrell-testkit"
-version = "0.13.0-rc.16"
+version = "0.13.0-rc.17"
 dependencies = [
  "agent-client-protocol",
  "axum",
@@ -4523,7 +4523,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.13.0-rc.16"
+version = "0.13.0-rc.17"
 dependencies = [
  "proc-macro2",
  "runtrell",

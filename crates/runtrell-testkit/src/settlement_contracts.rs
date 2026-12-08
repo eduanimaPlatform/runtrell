@@ -46,6 +46,83 @@ async fn resume<S: ControlStore>(store: &S, run: &RunHandle, now: u64) -> Result
     .await
 }
 
+/// Check exponential terminal reconciliation claims against the same durable ledger.
+pub async fn terminal_claim_backoff<S: ControlStore>(first: Arc<S>, reopened: Arc<S>) {
+    let account = first
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = first
+        .start(RunSpec::new(
+            "t",
+            "terminal-backoff",
+            account.clone(),
+            "answer",
+        ))
+        .await
+        .unwrap();
+    let claim = first.claim(&run, "owner", 0, 10).await.unwrap();
+    let reservation = Amount::new(10, 10);
+    let request = DispatchRequest::new("tool", OperationKind::Tool, "fake", json!({}), reservation);
+    let op = first.begin(&claim, request, 0).await.unwrap();
+    first.mark_sent(&claim, &op.id, 0).await.unwrap();
+    let terminal = Terminal::OutcomeUnknown("lookup pending".into());
+    first.terminate(&claim, terminal.clone(), 1).await.unwrap();
+
+    let mut now = 10;
+    for delay in [4_000, 8_000, 16_000, 32_000, 64_000, 120_000, 120_000] {
+        let retry = reopened.claim(&run, "reconciler", now, 10).await.unwrap();
+        assert!(retry.generation > claim.generation);
+        assert_eq!(
+            first.get(&run).await.unwrap().settlement_retry,
+            Some(SettlementRetry {
+                next_at: now + delay,
+                delay_ms: delay
+            }),
+        );
+        assert_eq!(
+            first.claim(&run, "too early", now + delay - 1, 10).await,
+            Err(Error::Pending("terminal settlement".into())),
+            "delay={delay}",
+        );
+        assert_eq!(first.account(&account).await.unwrap().reserved, reservation);
+        assert_eq!(
+            first.get(&run).await.unwrap().state,
+            RunState::Terminal(terminal.clone())
+        );
+        now += delay;
+    }
+    let result = ExternalResult::Applied {
+        output: json!({}),
+        external_id: Some("tool-result".into()),
+        usage: Usage::measured(1, 1, 1),
+        physical_evidence: None,
+    };
+    let retry = first.claim(&run, "last lookup", now, 10).await.unwrap();
+    first
+        .record(&retry, &op.id, result.clone(), now)
+        .await
+        .unwrap();
+    let saved = reopened.list_operations(&run).await.unwrap().pop().unwrap();
+    assert!(saved.settled);
+    assert_eq!(saved.result, Some(result));
+    assert_eq!(
+        reopened.account(&account).await.unwrap().reserved,
+        Amount::default()
+    );
+    let settled = reopened.get(&run).await.unwrap();
+    assert_eq!(settled.settlement, Progress::Confirmed);
+    assert!(settled.settlement_retry.is_none());
+    reopened.claim(&run, "cleanup", now + 10, 10).await.unwrap();
+    expect(
+        &run,
+        ExpectedOutcome {
+            terminal_unknown: true,
+            ..ExpectedOutcome::default()
+        },
+    );
+}
+
 pub const MODEL: &str = "gpt-image-2.5-sunburst";
 /// GPT Image 2.5 Standard rates, integer micro-USD per million tokens.
 pub fn rates() -> Price {

@@ -315,15 +315,30 @@ pub fn retire_phase_operations(
     operations: &mut BTreeMap<String, Operation>,
     run: &RunRecord,
 ) -> Result<()> {
+    check_phase_operations(run, operations.values())?;
     for op in operations
-        .values()
+        .values_mut()
+        .filter(|op| op.run == run.handle && !op.retired)
+    {
+        op.clear_transcript();
+        op.retired = true;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_phase_operations<'a>(
+    run: &RunRecord,
+    operations: impl Iterator<Item = &'a Operation> + Clone,
+) -> Result<()> {
+    for op in operations
+        .clone()
         .filter(|op| op.run == run.handle && !op.retired)
     {
         if !op.transcript_purge_ready() {
             return Err(Error::Pending("external reconciliation".into()));
         }
         if op.state == OperationState::Failed
-            && !operations.values().any(|later| {
+            && !operations.clone().any(|later| {
                 later.run == op.run
                     && later.request.key == op.request.key
                     && later.request.attempt > op.request.attempt
@@ -332,13 +347,6 @@ pub fn retire_phase_operations(
         {
             reject_unacknowledged_failure(op, run)?;
         }
-    }
-    for op in operations
-        .values_mut()
-        .filter(|op| op.run == run.handle && !op.retired)
-    {
-        op.clear_transcript();
-        op.retired = true;
     }
     Ok(())
 }

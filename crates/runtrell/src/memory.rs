@@ -336,6 +336,7 @@ fn refresh_settlement(s: &mut Ledger, h: &RunHandle) {
         } else if pending {
             Progress::Pending
         } else {
+            r.settlement_retry = None;
             Progress::Confirmed
         };
     }
@@ -447,6 +448,7 @@ fn start(
             stop: Progress::NotRequired,
             cleanup: Progress::NotRequired,
             settlement: Progress::NotRequired,
+            settlement_retry: None,
             delivery: Delivery::None,
             output: None,
             receipt: None,
@@ -742,20 +744,6 @@ impl RunStore for MemoryStore {
     }
     async fn claim(&self, h: &RunHandle, worker: &str, now: u64, lease: u64) -> Result<Claim> {
         self.tx(|s| {
-            if let Some(i) = s.queue.iter().position(|e| e.key == key(h)) {
-                s.queue.remove(i);
-            }
-            acquire(
-                s,
-                &self.capacity,
-                SlotRequest {
-                    provider_quota_group: None,
-                    key: format!("active:{}:{}", h.tenant, h.id),
-                    tenant: h.tenant.clone(),
-                    run: h.id.clone(),
-                    kind: OperationKind::Run,
-                },
-            )?;
             let r = get_mut(s, h)?;
             if lease == 0 {
                 return Err(Error::Invalid("zero lease".into()));
@@ -763,6 +751,7 @@ impl RunStore for MemoryStore {
             if r.owner.as_ref().is_some_and(|c| now < c.lease_until) {
                 return Err(Error::OwnershipLost);
             }
+            r.schedule_terminal_settlement_retry(now)?;
             r.generation = r.generation.checked_add(1).ok_or(Error::Conflict)?;
             let c = Claim {
                 run: h.clone(),
@@ -778,6 +767,20 @@ impl RunStore for MemoryStore {
                 r.state = RunState::Running;
             }
             r.revision += 1;
+            if let Some(i) = s.queue.iter().position(|e| e.key == key(h)) {
+                s.queue.remove(i);
+            }
+            acquire(
+                s,
+                &self.capacity,
+                SlotRequest {
+                    provider_quota_group: None,
+                    key: format!("active:{}:{}", h.tenant, h.id),
+                    tenant: h.tenant.clone(),
+                    run: h.id.clone(),
+                    kind: OperationKind::Run,
+                },
+            )?;
             Ok(c)
         })
     }
@@ -1095,6 +1098,22 @@ impl MemoryStore {
     }
 }
 impl OperationStore for MemoryStore {
+    async fn defer_unsent(
+        &self,
+        c: &Claim,
+        id: &str,
+        prior_send_count: u32,
+        now: u64,
+    ) -> Result<()> {
+        self.tx(|s| {
+            fence(s, c, now, false)?;
+            let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
+            op.defer_unsent(c, prior_send_count)?;
+            s.slots.remove(id);
+            Ok(())
+        })
+    }
+
     async fn record_lookup_failure(
         &self,
         c: &Claim,

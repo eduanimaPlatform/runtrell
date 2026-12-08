@@ -79,6 +79,115 @@ async fn atomic_claim_rollback_and_generation_handoff() {
     assert_eq!(first.slot_count(OperationKind::Run).await.unwrap(), 1);
 }
 
+#[tokio::test]
+async fn terminal_settlement_delay_leaves_other_service_runs_eligible() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = format!("service_settlement_{}", uuid::Uuid::new_v4().simple());
+    let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let account = store
+        .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start_service_in(
+            &mut tx,
+            RunSpec::new("tenant", "terminal-check", account.clone(), "input"),
+            "source",
+            1,
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let claim = store.claim_next("owner", 1, 10).await.unwrap().unwrap();
+    let reservation = Amount::new(10, 10);
+    let req = DispatchRequest::new(
+        "tool",
+        OperationKind::Tool,
+        "fake",
+        serde_json::json!({}),
+        reservation,
+    );
+    let op = store.begin(&claim, req, 1).await.unwrap();
+    store.mark_sent(&claim, &op.id, 1).await.unwrap();
+    store
+        .terminate(&claim, Terminal::Failed("business ended".into()), 1)
+        .await
+        .unwrap();
+    store.handoff(&claim, "terminal", 2, 1).await.unwrap();
+
+    let recovery = store.claim_next("reconcile", 2, 10).await.unwrap().unwrap();
+    assert_eq!(recovery.run, run);
+    store.handoff(&recovery, "settlement", 3, 2).await.unwrap();
+
+    let reopened = PgStore::connect(pool.clone(), &schema, Capacity::default())
+        .await
+        .unwrap();
+    assert!(
+        !reopened
+            .recovery_candidates(3)
+            .await
+            .unwrap()
+            .contains(&run)
+    );
+    assert!(
+        reopened
+            .recovery_candidates(4_002)
+            .await
+            .unwrap()
+            .contains(&run)
+    );
+    let metrics = reopened.service_metrics(3).await.unwrap();
+    assert_eq!(
+        (
+            metrics.delayed,
+            metrics.pending_settlement,
+            metrics.run_slots
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        reopened.account(&account).await.unwrap().reserved,
+        reservation
+    );
+    let mut tx = pool.begin().await.unwrap();
+    let other = reopened
+        .start_service_in(
+            &mut tx,
+            RunSpec::new("tenant", "other-run", account, "input"),
+            "source",
+            3,
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let next = reopened
+        .claim_next("worker", 3, 100_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.run, other);
+    assert!(
+        reopened
+            .claim_next("worker", 4_001, 10)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let due = reopened
+        .claim_next("worker", 4_002, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(due.run, run);
+}
+
 use runtrell_postgres::{RunHandler, WorkerLimits, WorkerResources, WorkerYield, run_worker};
 use runtrell_testkit::TestClock;
 use std::{

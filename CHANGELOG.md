@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.0-rc.17
+
+- Search linked and inline workspace text in path and line order through
+  a bounded scan of verified ranges.
+- Allow a host to confirm a receipted owner operation with a stable ID
+  before an intermediate phase seals.
+- Back off reacquisition of terminal runs that are still settling.
+  Initialize PostgreSQL schema 11 in an empty schema and pass the current
+  time to `PgStore::recovery_candidates` in custom recovery loops.
+- Allow a worker to stop between dispatch commit and request-body send
+  and leave the intent available for takeover.
+
 ## 0.13.0-rc.16
 
 - Build PDF selections from the selected pages' reachable objects.

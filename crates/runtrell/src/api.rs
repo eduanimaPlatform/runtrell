@@ -42,6 +42,8 @@ pub enum Error {
     QueueTimeout,
     #[error("machine wait: {0}")]
     Pending(String),
+    #[error("worker is stopping")]
+    WorkerStopping,
     #[error("request exceeds its byte limit")]
     RequestByteLimit,
     #[error("not found")]
@@ -804,6 +806,15 @@ pub struct Checkpoint {
     pub messages: Vec<Message>,
     pub cursor: u64,
 }
+/// Earliest next claim and the current backoff for terminal settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettlementRetry {
+    /// Earliest Unix millisecond timestamp for another claim.
+    pub next_at: u64,
+    /// Interval from the last settlement claim, in milliseconds.
+    pub delay_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunRecord {
     pub handle: RunHandle,
@@ -819,6 +830,8 @@ pub struct RunRecord {
     pub stop: Progress,
     pub cleanup: Progress,
     pub settlement: Progress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_retry: Option<SettlementRetry>,
     pub delivery: Delivery,
     pub output: Option<Value>,
     pub receipt: Option<ValidationReceipt>,
@@ -834,6 +847,30 @@ pub enum CancellationStatus {
 }
 
 impl RunRecord {
+    /// Advance the retry schedule while committing a fresh claim. Stores must
+    /// do this atomically with the owner generation update.
+    pub fn schedule_terminal_settlement_retry(&mut self, now: u64) -> Result<()> {
+        if !matches!(self.state, RunState::Terminal(_))
+            || !matches!(self.settlement, Progress::Pending | Progress::Unknown)
+        {
+            return Ok(());
+        }
+        if self
+            .settlement_retry
+            .is_some_and(|retry| retry.next_at > now)
+        {
+            return Err(Error::Pending("terminal settlement".into()));
+        }
+        let delay_ms = self
+            .settlement_retry
+            .map_or(4_000, |retry| retry.delay_ms.saturating_mul(2).min(120_000));
+        self.settlement_retry = Some(SettlementRetry {
+            next_at: now.saturating_add(delay_ms),
+            delay_ms,
+        });
+        Ok(())
+    }
+
     pub fn cancellation_status(&self) -> Option<CancellationStatus> {
         self.cancel.as_ref()?;
         Some(
@@ -1306,6 +1343,28 @@ pub struct Operation {
     pub recovery: Option<Box<SettlementRecord>>,
 }
 impl Operation {
+    /// Undo the current owner's dispatch record after the runtime withheld
+    /// this invocation's body. Earlier sends and their evidence remain intact.
+    #[doc(hidden)]
+    pub fn defer_unsent(&mut self, claim: &Claim, prior_send_count: u32) -> Result<()> {
+        if self.run != claim.run {
+            return Err(Error::PermissionDenied);
+        }
+        if self.retired
+            || self.settled
+            || self.state != OperationState::Sent
+            || self.send_generation != Some(claim.generation)
+            || self.send_count.checked_sub(1) != Some(prior_send_count)
+            || self.saved_settlement_result()?.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        self.state = OperationState::Intent;
+        self.send_count = prior_send_count;
+        self.send_generation = None;
+        Ok(())
+    }
+
     pub(crate) fn accepted_remote_id(&self) -> Option<&str> {
         [self.result.as_ref(), self.unsettled_result.as_ref()]
             .into_iter()
@@ -1534,6 +1593,26 @@ impl Default for RetryPolicy {
         }
     }
 }
+/// A one-way worker shutdown signal shared by the host and its dispatches.
+#[derive(Clone, Debug, Default)]
+pub struct DispatchStop(tokio::sync::watch::Sender<bool>);
+
+impl DispatchStop {
+    /// Stop admitting new sends. Bodies already admitted continue normally.
+    pub fn request(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_requested(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    async fn requested(&self) {
+        let mut receiver = self.0.subscribe();
+        let _ = receiver.wait_for(|requested| *requested).await;
+    }
+}
+
 /// Authorization bound to a stored attempt and its pinned price.
 #[derive(Clone, Debug)]
 pub struct ManagedSend {
@@ -1544,6 +1623,7 @@ pub struct ManagedSend {
     reserve: Amount,
     stage: std::sync::Arc<std::sync::atomic::AtomicU8>,
     poll_id: Option<String>,
+    stop: Option<DispatchStop>,
 }
 
 impl ManagedSend {
@@ -1552,10 +1632,15 @@ impl ManagedSend {
     const AWAITING_BODY: u8 = 2;
     const BODY_RELEASED: u8 = 3;
     const REVOKED: u8 = 4;
+    const STOPPED: u8 = 5;
 
     /// Revoke further use if the adapter has not released its request body.
     pub fn revoke_if_not_sent(&self) -> bool {
         use std::sync::atomic::Ordering;
+        let requested = self.stop.as_ref().map(|stop| stop.0.borrow());
+        if requested.as_deref() == Some(&true) {
+            return self.revoke_for_stop();
+        }
         self.stage
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {
                 matches!(stage, Self::UNUSED | Self::AWAITING_BODY).then_some(Self::REVOKED)
@@ -1567,6 +1652,13 @@ impl ManagedSend {
     /// Once released, cancellation cannot prove the request was never written.
     pub fn begin_body(&self) -> bool {
         use std::sync::atomic::Ordering;
+        // Keep the watch read lock through the stage transition so a body
+        // admission and a shutdown request have a defined order.
+        let requested = self.stop.as_ref().map(|stop| stop.0.borrow());
+        if requested.as_deref() == Some(&true) {
+            self.revoke_for_stop();
+            return false;
+        }
         self.stage
             .compare_exchange(
                 Self::AWAITING_BODY,
@@ -1577,7 +1669,31 @@ impl ManagedSend {
             .is_ok()
     }
 
-    pub(crate) fn new(claim: &Claim, op: &Operation) -> Option<Self> {
+    fn revoke_for_stop(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.stage
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {
+                matches!(stage, Self::UNUSED | Self::AWAITING_BODY | Self::STOPPED)
+                    .then_some(Self::STOPPED)
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn stopped_before_body(&self) -> bool {
+        self.stage.load(std::sync::atomic::Ordering::Acquire) == Self::STOPPED
+    }
+
+    pub(crate) async fn wait_for_stop_before_body(&self) {
+        if let Some(stop) = &self.stop {
+            stop.requested().await;
+            if self.revoke_for_stop() {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+
+    pub(crate) fn new(claim: &Claim, op: &Operation, stop: Option<DispatchStop>) -> Option<Self> {
         Some(Self {
             claim: claim.clone(),
             operation: op.id.clone(),
@@ -1586,6 +1702,7 @@ impl ManagedSend {
             reserve: op.request.reserve,
             stage: Default::default(),
             poll_id: None,
+            stop,
         })
     }
 
@@ -1600,7 +1717,7 @@ impl ManagedSend {
             }) => Some(id.as_str()),
             _ => op.accepted_remote_id(),
         }?;
-        let mut grant = Self::new(claim, op)?;
+        let mut grant = Self::new(claim, op, None)?;
         grant.poll_id = Some(id.to_owned());
         Some(grant)
     }
@@ -1672,6 +1789,11 @@ impl ManagedSend {
     ) -> Result<()> {
         use std::sync::atomic::Ordering;
         self.check(context, pricing, required)?;
+        let requested = self.stop.as_ref().map(|stop| stop.0.borrow());
+        if requested.as_deref() == Some(&true) {
+            self.revoke_for_stop();
+            return Err(Error::WorkerStopping);
+        }
         self.stage
             .compare_exchange(Self::UNUSED, stage, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::ReservationDenied)?;
@@ -1828,6 +1950,11 @@ pub trait Clock: Send + Sync {
 }
 pub trait Policy: Send + Sync {
     fn authorize(&self, run: &RunRecord, target: &str, permission: &str) -> Result<()>;
+    /// The worker's shutdown signal. Return a clone of the same signal for
+    /// each dispatch. The runtime will yield unstarted managed sends on stop.
+    fn dispatch_stop(&self) -> Option<DispatchStop> {
+        None
+    }
     /// Selects the quota group for an authorized new operation, including an
     /// image tool or model compaction. Hosts must route the actual provider
     /// call within that group. Recovery and retries keep the stored group.
@@ -2100,6 +2227,24 @@ pub trait Finalizer: Send + Sync {
         receipt: ValidationReceipt,
     ) -> Result<Completion>;
 
+    /// Confirm the host's intermediate-phase operation under the current claim,
+    /// after final validation and before the control store seals the phase.
+    ///
+    /// Use the operation ID to deduplicate retries across lease takeovers and
+    /// require a confirmed receipt before returning success. A returned error
+    /// leaves the phase open for retry. Hosts that perform no operation can use
+    /// the default implementation. Use the claim to fence host-side writes.
+    fn complete_phase(
+        &self,
+        _claim: &Claim,
+        _operation_id: &str,
+        _run: &RunRecord,
+        _candidate: &Value,
+        _receipt: &ValidationReceipt,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Erase phase-owned payloads outside the control store, close old grants,
     /// and return the authorized projection for the next conversation.
     /// Called after sealing. Retry by Run and phase identity until all backends
@@ -2196,6 +2341,8 @@ pub trait RunStore: Send + Sync {
     }
     /// `now` is Unix milliseconds and `lease` is a nonzero duration in
     /// milliseconds; the owner is valid while `now < lease_until`.
+    /// Returns `Pending("terminal settlement")` during a terminal settlement
+    /// backoff. The current retry time is available in the Run record.
     fn claim(
         &self,
         run: &RunHandle,
@@ -2293,6 +2440,17 @@ pub trait BudgetAuthority: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Vec<Warning>>> + Send;
 }
 pub trait OperationStore: Send + Sync {
+    /// Undo the current dispatch if the runtime prevented its invocation or
+    /// withheld its required body. Preserve the attempt and its reservation.
+    fn defer_unsent(
+        &self,
+        _claim: &Claim,
+        _id: &str,
+        _prior_send_count: u32,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Err(Error::Unsupported("worker dispatch stop".into())) }
+    }
     /// Atomic append or resolution under the operation and owner fence.
     fn approval(
         &self,
