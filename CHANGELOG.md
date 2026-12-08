@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.0-rc.14
+
+- Cache verification of immutable external bodies within a `DataStore` so later
+  range reads fetch only the requested bytes.
+
 ## 0.13.0-rc.13
 
 - Reduce peak allocations when sending inline documents and images. Provider

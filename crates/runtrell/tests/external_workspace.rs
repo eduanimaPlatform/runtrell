@@ -85,3 +85,93 @@ async fn external_workspace_body_is_verified_and_not_serialized() {
         Err(Error::NotFound)
     );
 }
+
+#[derive(Default)]
+struct CountingBodySource {
+    inner: MemoryBodySource,
+    reads: Mutex<Vec<std::ops::Range<u64>>>,
+}
+
+impl BodySource for CountingBodySource {
+    fn read_range(
+        &self,
+        access: &Access,
+        body: &ExternalBody,
+        range: std::ops::Range<u64>,
+    ) -> runtrell::Result<Vec<u8>> {
+        self.reads.lock().unwrap().push(range.clone());
+        self.inner.read_range(access, body, range)
+    }
+}
+
+fn counting_workspace() -> (DataStore, Access, ExternalBody, Arc<CountingBodySource>) {
+    let access = Access::owner(Namespace {
+        owner: RunHandle {
+            tenant: "t".into(),
+            id: "r".into(),
+        },
+        agent: "a".into(),
+    });
+    let bytes: Vec<u8> = (0..20).collect();
+    let body = ExternalBody {
+        version_id: "version-1".into(),
+        media_type: "application/octet-stream".into(),
+        bytes: bytes.len() as u64,
+        hash: content_digest(&bytes),
+    };
+    let source = Arc::new(CountingBodySource::default());
+    source.inner.insert(&access, &body, bytes).unwrap();
+    let store = DataStore::memory(StoragePolicy {
+        max_read: 8,
+        ..StoragePolicy::default()
+    })
+    .with_body_source(source.clone());
+    (store, access, body, source)
+}
+
+#[tokio::test]
+async fn external_range_fetches_only_requested_bytes_after_verification() {
+    let (store, access, body, source) = counting_workspace();
+    let file = store
+        .link_external(&access, "input", None, body)
+        .await
+        .unwrap();
+    let reader = store.clone();
+    assert_eq!(
+        store
+            .read(&access, &file.path, file.revision, 7, 3)
+            .await
+            .unwrap()
+            .bytes,
+        [7, 8, 9]
+    );
+    assert_eq!(
+        reader
+            .read(&access, &file.path, file.revision, 15, 2)
+            .await
+            .unwrap()
+            .bytes,
+        [15, 16]
+    );
+    assert_eq!(*source.reads.lock().unwrap(), [0..8, 8..16, 16..20, 15..17]);
+}
+
+#[tokio::test]
+async fn external_range_retries_failed_hash_verification() {
+    let (store, access, mut body, source) = counting_workspace();
+    body.hash = content_digest(b"wrong");
+    let file = store
+        .link_external(&access, "input", None, body)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            store.read(&access, &file.path, file.revision, 7, 3).await,
+            Err(Error::Conflict)
+        );
+    }
+    assert_eq!(
+        *source.reads.lock().unwrap(),
+        [0..8, 8..16, 16..20, 0..8, 8..16, 16..20]
+    );
+}
