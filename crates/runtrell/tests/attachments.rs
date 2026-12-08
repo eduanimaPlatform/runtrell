@@ -400,3 +400,130 @@ fn pdf_rejects_cross_reference_stream_expanding_beyond_the_view_budget() {
         Err(Error::RequestByteLimit)
     );
 }
+
+fn inherited_pdf(page_count: u32) -> Vec<u8> {
+    use lopdf::{Document, Stream, dictionary};
+
+    let mut doc = Document::with_version("1.7");
+    let tree = doc.new_object_id();
+    let branch = doc.new_object_id();
+    let font =
+        doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica"});
+    let resources = doc.add_object(dictionary! {"Font"=>dictionary! {"F1"=>font}});
+    let pages = (1..=page_count)
+        .map(|number| {
+            let content = doc.add_object(Stream::new(
+                dictionary! {},
+                format!("BT /F1 10 Tf (Page {number}) Tj ET").into_bytes(),
+            ));
+            doc.add_object(dictionary! {"Type"=>"Page","Parent"=>branch,"Contents"=>content})
+                .into()
+        })
+        .collect::<Vec<_>>();
+    doc.objects.insert(branch, dictionary! {"Type"=>"Pages","Parent"=>tree,"Kids"=>pages,"Count"=>page_count,"Resources"=>resources,"Rotate"=>90}.into());
+    doc.objects.insert(tree, dictionary! {"Type"=>"Pages","Kids"=>vec![lopdf::Object::Reference(branch)],"Count"=>page_count,"MediaBox"=>vec![0.into(),0.into(),200.into(),100.into()]}.into());
+    let catalog = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>tree});
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn pdf_page_batch_preserves_nested_inheritance_and_shared_resources() {
+    use runtrell::document_view::PdfPages;
+
+    let bytes = inherited_pdf(3);
+    let parsed = PdfPages::parse(&bytes, 100_000).unwrap();
+    assert_eq!(parsed.page_count(), 3);
+    let range = PageRange { first: 2, last: 3 };
+    assert!(parsed.pages(Some(&range), 1).is_err());
+    let pages = parsed.pages(Some(&range), 2).unwrap();
+    assert_eq!(pages.len(), 2);
+    for (number, selected) in (2..=3).zip(pages) {
+        let selected = selected.unwrap();
+        let range = PageRange {
+            first: number,
+            last: number,
+        };
+        assert_eq!(
+            select_pdf(&bytes, Some(&range), 1, 100_000)
+                .unwrap()
+                .1
+                .unwrap(),
+            selected
+        );
+        let doc = lopdf::Document::load_mem(&selected).unwrap();
+        let pages = doc.get_pages();
+        assert_eq!(pages.len(), 1);
+        let id = pages[&1];
+        assert_eq!(
+            doc.get_page_content(id).unwrap(),
+            format!("BT /F1 10 Tf (Page {number}) Tj ET\n").as_bytes()
+        );
+        let page = doc.get_dictionary(id).unwrap();
+        assert_eq!(page.get(b"Rotate").unwrap().as_i64().unwrap(), 90);
+        assert_eq!(
+            page.get(b"MediaBox").unwrap().as_array().unwrap()[2]
+                .as_i64()
+                .unwrap(),
+            200
+        );
+        assert_eq!(
+            doc.get_page_fonts(id).unwrap()[b"F1".as_slice()]
+                .get(b"BaseFont")
+                .unwrap()
+                .as_name()
+                .unwrap(),
+            b"Helvetica"
+        );
+    }
+}
+
+#[test]
+#[ignore = "release throughput benchmark"]
+fn benchmark_pdf_pages_1000() {
+    use runtrell::document_view::PdfPages;
+    for count in [100, 300, 1_000] {
+        let bytes = inherited_pdf(count);
+        let start = std::time::Instant::now();
+        let parsed = PdfPages::parse(&bytes, 16 * 1024 * 1024).unwrap();
+        for page in parsed.pages(None, count).unwrap() {
+            std::hint::black_box(page.unwrap());
+        }
+        eprintln!(
+            "{count} pages in {:?} ({} input bytes)",
+            start.elapsed(),
+            bytes.len()
+        );
+    }
+}
+
+#[test]
+fn pdf_page_batch_bounds_xref_work_by_reachable_objects() {
+    use runtrell::document_view::PdfPages;
+
+    let sizes = [2, 300].map(|count| {
+        let bytes = inherited_pdf(count);
+        let parsed = PdfPages::parse(&bytes, 100_000).unwrap();
+        let range = PageRange {
+            first: count,
+            last: count,
+        };
+        let output = parsed
+            .pages(Some(&range), 1)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let doc = lopdf::Document::load_mem(&output).unwrap();
+        (
+            doc.objects.len(),
+            doc.trailer.get(b"Size").unwrap().as_i64().unwrap(),
+        )
+    });
+    assert_eq!(sizes[0].0, sizes[1].0);
+    for (objects, xref_size) in sizes {
+        assert!(xref_size as usize <= 2 * objects + 2);
+    }
+}

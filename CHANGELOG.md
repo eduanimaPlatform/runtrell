@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.0-rc.16
+
+- Build PDF selections from the selected pages' reachable objects.
+- Add `document_view::PdfPages` to validate an original once and iterate
+  over its sanitized one-page PDFs.
+
 ## 0.13.0-rc.15
 
 - End runs on permanent model HTTP rejections while preserving unresolved

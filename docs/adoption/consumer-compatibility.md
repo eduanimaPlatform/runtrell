@@ -14,6 +14,12 @@ application while unresolved usage remains reserved for settlement. The
 model outcome retry window is 120 seconds. Review per-send timeouts and worker
 lease and drain durations together with the absolute run deadline.
 
+Starting with 0.13.0-rc.16, hosts that validate or process individual PDF
+pages can reuse one parsed original with
+[`document_view::PdfPages`](../design/document-view.md#extracting-individual-pages).
+Page selection may serialize different bytes. Recreate saved selection
+descriptors that include hashes or lengths after upgrading.
+
 1. Start from a trusted Runtrell release checkout. Record the repository URL, the
    release tag, and its resolved commit. Confirm the trusted tag and checkout
    resolve to the same commit. Pin direct Git dependencies to the full commit
