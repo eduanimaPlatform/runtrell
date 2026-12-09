@@ -16,6 +16,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "service_oci/receipt.rs"]
+mod receipt;
+
 const WORKSPACE_BYTES: &[u8] = b"workspace report\n";
 const ARTIFACT_BYTES: &[u8] = b"artifact\x00body\xff";
 
@@ -177,6 +180,10 @@ async fn killed_owner_is_replaced_in_another_container() {
 async fn oci_worker_child() {
     let schema = std::env::var("RT_TEST_SCHEMA").unwrap();
     let mode = std::env::var("RT_TEST_MODE").unwrap();
+    if mode.starts_with("receipt-") {
+        receipt::worker(&schema, &mode).await;
+        return;
+    }
     let store = PgStore::connect(pool().await, &schema, Capacity::default())
         .await
         .unwrap();
