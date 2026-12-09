@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 use runtrell::{data::*, execution::*, memory::MemoryStore, *};
-use serde_json::json;
-use std::sync::Arc;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 struct WallClock;
 impl Clock for WallClock {
     fn now(&self) -> u64 {
@@ -23,7 +26,7 @@ impl Policy for Allow {
         Ok(())
     }
 }
-pub async fn exercise(backend: impl ExecutionBackend, limits: ExecutionLimits) {
+pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionLimits) {
     let control = Arc::new(MemoryStore::default());
     let account = control
         .create_account("test", Amount::new(1000, 1000), None)
@@ -37,7 +40,8 @@ pub async fn exercise(backend: impl ExecutionBackend, limits: ExecutionLimits) {
         .claim(&owner, "worker", WallClock.now(), 60000)
         .await
         .unwrap();
-    let workspace = DataStore::memory(StoragePolicy::default());
+    let namespace = Arc::new(InterruptedNamespace::default());
+    let workspace = DataStore::external(namespace.clone(), StoragePolicy::default());
     let access = Access::owner(Namespace {
         owner,
         agent: "main".into(),
@@ -56,7 +60,7 @@ pub async fn exercise(backend: impl ExecutionBackend, limits: ExecutionLimits) {
         workspace.clone(),
         access.clone(),
         ledger.clone(),
-        backend,
+        backend.clone(),
         (Allow, WallClock),
         ExecutionToolConfig {
             executables: [("/bin/sh".into(), ArgumentPolicy::Any)]
@@ -81,20 +85,7 @@ pub async fn exercise(backend: impl ExecutionBackend, limits: ExecutionLimits) {
         account_binding: "execution".into(),
     };
     let input = json!({"program":{"Process":{"executable":"/bin/sh","args":["-c","test ! -e hidden && { IFS= read -r value < input; printf '%s' \"$value\" > output; printf executed; }"]}},"files":["input"],"outputs":["output"]});
-    let mut result = tool.invoke(&context, input.clone()).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        while matches!(result, ExternalResult::Accepted { .. }) {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            if let Lookup::Found(found) = tool.lookup(&context, input.clone()).await.unwrap() {
-                result = found;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    let ExternalResult::Applied { output, .. } = result else {
-        panic!("execution did not return a result: {result:?}")
-    };
+    let output = run_to_result(&tool, &context, &input).await;
     assert_eq!(output["saved"], true, "{output}");
     assert_eq!(output["exit"], 0);
     assert_eq!(output["stdout"]["text"], "executed");
@@ -125,4 +116,132 @@ pub async fn exercise(backend: impl ExecutionBackend, limits: ExecutionLimits) {
             .reclaimed()
     );
     assert!(ledger.pending().await.unwrap().is_empty());
+
+    let mut context = context;
+    context.operation = "interrupted-publication".into();
+    context.deadline = Some(WallClock.now() + 30000);
+    let recovery_input = json!({
+        "program":{"Process":{"executable":"/bin/sh","args":["-c",
+            "printf first > candidate-output.txt; printf second > second-output.txt"]}},
+        "files":[],
+        "outputs":["candidate-output.txt","second-output.txt"]
+    });
+    namespace.interrupt_next_publication();
+    let interrupted = run_to_result(&tool, &context, &recovery_input).await;
+    assert_eq!(interrupted["saved"], false, "{interrupted}");
+    assert_eq!(
+        backend.lookup(&context).await.unwrap().unwrap().state,
+        ExecutionState::Destroyed
+    );
+    assert_eq!(workspace.snapshot(&access).await.unwrap(), snapshot);
+    assert!(namespace.interrupted());
+
+    // Attach a fresh store to the committed marker after losing the worker's
+    // publication. Recovery must use the reclaimed sandbox's original result.
+    let reopened = DataStore::external(namespace, StoragePolicy::default());
+    assert_eq!(reopened.snapshot(&access).await.unwrap(), snapshot);
+    let artifact: ArtifactRef = serde_json::from_value(interrupted["artifact"].clone()).unwrap();
+    let body = reopened
+        .read_artifact(&access, &artifact, 0, 8192)
+        .await
+        .unwrap();
+    assert_eq!(content_digest(&body.bytes), artifact.hash);
+    let mut tool = tool;
+    tool.workspace = reopened.clone();
+    let Lookup::Found(ExternalResult::Applied {
+        output: retried, ..
+    }) = tool.lookup(&context, recovery_input).await.unwrap()
+    else {
+        panic!("stopped execution could not be recovered");
+    };
+    assert_eq!(retried["saved"], true, "{retried}");
+    assert_eq!(retried["artifact"], interrupted["artifact"]);
+    let saved = reopened.snapshot(&access).await.unwrap();
+    assert_eq!(saved.revision, snapshot.revision + 1);
+    for (name, expected) in [
+        ("candidate-output.txt", b"first".as_slice()),
+        ("second-output.txt", b"second".as_slice()),
+    ] {
+        let file = saved.files.iter().find(|file| file.path == name).unwrap();
+        assert_eq!(
+            reopened
+                .read(&access, name, file.revision, 0, 16)
+                .await
+                .unwrap()
+                .bytes,
+            expected
+        );
+    }
+}
+
+async fn run_to_result(tool: &impl Tool, context: &ToolContext, input: &Value) -> Value {
+    let mut result = tool.invoke(context, input.clone()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while matches!(result, ExternalResult::Accepted { .. }) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if let Lookup::Found(found) = tool.lookup(context, input.clone()).await.unwrap() {
+                result = found;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let ExternalResult::Applied { output, .. } = result else {
+        panic!("execution did not return a result: {result:?}")
+    };
+    output
+}
+
+#[derive(Default)]
+struct InterruptedNamespace(Mutex<NamespaceState>);
+
+#[derive(Default)]
+struct NamespaceState {
+    committed: BTreeMap<String, (u64, Vec<u8>)>,
+    interrupt_publication: bool,
+    partial_upload: Option<Vec<u8>>,
+}
+
+impl InterruptedNamespace {
+    fn interrupt_next_publication(&self) {
+        self.0.lock().unwrap().interrupt_publication = true;
+    }
+
+    fn interrupted(&self) -> bool {
+        self.0.lock().unwrap().partial_upload.is_some()
+    }
+}
+
+impl NamespaceBackend for InterruptedNamespace {
+    fn load(&self, key: &str) -> Result<(String, Option<Vec<u8>>)> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .committed
+            .get(key)
+            .map(|(version, payload)| (version.to_string(), Some(payload.clone())))
+            .unwrap_or_else(|| ("0".into(), None)))
+    }
+
+    fn compare_exchange(&self, key: &str, expected: &str, payload: &[u8]) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        let version = state.committed.get(key).map_or(0, |(version, _)| *version);
+        if expected != version.to_string() {
+            return Err(Error::Conflict);
+        }
+        // The retained artifact contains raw byte arrays. The literal path
+        // first appears when the workspace transaction publishes its manifest.
+        let path = br#""candidate-output.txt""#;
+        if state.interrupt_publication && payload.windows(path.len()).any(|bytes| bytes == path) {
+            state.interrupt_publication = false;
+            state.partial_upload = Some(payload[..payload.len() / 2].to_vec());
+            return Err(Error::Storage);
+        }
+        state.partial_upload = None;
+        state
+            .committed
+            .insert(key.into(), (version + 1, payload.to_vec()));
+        Ok(())
+    }
 }

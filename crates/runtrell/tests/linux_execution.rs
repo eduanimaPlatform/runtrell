@@ -109,6 +109,42 @@ async fn destroyed(b: &LinuxBackend, c: &ToolContext) {
     assert!(o.released_resources.contains(&Resource::Memory));
     assert!(o.released_resources.contains(&Resource::Disk));
 }
+async fn assert_busy_reclaim_preserves_resources(
+    backend: &LinuxBackend,
+    context: &ToolContext,
+    ledger: &MemoryExecutionLedger,
+    stopped: Observation,
+) {
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match backend.destroy(context).await {
+                Ok(Progress::Pending) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                outcome => break outcome,
+            }
+        }
+    })
+    .await
+    .expect("reclaim must attempt the unmount");
+    let busy = std::io::Error::from_raw_os_error(libc::EBUSY);
+    assert_eq!(outcome, Err(Error::Invalid(format!("LINUX_IO: {busy}"))));
+
+    let mut record = ledger
+        .get(&context.claim.run, &context.operation)
+        .await
+        .unwrap();
+    record.observe(stopped.clone());
+    let reclaiming = backend.lookup(context).await.unwrap().unwrap();
+    assert_eq!(reclaiming.state, ExecutionState::Reclaiming);
+    assert_eq!(reclaiming.released_resources, stopped.released_resources);
+    record.observe(reclaiming);
+    assert!(!record.reclaimed());
+    for resource in [Resource::Memory, Resource::Disk, Resource::Volume] {
+        assert!(!record.resources[&resource].released, "{resource:?}");
+    }
+    ledger.cas(record.revision, record).await.unwrap();
+}
 struct StateRoot(std::path::PathBuf);
 impl StateRoot {
     fn path(&self) -> &std::path::Path {
@@ -237,13 +273,46 @@ async fn linux_cancel_descendants_and_recover_without_registry() {
         c.operation
     );
     fresh.cancel(&c).await.unwrap();
-    stopped(&fresh, &c).await;
+    let stopped = stopped(&fresh, &c).await;
+    let id = digest(&serde_json::json!([c.claim.run, c.operation]));
+    let scratch = root.path().join(&id).join("scratch");
+    let group = std::path::PathBuf::from(std::env::var("RUNTRELL_CGROUP_ROOT").unwrap())
+        .join(format!("rt-{id}"));
+    assert!(
+        std::fs::read_to_string(group.join("cgroup.events"))
+            .unwrap()
+            .lines()
+            .any(|line| line == "populated 0")
+    );
+    let pinned_scratch = std::fs::File::open(scratch.join("child-started")).unwrap();
+    assert_busy_reclaim_preserves_resources(&fresh, &c, &ledger, stopped).await;
+    assert!(scratch.is_dir());
+    assert!(group.is_dir());
+    drop(pinned_scratch);
     drop(b);
     drop(fresh);
     let fresh = backend(root.path());
     assert_eq!(fresh.stop(&c).await.unwrap(), Progress::Confirmed);
     destroyed(&fresh, &c).await;
     destroyed(&fresh, &c).await;
+    assert!(
+        !scratch.exists(),
+        "scratch still present after deletion receipt"
+    );
+    assert!(
+        !group.exists(),
+        "cgroup still present after deletion receipt"
+    );
+    let mut record = ledger.get(&c.claim.run, &c.operation).await.unwrap();
+    record.observe(fresh.lookup(&c).await.unwrap().unwrap());
+    assert!(
+        ledger
+            .cas(record.revision, record)
+            .await
+            .unwrap()
+            .reclaimed()
+    );
+    assert!(ledger.pending().await.unwrap().is_empty());
     assert_eq!(fresh.acquire(&c, &r).await.unwrap(), e); // durable tombstone, never rerun
     assert_eq!(
         fresh.lookup(&c).await.unwrap().unwrap().state,
