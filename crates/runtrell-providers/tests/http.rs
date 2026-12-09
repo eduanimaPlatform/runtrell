@@ -170,6 +170,14 @@ async fn raw_server_replies(
     responses: Vec<String>,
     minimum: usize,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    raw_server_observing_requests(responses, minimum, |_| {}).await
+}
+
+async fn raw_server_observing_requests(
+    responses: Vec<String>,
+    minimum: usize,
+    mut observe: impl FnMut(&str) + Send + 'static,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/test", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -205,7 +213,9 @@ async fn raw_server_replies(
                     }
                 }
             }
-            requests.push(String::from_utf8(bytes).unwrap());
+            let request = String::from_utf8(bytes).unwrap();
+            observe(&request);
+            requests.push(request);
             let response = &responses[(requests.len() - 1).min(responses.len() - 1)];
             #[cfg(feature = "openai")]
             let rejection = replay.rejection(requests.last().unwrap());
@@ -2669,16 +2679,17 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
         url: String,
     }
     impl RemoteJob {
-        async fn request(&self, method: reqwest::Method, suffix: &str) -> Value {
-            let response = self
-                .client
+        async fn request(&self, method: reqwest::Method, suffix: &str) -> reqwest::Response {
+            self.client
                 .request(method, format!("{}{suffix}", self.url))
                 .header(reqwest::header::CONTENT_LENGTH, "0")
                 .send()
                 .await
                 .unwrap()
-                .error_for_status()
-                .unwrap();
+        }
+
+        async fn job(response: reqwest::Response) -> Value {
+            let response = response.error_for_status().unwrap();
             let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
             assert_eq!(body["id"], "job-1");
             body
@@ -2693,7 +2704,7 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
         }
 
         async fn invoke(&self, _: &ToolContext, _: Value) -> Result<ExternalResult> {
-            let response = self.request(reqwest::Method::POST, "").await;
+            let response = Self::job(self.request(reqwest::Method::POST, "").await).await;
             assert_eq!(response["status"], "running");
             Ok(ExternalResult::Accepted {
                 external_id: "job-1".into(),
@@ -2701,7 +2712,8 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
         }
 
         async fn cancel(&self, _: &ToolContext, _: Value) -> Result<Progress> {
-            let response = self.request(reqwest::Method::POST, "/job-1/stop").await;
+            let response =
+                Self::job(self.request(reqwest::Method::POST, "/job-1/stop").await).await;
             Ok(if response["status"] == "stopped" {
                 Progress::Confirmed
             } else {
@@ -2711,6 +2723,12 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
 
         async fn lookup(&self, _: &ToolContext, _: Value) -> Result<Lookup> {
             let response = self.request(reqwest::Method::GET, "/job-1").await;
+            if !response.status().is_success() {
+                return Ok(Lookup::Unavailable(LookupFailure::Rejected(
+                    response.status().as_u16(),
+                )));
+            }
+            let response = Self::job(response).await;
             if response["status"] != "collected" {
                 return Ok(Lookup::Pending);
             }
@@ -2727,7 +2745,7 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
     let (url, http) = sequence_server(vec![
         (200, "", json!({"id":"job-1","status":"running"})),
         (200, "", json!({"id":"job-1","status":"running"})),
-        (200, "", json!({"id":"job-1","status":"collection-pending"})),
+        (503, "", json!({"error":"temporarily unavailable"})),
         (200, "", json!({"id":"job-1","status":"stopped"})),
         (200, "", json!({"id":"job-1","status":"collection-pending"})),
         (
@@ -2810,7 +2828,22 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
         stop_unconfirmed.cancellation_status(),
         Some(CancellationStatus::Accepted)
     );
-    let stopped = runtime.cancel(&claim, "operator stop").await.unwrap();
+    let pending = store.operation(&run, "job").await.unwrap().unwrap();
+    assert_eq!(pending.lookup_failure, Some(LookupFailure::Rejected(503)));
+    assert_eq!(pending.result, Some(launched));
+    assert!(!pending.settled);
+    assert_eq!(
+        store.account(&account).await.unwrap().reserved,
+        descriptor.reserve
+    );
+
+    runtime.clock.set(claim.lease_until);
+    let replacement = store
+        .claim(&run, "replacement", claim.lease_until, 100)
+        .await
+        .unwrap();
+    assert!(replacement.generation > claim.generation);
+    let stopped = runtime.cancel(&replacement, "operator stop").await.unwrap();
     assert_eq!(
         stopped.cancellation_status(),
         Some(CancellationStatus::StopConfirmed)
@@ -2821,12 +2854,13 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
         descriptor.reserve
     );
 
-    runtime.reconcile(&claim).await.unwrap();
-    runtime.reconcile(&claim).await.unwrap();
+    runtime.reconcile(&replacement).await.unwrap();
+    runtime.reconcile(&replacement).await.unwrap();
     let settled = store.get(&run).await.unwrap();
     assert_eq!(settled.settlement, Progress::Confirmed);
     assert!(settled.completion.is_none());
     let operation = store.operation(&run, "job").await.unwrap().unwrap();
+    assert_eq!(operation.id, pending.id);
     assert!(operation.settled);
     assert_eq!(operation.send_count, 1);
     assert!(
@@ -3471,19 +3505,208 @@ fn responses_bound_tracks_prepared_history_and_stops_at_the_input_cap() {
 }
 
 #[cfg(feature = "openai")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactedReply {
+    Complete,
+    Cutoff,
+    Truncated,
+}
+
+#[cfg(feature = "openai")]
 #[tokio::test]
 async fn responses_compacts_grown_file_history_then_writes_the_deliverable() {
-    responses_compaction_with_file_history(false).await;
+    responses_compaction_with_file_history(CompactedReply::Complete).await;
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn cutoff_after_compaction_settles_usage_without_dispatching_partial_arguments() {
+    responses_compaction_with_file_history(CompactedReply::Cutoff).await;
 }
 
 #[cfg(feature = "openai")]
 #[tokio::test]
 async fn truncated_http_body_after_compaction_holds_usage_without_dispatching_a_write() {
-    responses_compaction_with_file_history(true).await;
+    responses_compaction_with_file_history(CompactedReply::Truncated).await;
 }
 
 #[cfg(feature = "openai")]
-async fn responses_compaction_with_file_history(truncated: bool) {
+#[tokio::test]
+async fn loopback_worker_stop_before_body_hands_off_the_unsent_operation() {
+    responses_worker_stop(false).await;
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn loopback_worker_stop_after_body_keeps_the_original_receipt() {
+    responses_worker_stop(true).await;
+}
+
+#[cfg(feature = "openai")]
+async fn responses_worker_stop(stop_after_body: bool) {
+    use runtrell::memory::MemoryStore;
+    use runtrell_testkit::{BusinessTool, DecisionFinalizer, DecisionValidator, TestClock};
+
+    struct WorkerPolicy(DispatchStop);
+
+    impl Policy for WorkerPolicy {
+        fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn dispatch_stop(&self) -> Option<DispatchStop> {
+            Some(self.0.clone())
+        }
+    }
+
+    let _outcomes = runtrell::test_outcomes::guard();
+    let stop = DispatchStop::default();
+    let count = json_http_reply(json!({"object":"response.input_tokens","input_tokens":10}));
+    let answer = json_http_reply(json!({
+        "id":"resp_stop","model":"gpt-6.2-sol","status":"completed","service_tier":"default",
+        "output":[{"type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"{\"decision\":\"keep\"}"}]}],
+        "usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},
+            "output_tokens":5,"total_tokens":15}
+    }));
+    let mut replies = vec![count.clone()];
+    if !stop_after_body {
+        // The replacement counts tokens again for the saved intent.
+        replies.push(count);
+    }
+    replies.push(answer);
+    let stop_at = if stop_after_body {
+        "POST /test "
+    } else {
+        "POST /test/input_tokens "
+    };
+    let request_stop = stop.clone();
+    let (url, http) = raw_server_observing_requests(
+        replies,
+        if stop_after_body { 2 } else { 3 },
+        move |request| {
+            if request.starts_with(stop_at) {
+                request_stop.request();
+            }
+        },
+    )
+    .await;
+
+    let store = Arc::new(MemoryStore::default());
+    let account = store
+        .create_account("tenant", Amount::new(100_000, 1_000_000), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new(
+            "tenant",
+            "stop-at-http",
+            account.clone(),
+            "answer",
+        ))
+        .await
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let clock = TestClock::default();
+    clock.set(now);
+    let claim = store.claim(&run, "first", now, 100_000).await.unwrap();
+    let mut model = connect_model(
+        "openai/gpt-6.2-sol",
+        None,
+        Connection {
+            run: run.clone(),
+            session: None,
+            credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+            attachment_resolver: None,
+            retry_policy: RetryPolicy::default(),
+            timeout_ms: 10_000,
+            context_cap: None,
+            input_token_cap: None,
+            max_output_tokens: Some(64),
+            reasoning: None,
+            prompt_cache_key: None,
+        },
+    )
+    .unwrap();
+    model.0.config.endpoint = url;
+    let mut runtime = Runtime {
+        store: store.clone(),
+        model,
+        tools: Vec::<BusinessTool>::new(),
+        policy: WorkerPolicy(stop.clone()),
+        clock,
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let record = Box::pin(runtime.drive_claimed(&claim, &|| stop.is_requested()))
+        .await
+        .unwrap();
+    assert!(stop.is_requested());
+    let operations = store.list_operations(&run).await.unwrap();
+    let [original] = operations.as_slice() else {
+        panic!("expected one attempt: {operations:?}");
+    };
+    let balance = store.account(&account).await.unwrap();
+    if stop_after_body {
+        assert!(original.settled && original.send_count == 1);
+        assert_eq!(balance.used.tokens, 15);
+    } else {
+        assert!(original.is_unsent_intent(), "{original:?}");
+        assert_eq!(balance.reserved, original.request.reserve);
+        assert_eq!(balance.used, Amount::default());
+        assert!(record.completion.is_none());
+    }
+    if record.state != RunState::Terminal(Terminal::Succeeded) {
+        runtime.clock.set(claim.lease_until);
+        runtime.policy = WorkerPolicy(DispatchStop::default());
+        let successor = store
+            .claim(&run, "replacement", claim.lease_until, 100_000)
+            .await
+            .unwrap();
+        assert!(successor.generation > claim.generation);
+        assert_eq!(
+            Box::pin(runtime.drive_claimed(&successor, &|| false))
+                .await
+                .unwrap()
+                .state,
+            RunState::Terminal(Terminal::Succeeded)
+        );
+    }
+    let operations = store.list_operations(&run).await.unwrap();
+    let [settled] = operations.as_slice() else {
+        panic!("expected the original attempt: {operations:?}");
+    };
+    assert_eq!(settled.id, original.id);
+    assert!(settled.settled && settled.send_count == 1);
+    if stop_after_body {
+        assert_eq!(settled.result, original.result);
+    }
+    let balance = store.account(&account).await.unwrap();
+    assert_eq!(balance.used.tokens, 15);
+    assert!(balance.used.micro_usd > 0);
+    assert_eq!((balance.reserved, balance.unknown), (Amount::default(), 0));
+    let requests = http.await.unwrap();
+    let lines: Vec<_> = requests
+        .iter()
+        .map(|request| request.lines().next().unwrap())
+        .collect();
+    let count = "POST /test/input_tokens HTTP/1.1";
+    let send = "POST /test HTTP/1.1";
+    assert_eq!(
+        lines,
+        if stop_after_body {
+            vec![count, send]
+        } else {
+            vec![count, count, send]
+        }
+    );
+}
+
+#[cfg(feature = "openai")]
+async fn responses_compaction_with_file_history(reply: CompactedReply) {
     let _outcomes = runtrell::test_outcomes::guard();
     use runtrell::{
         data::{Access, DataStore, Namespace, StoragePolicy, WorkspaceStore},
@@ -3509,7 +3732,7 @@ async fn responses_compaction_with_file_history(truncated: bool) {
             "content":[{"type":"output_text","text":text}]})
     };
     let summary = "Read input/a.txt and input/b.txt. First found 17, second found 42. Next write work/result.txt with both findings.";
-    let replies = vec![
+    let mut replies = vec![
         counted(100),
         answer(
             "resp_1",
@@ -3537,13 +3760,24 @@ async fn responses_compaction_with_file_history(truncated: bool) {
         counted(1375),
         answer("resp_4", message("{\"decision\":\"saved\"}"), 1375),
     ];
-    let expected_requests = if truncated { 8 } else { replies.len() };
+    if reply == CompactedReply::Cutoff {
+        let cutoff = &mut replies[7];
+        cutoff["status"] = json!("incomplete");
+        cutoff["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        cutoff["output"][0]["status"] = json!("incomplete");
+        cutoff["output"][0]["arguments"] = json!(r#"{"path":"work/result.txt","#);
+    }
+    let expected_requests = if reply == CompactedReply::Complete {
+        replies.len()
+    } else {
+        8
+    };
     let mut wire_replies: Vec<_> = replies
         .into_iter()
         .take(expected_requests)
         .map(json_http_reply)
         .collect();
-    if truncated {
+    if reply == CompactedReply::Truncated {
         // Close the connection before the advertised Content-Length is satisfied.
         assert_eq!(wire_replies.last_mut().unwrap().pop(), Some('}'));
     }
@@ -3567,6 +3801,9 @@ async fn responses_compaction_with_file_history(truncated: bool) {
         preserve_progress: false,
         max_without_progress: None,
     });
+    if reply == CompactedReply::Cutoff {
+        spec.continuation.max_continuations = Some(0);
+    }
     let run = store.start(spec).await.unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3622,7 +3859,38 @@ async fn responses_compaction_with_file_history(truncated: bool) {
         finalizer: Arc::new(DecisionFinalizer),
     };
     let result = runtime.drive(&claim).await.unwrap();
-    if truncated {
+    if reply == CompactedReply::Cutoff {
+        assert!(
+            matches!(result.state, RunState::Terminal(Terminal::Failed(ref reason)) if reason.contains("MODEL_CONTINUATION_LIMIT")),
+            "{result:?}"
+        );
+        assert!(result.completion.is_none());
+        let operations = store.list_operations(&run).await.unwrap();
+        assert!(
+            !operations
+                .iter()
+                .any(|op| op.request.target == "files.write")
+        );
+        let cutoff = operations
+            .iter()
+            .find_map(|op| match &op.result {
+                Some(ExternalResult::Applied { usage, .. }) if usage.input == Some(1250) => {
+                    Some((op, usage))
+                }
+                _ => None,
+            })
+            .expect("the cutoff receipt still carries measured usage");
+        assert!(cutoff.0.settled && !cutoff.0.unknown_usage);
+        assert_eq!(cutoff.0.send_count, 1);
+        assert_eq!(cutoff.1.amount().unwrap().tokens, 1282);
+        let balance = store.account(&account).await.unwrap();
+        assert_eq!((balance.reserved, balance.unknown), (Amount::default(), 0));
+        let requests = http.await.unwrap();
+        assert_eq!(requests.len(), expected_requests);
+        assert!(requests.last().unwrap().contains(summary));
+        return;
+    }
+    if reply == CompactedReply::Truncated {
         use runtrell::test_outcomes::{ExpectedOutcome, OutcomeException, expect};
 
         assert_eq!(
@@ -3671,11 +3939,37 @@ async fn responses_compaction_with_file_history(truncated: bool) {
                 ..ExpectedOutcome::default()
             },
         );
-        let state = runtime.drive(&claim).await.unwrap().state;
+        runtime.clock.set(claim.lease_until);
+        let replacement = store
+            .claim(&run, "replacement", claim.lease_until, 100_000)
+            .await
+            .unwrap();
+        assert!(replacement.generation > claim.generation);
+        let recovered = runtime.drive(&replacement).await.unwrap();
+        assert!(recovered.completion.is_none());
+        let state = recovered.state;
         let RunState::Terminal(Terminal::OutcomeUnknown(reason)) = state else {
             panic!("expected unresolved response to terminate: {state:?}");
         };
         assert_eq!(reason, "ResponseLost");
+        assert_eq!(
+            store
+                .operation(&run, &lost.request.key)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            lost.id
+        );
+        let balance_after = store.account(&account).await.unwrap();
+        assert_eq!(
+            (
+                balance_after.used,
+                balance_after.reserved,
+                balance_after.unknown
+            ),
+            (balance.used, balance.reserved, balance.unknown)
+        );
         let requests = http.await.unwrap();
         assert_eq!(
             requests.len(),
