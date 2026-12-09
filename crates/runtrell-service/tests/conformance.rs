@@ -705,6 +705,7 @@ async fn durable_dual_transport_conformance() {
         .unwrap();
     assert_eq!(serde_json::from_str::<RunEvent>(payload).unwrap(), event);
     assert_eq!(event.status.unwrap().phase, Phase::Running as i32);
+    let disconnected_at = event.sequence;
     drop(sse);
     drop(stream);
     assert!(runtime.check(&claim, 2, true).await.is_ok());
@@ -755,6 +756,52 @@ async fn durable_dual_transport_conformance() {
             .into_inner()
     );
     assert!(runtime.check(&claim, 2, true).await.is_err());
+    // Reconnect after the terminal transition, using the last event received
+    // before the disconnect. Both transports must replay the same suffix.
+    let mut resumed = client
+        .watch(grpc(
+            WatchRequest {
+                run_id: run.run_id.clone(),
+                after_sequence: disconnected_at,
+            },
+            "primary",
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let response = http_request(
+        &app,
+        Method::GET,
+        &events_path,
+        "primary",
+        Some(disconnected_at),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut resumed_sse = response.into_body().into_data_stream();
+    timeout(Duration::from_secs(5), async {
+        for sequence in disconnected_at + 1..=canceled.latest_sequence {
+            let event = resumed.message().await.unwrap().unwrap();
+            let frame = resumed_sse.next().await.unwrap().unwrap();
+            let frame = std::str::from_utf8(&frame).unwrap();
+            assert_eq!(event.sequence, sequence);
+            assert!(frame.lines().any(|line| line == format!("id: {sequence}")));
+            let data = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            assert_eq!(serde_json::from_str::<RunEvent>(data).unwrap(), event);
+            if sequence == canceled.latest_sequence {
+                assert_eq!(event.status.unwrap(), canceled);
+            }
+        }
+    })
+    .await
+    .expect("both transports should replay the committed cancellation");
+    assert!(disconnected_at < canceled.latest_sequence);
+    drop(resumed);
+    drop(resumed_sse);
     let result = client
         .get_result(grpc(run.clone(), "primary"))
         .await

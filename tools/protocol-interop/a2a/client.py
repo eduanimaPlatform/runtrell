@@ -9,7 +9,15 @@ from importlib.metadata import version
 
 import httpx
 from a2a.client import A2ACardResolver, ClientConfig, create_client
-from a2a.types import GetTaskRequest, Message, Part, Role, SendMessageRequest, TaskState
+from a2a.types import (
+    GetTaskRequest,
+    Message,
+    Part,
+    Role,
+    SendMessageRequest,
+    SubscribeToTaskRequest,
+    TaskState,
+)
 
 
 async def main(base_url):
@@ -41,9 +49,14 @@ async def main(base_url):
         async with aclosing(streaming.send_message(request)) as events:
             first = await anext(events)
             assert first.task == task
-            # Let the parent drive the admitted Run after the SDK has read the snapshot.
-            print(task.id, flush=True)
-            updates = [event async for event in events]
+            # Subscribe again while the original subscriber pauses at its snapshot.
+            async with aclosing(
+                streaming.subscribe(SubscribeToTaskRequest(id=task.id))
+            ) as resumed:
+                assert (await anext(resumed)).task == task
+                print(task.id, flush=True)
+                updates = [event async for event in resumed]
+            delayed_updates = [event async for event in events]
 
         (update,) = [
             event.artifact_update
@@ -58,9 +71,17 @@ async def main(base_url):
         last = updates[-1].status_update
         assert last.task_id == task.id
         assert last.status.state == TaskState.TASK_STATE_COMPLETED
+        assert [
+            event.artifact_update
+            for event in delayed_updates
+            if event.HasField("artifact_update")
+        ] == [update]
+        assert delayed_updates[-1].status_update == last
         committed = await polling.get_task(GetTaskRequest(id=task.id))
         assert committed.status.state == TaskState.TASK_STATE_COMPLETED
         assert list(committed.artifacts) == [update.artifact]
+        (replayed,) = [event async for event in streaming.send_message(request)]
+        assert replayed.task == committed
 
 
 if __name__ == "__main__":
