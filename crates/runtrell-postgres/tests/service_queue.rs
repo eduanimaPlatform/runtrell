@@ -497,8 +497,7 @@ async fn cancellation_racing_claim_closes_new_work() {
     assert_eq!(store.get(&run).await.unwrap().state, terminal.state);
 }
 
-#[tokio::test]
-async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
+async fn cancellation_dispatch_fixture(kind: OperationKind) -> (PgStore, String, Claim, Operation) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
     let pool = runtrell_postgres::pool_options()
         .connect(&url)
@@ -513,7 +512,7 @@ async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
         .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
         .await
         .unwrap();
-    let run = store
+    store
         .start_service_in(
             &mut tx,
             RunSpec::new("tenant", "key", account.clone(), "input"),
@@ -526,15 +525,38 @@ async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
     let claim = store.claim_next("worker", 2, 100).await.unwrap().unwrap();
     let dispatch = DispatchRequest::new(
         "effect",
-        OperationKind::Tool,
+        kind,
         "fixture",
         serde_json::json!({}),
         Amount::new(10, 10),
     );
     let operation = store.begin(&claim, dispatch, 2).await.unwrap();
+    (store, account, claim, operation)
+}
+
+async fn record_sent_operation(store: &PgStore, claim: &Claim, operation: &Operation) {
+    let reconciled = ExternalResult::Applied {
+        physical_evidence: None,
+        output: serde_json::json!({"receipt": "fixture"}),
+        usage: Usage::measured(1, 1, 2),
+        external_id: Some("effect-1".into()),
+    };
+    for _ in 0..2 {
+        store
+            .record(claim, &operation.id, reconciled.clone(), 4)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
+    let (store, account, claim, operation) =
+        cancellation_dispatch_fixture(OperationKind::Model).await;
+    let run = &claim.run;
     let (sent, canceled) = tokio::join!(
         store.mark_sent(&claim, &operation.id, 3),
-        store.cancel(&run, "requested"),
+        store.cancel(run, "requested"),
     );
     canceled.unwrap();
     let in_flight = store.service_metrics(3).await.unwrap();
@@ -542,18 +564,7 @@ async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
     assert_eq!(in_flight.eligible, 0);
     let charged = match sent {
         Ok(()) => {
-            let reconciled = ExternalResult::Applied {
-                physical_evidence: None,
-                output: serde_json::json!({"receipt": "fixture"}),
-                usage: Usage::measured(1, 1, 2),
-                external_id: Some("effect-1".into()),
-            };
-            for _ in 0..2 {
-                store
-                    .record(&claim, &operation.id, reconciled.clone(), 4)
-                    .await
-                    .unwrap();
-            }
+            record_sent_operation(&store, &claim, &operation).await;
             Amount::new(2, 2)
         }
         Err(Error::Closed) => {
@@ -562,21 +573,90 @@ async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
         }
         Err(error) => panic!("unexpected dispatch outcome: {error}"),
     };
-    let settled = store.account(&account).await.unwrap();
-    assert_eq!(settled.reserved, Amount::new(0, 0));
-    assert_eq!(settled.used, charged);
-    let metrics = store.service_metrics(4).await.unwrap();
-    assert_eq!(metrics.uncertain_operations, 0);
-    assert_eq!(metrics.pending_settlement, 0);
-    store.cancel(&run, "repeat").await.unwrap();
+    assert_dispatch_settled(&store, &account, charged).await;
+    store.cancel(run, "repeat").await.unwrap();
     assert_eq!(
-        store.get(&run).await.unwrap().state,
+        store.get(run).await.unwrap().state,
         RunState::Terminal(Terminal::Cancelled("requested".into()))
     );
     assert_eq!(
         store.mark_sent(&claim, &operation.id, 5).await,
         Err(Error::Closed)
     );
+}
+
+async fn assert_dispatch_settled(store: &PgStore, account: &str, charged: Amount) {
+    let settled = store.account(account).await.unwrap();
+    assert_eq!(settled.reserved, Amount::new(0, 0));
+    assert_eq!(settled.used, charged);
+    let metrics = store.service_metrics(4).await.unwrap();
+    assert_eq!(metrics.uncertain_operations, 0);
+    assert_eq!(metrics.pending_settlement, 0);
+}
+
+#[tokio::test]
+async fn cancellation_before_model_dispatch_allows_abort() {
+    let (store, account, claim, operation) =
+        cancellation_dispatch_fixture(OperationKind::Model).await;
+    store.cancel(&claim.run, "requested").await.unwrap();
+    assert_eq!(
+        store.mark_sent(&claim, &operation.id, 3).await,
+        Err(Error::Closed)
+    );
+
+    let result = store.abort_unsent(&claim, &operation.id, 4).await.unwrap();
+    let ExternalResult::Failed { code, usage, .. } = result else {
+        panic!("expected a cancellation failure, got {result:?}");
+    };
+    assert_eq!(code, "CANCELLED_BEFORE_SEND");
+    assert_eq!(usage.amount().unwrap(), Amount::new(0, 0));
+    assert_dispatch_settled(&store, &account, Amount::new(0, 0)).await;
+}
+
+#[tokio::test]
+async fn cancellation_before_tool_dispatch_requires_recorded_preflight_failure() {
+    let (store, account, claim, operation) =
+        cancellation_dispatch_fixture(OperationKind::Tool).await;
+    store.cancel(&claim.run, "requested").await.unwrap();
+    assert_eq!(
+        store.mark_sent(&claim, &operation.id, 3).await,
+        Err(Error::Closed)
+    );
+    assert_eq!(
+        store
+            .abort_unsent(&claim, &operation.id, 4)
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+
+    let failure = ExternalResult::Failed {
+        physical_evidence: None,
+        code: "PREFLIGHT_REJECTED".into(),
+        usage: Usage::non_billable(NonBillableReason::RejectedBeforeExecution),
+        retry_after: None,
+        repair_hint: None,
+        provider_diagnostic: None,
+    };
+    store
+        .record(&claim, &operation.id, failure, 4)
+        .await
+        .unwrap();
+    assert_dispatch_settled(&store, &account, Amount::new(0, 0)).await;
+}
+
+#[tokio::test]
+async fn dispatch_before_cancellation_allows_recording_the_sent_result() {
+    let (store, account, claim, operation) =
+        cancellation_dispatch_fixture(OperationKind::Model).await;
+    store.mark_sent(&claim, &operation.id, 3).await.unwrap();
+    store.cancel(&claim.run, "requested").await.unwrap();
+
+    let in_flight = store.service_metrics(3).await.unwrap();
+    assert_eq!(in_flight.uncertain_operations, 1);
+    assert_eq!(in_flight.eligible, 0);
+    record_sent_operation(&store, &claim, &operation).await;
+    assert_dispatch_settled(&store, &account, Amount::new(2, 2)).await;
 }
 
 use runtrell_testkit::{BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel};
