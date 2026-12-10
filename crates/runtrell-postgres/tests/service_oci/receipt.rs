@@ -434,6 +434,7 @@ impl runtrell::data::BodySource for SharedBody {
         access: &Access,
         body: &ExternalBody,
         range: std::ops::Range<u64>,
+        _reservation: &runtrell::preparation::MemoryReservation,
     ) -> Result<Vec<u8>> {
         if access.namespace() != &self.namespace || access.actor() != &self.namespace {
             return Err(Error::PermissionDenied);
@@ -441,10 +442,19 @@ impl runtrell::data::BodySource for SharedBody {
         if body.version_id != "source-v1" {
             return Err(Error::NotFound);
         }
-        let bytes = std::fs::read(&self.path).map_err(|_| Error::Storage)?;
-        let start = usize::try_from(range.start).map_err(|_| Error::Conflict)?;
-        let end = usize::try_from(range.end).map_err(|_| Error::Conflict)?;
-        Ok(bytes.get(start..end).ok_or(Error::Conflict)?.to_vec())
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut file = std::fs::File::open(&self.path).map_err(|_| Error::Storage)?;
+        let size = file.metadata().map_err(|_| Error::Storage)?.len();
+        if range.start > range.end || range.end > size {
+            return Err(Error::Conflict);
+        }
+        let length = usize::try_from(range.end - range.start).map_err(|_| Error::Conflict)?;
+        let mut bytes = vec![0; length];
+        file.seek(SeekFrom::Start(range.start))
+            .map_err(|_| Error::Storage)?;
+        file.read_exact(&mut bytes).map_err(|_| Error::Storage)?;
+        Ok(bytes)
     }
 }
 
@@ -475,7 +485,7 @@ impl Finalizer for PhaseOwner {
                 .data
                 .read(&self.access, "report", snapshot.revision, 0, 100)
                 .await?;
-            assert_eq!(actual.bytes, WORKSPACE_BYTES);
+            assert_eq!(actual.bytes(), WORKSPACE_BYTES);
             assert_eq!(receipt.basis_revision, 7);
             assert_eq!(receipt.config_version, run.spec.config_version);
             assert!(receipt.passed);

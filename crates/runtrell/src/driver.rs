@@ -1984,6 +1984,7 @@ impl<
                 });
                 data.stage(&access, &key).await?;
                 let compact_key = format!("compact:{key}");
+                drop(prepared);
                 bx(|| self.compact_context(c, &data, &access, &compact_key)).await?;
                 *messages = bx(|| self.store.get(&c.run))
                     .await?

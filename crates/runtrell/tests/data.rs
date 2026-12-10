@@ -47,7 +47,10 @@ fn atomic_exact_replace_and_stale_copy() {
             .await
             .unwrap();
         assert_eq!(
-            s.read(&a, "a", done.revision, 0, 100).await.unwrap().bytes,
+            s.read(&a, "a", done.revision, 0, 100)
+                .await
+                .unwrap()
+                .bytes(),
             b"next\r\nsecond\r\n"
         );
         assert!(
@@ -108,7 +111,7 @@ fn isolation_paths_ranges_and_staging() {
         assert!(s.artifact(&a, &pending.id).await.is_err());
         let artifact = s.save(&a, pending, 0).await.unwrap();
         let page = s.read_artifact(&a, &artifact, 6, 3).await.unwrap();
-        assert_eq!(page.bytes, b"out");
+        assert_eq!(page.bytes(), b"out");
         assert!(page.truncated);
         assert!(
             s.read_artifact(&Access::owner(ns("other")), &artifact, 0, 10)
@@ -309,7 +312,7 @@ fn local_reopen_preserves_unpublished_staging() {
         assert!(s.artifact(&a, &staged.id).await.is_err());
         assert_eq!(s.staged(&a, &staged.id).unwrap().id, staged.id);
         assert_eq!(
-            s.read_artifact(&a, &saved, 0, 10).await.unwrap().bytes,
+            s.read_artifact(&a, &saved, 0, 10).await.unwrap().bytes(),
             b"checkpoint"
         );
     });
@@ -451,7 +454,7 @@ fn explicit_child_sharing_is_versioned_and_revocable() {
         let v = s.write(&a, "a", None, b"one").await.unwrap();
         let read = s.share(&a, &child, "main", false, 1).await.unwrap();
         assert_eq!(
-            s.read(&read, "a", v.revision, 0, 10).await.unwrap().bytes,
+            s.read(&read, "a", v.revision, 0, 10).await.unwrap().bytes(),
             b"one"
         );
         assert!(s.write(&read, "a", Some(1), b"bad").await.is_err());
@@ -611,13 +614,13 @@ fn external_output_is_bounded_stable_and_artifact_is_immutable() {
         let StoredOutput::External { artifact, preview } = first else {
             panic!("large output must be external")
         };
-        assert_eq!(preview.bytes.len(), 32);
+        assert_eq!(preview.bytes().len(), 32);
         assert!(preview.truncated);
         assert_eq!(
             s.read_artifact(&a, &artifact, 100, 50)
                 .await
                 .unwrap()
-                .bytes
+                .bytes()
                 .len(),
             50
         );
@@ -810,7 +813,7 @@ fn same_run_child_agent_and_tenant_boundaries() {
         );
         let read = s.share_agent(&a, "child", false, 1).await.unwrap();
         assert_eq!(
-            s.read(&read, "a", 1, 0, 10).await.unwrap().bytes,
+            s.read(&read, "a", 1, 0, 10).await.unwrap().bytes(),
             b"private"
         );
         let mut tenant = ns("r");
@@ -887,7 +890,7 @@ fn multiple_edits_in_one_file_share_initial_digest_and_commit_once() {
         let done = s.exact_replace(&a, 1, edits).await.unwrap();
         assert_eq!(done.revision, 2);
         assert_eq!(
-            s.read(&a, "a", 2, 0, 100).await.unwrap().bytes,
+            s.read(&a, "a", 2, 0, 100).await.unwrap().bytes(),
             b"first\r\nsecond\r\n"
         );
     });
@@ -1110,7 +1113,7 @@ async fn reopened_local_store_enforces_class_expiry_and_revalidates_changed_work
             .read(&access, "input.txt", restored.revision, 0, 8)
             .await
             .unwrap()
-            .bytes,
+            .bytes(),
         b"original"
     );
     assert_eq!(
@@ -1156,7 +1159,7 @@ async fn reopened_local_store_enforces_class_expiry_and_revalidates_changed_work
             .read_artifact(&access, &checkpoint, 0, 10)
             .await
             .unwrap()
-            .bytes,
+            .bytes(),
         b"checkpoint"
     );
     assert_eq!(

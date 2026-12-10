@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Owned data, validation evidence, and context. No model supplied authority.
+use crate::preparation::{MemoryReservation, PreparedBytes};
 use crate::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -141,29 +142,68 @@ pub struct Page<T> {
     pub next: Option<String>,
     pub truncated: bool,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A bounded read whose bytes remain admitted while any clone is held.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ByteRange {
-    pub bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     pub offset: u64,
     pub total: u64,
     pub truncated: bool,
+    #[serde(skip)]
+    reservation: Option<preparation::MemoryReservation>,
 }
-fn range(bytes: &[u8], offset: u64, length: usize, max: usize) -> Result<ByteRange> {
-    if length == 0 || length > max {
-        return Err(invalid("RANGE_LIMIT"));
+
+impl ByteRange {
+    /// Construct a range from bytes covered by the supplied reservation.
+    pub fn new(
+        bytes: Vec<u8>,
+        offset: u64,
+        total: u64,
+        reservation: preparation::MemoryReservation,
+    ) -> Self {
+        let truncated = offset.saturating_add(bytes.len() as u64) < total;
+        Self {
+            bytes: Arc::new(bytes),
+            offset,
+            total,
+            truncated,
+            reservation: Some(reservation),
+        }
     }
-    let start = usize::try_from(offset).map_err(|_| invalid("RANGE"))?;
-    if start > bytes.len() {
-        return Err(invalid("RANGE"));
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
-    let end = start.saturating_add(length).min(bytes.len());
-    Ok(ByteRange {
-        bytes: bytes[start..end].to_vec(),
-        offset,
-        total: bytes.len() as u64,
-        truncated: end < bytes.len(),
-    })
+
+    /// The live reservation. A deserialized range has no reservation.
+    pub fn reservation(&self) -> Option<&preparation::MemoryReservation> {
+        self.reservation.as_ref()
+    }
 }
+
+impl std::fmt::Debug for ByteRange {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ByteRange")
+            .field("bytes", &self.bytes)
+            .field("offset", &self.offset)
+            .field("total", &self.total)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+impl PartialEq for ByteRange {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+            && self.offset == other.offset
+            && self.total == other.total
+            && self.truncated == other.truncated
+    }
+}
+
+impl Eq for ByteRange {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Match {
     pub path: String,
@@ -1115,65 +1155,65 @@ impl DataStore {
         })
     }
     pub async fn save(&self, a: &Access, staged: Staged, now: u64) -> Result<ArtifactRef> {
-        let this = self.clone();
-        let a = a.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let this = &this;
-            let a = &a;
-            if staged.owner != a.target {
-                return Err(Error::PermissionDenied);
-            }
-            this.transaction(a, true, true, |s| {
-                if let Some(existing) = s.blobs.get(&staged.id) {
-                    if existing.body != staged.body
-                        || existing.reference.class != staged.class
-                        || existing.reference.media_type != staged.media_type
-                    {
-                        return Err(Error::Conflict);
-                    }
-                    return Ok(existing.reference.clone());
-                }
-                if s.staged.get(&staged.id) != Some(&staged) {
+        let store = self.clone();
+        let access = a.clone();
+        tokio::task::spawn_blocking(move || store.save_staged(&access, staged, now))
+            .await
+            .map_err(|_| Error::Storage)?
+    }
+
+    fn save_staged(&self, a: &Access, staged: Staged, now: u64) -> Result<ArtifactRef> {
+        if staged.owner != a.target {
+            return Err(Error::PermissionDenied);
+        }
+        self.transaction(a, true, true, |s| {
+            if let Some(existing) = s.blobs.get(&staged.id) {
+                if existing.body != staged.body
+                    || existing.reference.class != staged.class
+                    || existing.reference.media_type != staged.media_type
+                {
                     return Err(Error::Conflict);
                 }
-                let policy = this.class(staged.class)?;
-                if s.blobs
-                    .values()
-                    .filter(|b| b.reference.class == staged.class)
-                    .map(|b| b.body.inline_len())
-                    .sum::<usize>()
-                    .saturating_add(staged.body.inline_len())
-                    > policy.max_bytes
-                    || s.blobs.len() >= this.policy.max_entries
-                {
-                    return Err(invalid("CAPACITY"));
-                }
-                s.artifact_revision = s.artifact_revision.checked_add(1).ok_or(Error::Conflict)?;
-                let r = ArtifactRef {
-                    owner: a.target.clone(),
-                    id: staged.id,
-                    revision: s.artifact_revision,
-                    hash: staged.body.content_hash(),
-                    bytes: staged.body.length(),
-                    manifest: Self::snapshot_of(a, s).files,
-                    retention_until: now.saturating_add(policy.retention),
-                    class: staged.class,
-                    media_type: staged.media_type,
-                };
-                s.staged.remove(&r.id);
-                s.blobs.insert(
-                    r.id.clone(),
-                    Blob {
-                        reference: r.clone(),
-                        body: staged.body,
-                        completion: None,
-                    },
-                );
-                Ok(r)
-            })
+                return Ok(existing.reference.clone());
+            }
+            if s.staged.get(&staged.id) != Some(&staged) {
+                return Err(Error::Conflict);
+            }
+            let policy = self.class(staged.class)?;
+            if s.blobs
+                .values()
+                .filter(|b| b.reference.class == staged.class)
+                .map(|b| b.body.inline_len())
+                .sum::<usize>()
+                .saturating_add(staged.body.inline_len())
+                > policy.max_bytes
+                || s.blobs.len() >= self.policy.max_entries
+            {
+                return Err(invalid("CAPACITY"));
+            }
+            s.artifact_revision = s.artifact_revision.checked_add(1).ok_or(Error::Conflict)?;
+            let r = ArtifactRef {
+                owner: a.target.clone(),
+                id: staged.id,
+                revision: s.artifact_revision,
+                hash: staged.body.content_hash(),
+                bytes: staged.body.length(),
+                manifest: Self::snapshot_of(a, s).files,
+                retention_until: now.saturating_add(policy.retention),
+                class: staged.class,
+                media_type: staged.media_type,
+            };
+            s.staged.remove(&r.id);
+            s.blobs.insert(
+                r.id.clone(),
+                Blob {
+                    reference: r.clone(),
+                    body: staged.body,
+                    completion: None,
+                },
+            );
+            Ok(r)
         })
-        .await
-        .map_err(|_| Error::Storage)?
     }
     pub async fn artifact(&self, a: &Access, id: &str) -> Result<ArtifactRef> {
         let this = self.clone();
@@ -1419,7 +1459,20 @@ pub trait WorkspaceStore: Send + Sync {
         revision: u64,
         offset: u64,
         length: usize,
+    ) -> impl std::future::Future<Output = Result<ByteRange>> + Send {
+        self.read_reserved(a, path, revision, offset, length, None)
+    }
+    /// Read a range using the caller's admitted capacity when supplied.
+    fn read_reserved(
+        &self,
+        a: &Access,
+        path: &str,
+        revision: u64,
+        offset: u64,
+        length: usize,
+        reservation: Option<MemoryReservation>,
     ) -> impl std::future::Future<Output = Result<ByteRange>> + Send;
+
     /// Read a single pinned file using bounded range requests.
     fn read_workspace_body(
         &self,
@@ -1427,7 +1480,7 @@ pub trait WorkspaceStore: Send + Sync {
         file: &FileVersion,
         max_chunk: usize,
         max_bytes: usize,
-    ) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send {
+    ) -> impl std::future::Future<Output = Result<PreparedBytes>> + Send {
         self.read_workspace_body_reserved(access, file, max_chunk, max_bytes, None)
     }
 
@@ -1439,30 +1492,42 @@ pub trait WorkspaceStore: Send + Sync {
         file: &FileVersion,
         max_chunk: usize,
         max_bytes: usize,
-        reservation: Option<preparation::MemoryReservation>,
-    ) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send {
+        reservation: Option<MemoryReservation>,
+    ) -> impl std::future::Future<Output = Result<PreparedBytes>> + Send {
         async move {
-            let _reservation = reservation;
             let length = body_length(file.bytes, max_chunk, max_bytes)?;
+            let peak = chunked_read_peak_bytes(file.bytes, max_chunk)?;
+            let reservation = match reservation {
+                Some(reservation) if reservation.weight_bytes() >= peak => reservation,
+                Some(_) => return Err(Error::RequestByteLimit),
+                None => preparation::default_budget().reserve_bytes(peak).await?,
+            };
             let mut bytes = Vec::with_capacity(length);
             while bytes.len() < length {
                 let chunk = (length - bytes.len()).min(max_chunk);
                 let part = self
-                    .read(access, &file.path, file.revision, bytes.len() as u64, chunk)
+                    .read_reserved(
+                        access,
+                        &file.path,
+                        file.revision,
+                        bytes.len() as u64,
+                        chunk,
+                        Some(reservation.clone()),
+                    )
                     .await?;
                 if part.total != file.bytes
                     || part.offset != bytes.len() as u64
-                    || part.bytes.is_empty()
-                    || part.bytes.len() > chunk
+                    || part.bytes().is_empty()
+                    || part.bytes().len() > chunk
                 {
                     return Err(Error::Conflict);
                 }
-                bytes.extend_from_slice(&part.bytes);
+                bytes.extend_from_slice(part.bytes());
             }
             if content_digest(&bytes) != file.hash {
                 return Err(Error::Conflict);
             }
-            Ok(bytes)
+            Ok(PreparedBytes::new(bytes, reservation))
         }
     }
     fn write(
@@ -1493,6 +1558,13 @@ pub trait WorkspaceStore: Send + Sync {
         changes: Vec<Change>,
     ) -> impl std::future::Future<Output = Result<WorkspaceSnapshot>> + Send;
 }
+fn chunked_read_peak_bytes(total: u64, max_chunk: usize) -> Result<usize> {
+    let length = usize::try_from(total).map_err(|_| invalid("BODY_LIMIT"))?;
+    length
+        .checked_add(length.min(max_chunk))
+        .ok_or(Error::RequestByteLimit)
+}
+
 fn body_length(bytes: u64, max_chunk: usize, max_bytes: usize) -> Result<usize> {
     let length = usize::try_from(bytes).map_err(|_| invalid("ATTACHMENT_BYTES_LIMIT"))?;
     if length == 0 || length > max_bytes || max_chunk == 0 {
@@ -1551,74 +1623,51 @@ impl WorkspaceStore for DataStore {
         .await
         .map_err(|_| Error::Storage)?
     }
-    async fn read(
+    async fn read_reserved(
         &self,
         a: &Access,
         path: &str,
         revision: u64,
         offset: u64,
         length: usize,
+        reservation: Option<MemoryReservation>,
     ) -> Result<ByteRange> {
-        let this = self.clone();
-        let a = a.to_owned();
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let this = &this;
-            let a = &a;
-            let path = &path;
-            logical_path(path)?;
-            let max = this.policy.max_read;
-            if length == 0 || length > max {
-                return Err(invalid("RANGE_LIMIT"));
-            }
-            let file = this.tx(a, false, |s| {
-                let file = s.files.get(path).ok_or(Error::NotFound)?;
-                if file.version.revision != revision {
-                    return Err(Error::Conflict);
-                }
-                Ok(file.clone())
-            })?;
-            if matches!(&file.body, StoredBody::Inline(bytes) if content_digest(bytes) != file.version.hash) {
-                return Err(Error::Storage);
-            }
-            this.read_stored_body(a, &file.body, offset, length, max)
-        })
+        logical_path(path)?;
+        self.read_body_range(
+            a,
+            body::BodyLocation::Workspace {
+                path: path.to_owned(),
+                revision,
+            },
+            offset,
+            length,
+            reservation,
+        )
         .await
-        .map_err(|_| Error::Storage)?
     }
+
     async fn read_workspace_body_reserved(
         &self,
         access: &Access,
         file: &FileVersion,
         max_chunk: usize,
         max_bytes: usize,
-        reservation: Option<preparation::MemoryReservation>,
-    ) -> Result<Vec<u8>> {
-        let max_chunk = max_chunk.min(self.policy.max_read);
-        let length = body_length(file.bytes, max_chunk, max_bytes)?;
-        let store = self.clone();
-        let access = access.clone();
+        reservation: Option<MemoryReservation>,
+    ) -> Result<PreparedBytes> {
+        logical_path(&file.path)?;
         let file = file.clone();
-        tokio::task::spawn_blocking(move || {
-            let _reservation = reservation;
-            logical_path(&file.path)?;
-            let body = store.tx(&access, false, |state| {
+        self.read_full_body(access, file.bytes, max_chunk, max_bytes, reservation, move |store, access| {
+            store.tx(access, false, |state| {
                 let current = state.files.get(&file.path).ok_or(Error::NotFound)?;
                 if current.version != file {
                     return Err(Error::Conflict);
                 }
-                Ok(current.body.clone())
-            })?;
-            match body {
-                StoredBody::Inline(bytes) if content_digest(&bytes) == file.hash => Ok(bytes),
-                StoredBody::Inline(_) => Err(Error::Storage),
-                StoredBody::External(body) => {
-                    store.verified_range(&access, &body, 0..length as u64, max_chunk)
+                if matches!(&current.body, StoredBody::Inline(bytes) if content_digest(bytes) != file.hash) {
+                    return Err(Error::Storage);
                 }
-            }
-        })
-        .await
-        .map_err(|_| Error::Storage)?
+                Ok(current.body.clone())
+            })
+        }).await
     }
 
     async fn write(
@@ -1689,124 +1738,118 @@ impl WorkspaceStore for DataStore {
         limit: usize,
         max_bytes: usize,
     ) -> Result<Page<Match>> {
+        if query.is_empty()
+            || query.len() > MAX_SEARCH_QUERY_BYTES
+            || limit == 0
+            || limit > self.policy.max_entries
+            || max_bytes < MIN_SEARCH_BYTES
+            || max_bytes > self.policy.max_read
+        {
+            return Err(invalid("SEARCH_LIMIT"));
+        }
         let this = self.clone();
-        let a = a.to_owned();
-        let query = query.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let this = &this;
-            let a = &a;
-            let query = &query;
-            if query.is_empty()
-                || query.len() > MAX_SEARCH_QUERY_BYTES
-                || limit == 0
-                || limit > this.policy.max_entries
-                || max_bytes < MIN_SEARCH_BYTES
-                || max_bytes > this.policy.max_read
-            {
-                return Err(invalid("SEARCH_LIMIT"));
-            }
-            let (revision, files) = this.tx(a, false, |s| Ok((s.revision, s.files.clone())))?;
-            let (start_file, start_line) = match cursor {
-                None => (0, 0),
-                Some(cursor) => {
-                    let (position, line) =
-                        cursor.rsplit_once(':').ok_or_else(|| invalid("CURSOR"))?;
-                    (
-                        decode_cursor(Some(position.into()), revision)?,
-                        line.parse::<usize>().map_err(|_| invalid("CURSOR"))?,
-                    )
-                }
-            };
-            if start_file > files.len() {
-                return Err(invalid("CURSOR"));
-            }
-            let scan_limit = this.class(DataClass::Workspace)?.max_bytes;
-            let mut remaining = scan_limit;
-            let mut entries = Vec::new();
-            let mut next = None;
-            // Keep the cursor length constant within the revision so that the
-            // serialized result check covers any subsequent resume position.
-            let file_width = files.len().to_string().len();
-            let line_width = scan_limit.to_string().len();
-            let cursor_at = |file: usize, line: usize| {
-                format!("{revision}:{file:0file_width$}:{line:0line_width$}")
-            };
-            'files: for (file_index, (path, file)) in files.into_iter().enumerate().skip(start_file)
-            {
-                let size = usize::try_from(file.version.bytes)
-                    .map_err(|_| invalid("SEARCH_SCAN_LIMIT"))?;
-                if size > scan_limit {
-                    return Err(invalid("SEARCH_SCAN_LIMIT"));
-                }
-                if size > remaining {
-                    next = Some(cursor_at(file_index, 0));
-                    break;
-                }
-                remaining -= size;
-                let bytes = match file.body {
-                    StoredBody::Inline(bytes) => {
-                        if content_digest(&bytes) != file.version.hash {
-                            return Err(Error::Storage);
-                        }
-                        bytes
-                    }
-                    StoredBody::External(body) => {
-                        this.verified_range(a, &body, 0..body.bytes, this.policy.max_read)?
-                    }
-                };
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    continue;
-                };
-                if text.contains('\0') {
-                    continue;
-                }
-                let skip = if file_index == start_file {
-                    start_line
-                } else {
-                    0
-                };
-                for (line, text) in text.lines().enumerate().skip(skip) {
-                    if !text.contains(query) {
-                        continue;
-                    }
-                    let resume = cursor_at(file_index, line);
-                    if entries.len() == limit {
-                        next = Some(resume);
-                        break 'files;
-                    }
-                    entries.push(Match {
-                        path: path.clone(),
-                        line: line + 1,
-                        text: text.into(),
-                    });
-                    let trial_page = Page {
-                        entries,
-                        next: Some(resume),
-                        truncated: true,
-                    };
-                    let fits = serde_json::to_vec(&trial_page)
-                        .map_err(|_| Error::Storage)?
-                        .len()
-                        <= max_bytes;
-                    entries = trial_page.entries;
-                    if !fits {
-                        entries.pop();
-                        if entries.is_empty() {
-                            return Err(invalid("SEARCH_MATCH_TOO_LARGE"));
-                        }
-                        next = trial_page.next;
-                        break 'files;
-                    }
-                }
-            }
-            Ok(Page {
-                entries,
-                truncated: next.is_some(),
-                next,
+        let access = a.clone();
+        let (revision, files) = tokio::task::spawn_blocking(move || {
+            this.tx(&access, false, |state| {
+                Ok((
+                    state.revision,
+                    state
+                        .files
+                        .values()
+                        .map(|file| file.version.clone())
+                        .collect::<Vec<_>>(),
+                ))
             })
         })
         .await
-        .map_err(|_| Error::Storage)?
+        .map_err(|_| Error::Storage)??;
+        let (start_file, start_line) = match cursor {
+            None => (0, 0),
+            Some(cursor) => {
+                let (position, line) = cursor.rsplit_once(':').ok_or_else(|| invalid("CURSOR"))?;
+                (
+                    decode_cursor(Some(position.into()), revision)?,
+                    line.parse::<usize>().map_err(|_| invalid("CURSOR"))?,
+                )
+            }
+        };
+        if start_file > files.len() {
+            return Err(invalid("CURSOR"));
+        }
+        let scan_limit = self.class(DataClass::Workspace)?.max_bytes;
+        let mut remaining = scan_limit;
+        let mut entries = Vec::new();
+        let mut next = None;
+        // Keep the cursor length constant within the revision so that the
+        // serialized result check covers any subsequent resume position.
+        let file_width = files.len().to_string().len();
+        let line_width = scan_limit.to_string().len();
+        let cursor_at = |file: usize, line: usize| {
+            format!("{revision}:{file:0file_width$}:{line:0line_width$}")
+        };
+        'files: for (file_index, file) in files.into_iter().enumerate().skip(start_file) {
+            let size = usize::try_from(file.bytes).map_err(|_| invalid("SEARCH_SCAN_LIMIT"))?;
+            if size > scan_limit {
+                return Err(invalid("SEARCH_SCAN_LIMIT"));
+            }
+            if size > remaining {
+                next = Some(cursor_at(file_index, 0));
+                break;
+            }
+            remaining -= size;
+            let bytes = self
+                .read_workspace_body(a, &file, self.policy.max_read, scan_limit)
+                .await?;
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            if text.contains('\0') {
+                continue;
+            }
+            let skip = if file_index == start_file {
+                start_line
+            } else {
+                0
+            };
+            for (line, text) in text.lines().enumerate().skip(skip) {
+                if !text.contains(query) {
+                    continue;
+                }
+                let resume = cursor_at(file_index, line);
+                if entries.len() == limit {
+                    next = Some(resume);
+                    break 'files;
+                }
+                entries.push(Match {
+                    path: file.path.clone(),
+                    line: line + 1,
+                    text: text.into(),
+                });
+                let trial_page = Page {
+                    entries,
+                    next: Some(resume),
+                    truncated: true,
+                };
+                let fits = serde_json::to_vec(&trial_page)
+                    .map_err(|_| Error::Storage)?
+                    .len()
+                    <= max_bytes;
+                entries = trial_page.entries;
+                if !fits {
+                    entries.pop();
+                    if entries.is_empty() {
+                        return Err(invalid("SEARCH_MATCH_TOO_LARGE"));
+                    }
+                    next = trial_page.next;
+                    break 'files;
+                }
+            }
+        }
+        Ok(Page {
+            entries,
+            truncated: next.is_some(),
+            next,
+        })
     }
     async fn merge(
         &self,
@@ -1868,6 +1911,20 @@ pub trait ArtifactStore: Send + Sync {
         staged: Staged,
         now: u64,
     ) -> impl std::future::Future<Output = Result<ArtifactRef>> + Send;
+    /// Peak byte weight for saving prepared bytes, including the input.
+    fn prepared_save_peak_bytes(&self, length: usize) -> Result<usize> {
+        length.checked_mul(3).ok_or(Error::RequestByteLimit)
+    }
+
+    /// Persist prepared bytes under their current reservation. Implementations
+    /// that offload work must keep the reservation in the submitted task.
+    fn save_prepared(
+        &self,
+        a: &Access,
+        spec: ArtifactSpec,
+        bytes: PreparedBytes,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<ArtifactRef>> + Send;
     fn put(
         &self,
         a: &Access,
@@ -1881,37 +1938,60 @@ pub trait ArtifactStore: Send + Sync {
         artifact: &ArtifactRef,
         offset: u64,
         length: usize,
+    ) -> impl std::future::Future<Output = Result<ByteRange>> + Send {
+        self.read_artifact_reserved(a, artifact, offset, length, None)
+    }
+    /// Read an artifact range using the caller's admitted capacity when supplied.
+    fn read_artifact_reserved(
+        &self,
+        a: &Access,
+        artifact: &ArtifactRef,
+        offset: u64,
+        length: usize,
+        reservation: Option<MemoryReservation>,
     ) -> impl std::future::Future<Output = Result<ByteRange>> + Send;
+
     fn read_artifact_body(
         &self,
         access: &Access,
         artifact: &ArtifactRef,
         max_chunk: usize,
         max_bytes: usize,
-        reservation: Option<preparation::MemoryReservation>,
-    ) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send {
+        reservation: Option<MemoryReservation>,
+    ) -> impl std::future::Future<Output = Result<PreparedBytes>> + Send {
         async move {
-            let _reservation = reservation;
             let length = body_length(artifact.bytes, max_chunk, max_bytes)?;
+            let peak = chunked_read_peak_bytes(artifact.bytes, max_chunk)?;
+            let reservation = match reservation {
+                Some(reservation) if reservation.weight_bytes() >= peak => reservation,
+                Some(_) => return Err(Error::RequestByteLimit),
+                None => preparation::default_budget().reserve_bytes(peak).await?,
+            };
             let mut bytes = Vec::with_capacity(length);
             while bytes.len() < length {
                 let chunk = (length - bytes.len()).min(max_chunk);
                 let part = self
-                    .read_artifact(access, artifact, bytes.len() as u64, chunk)
+                    .read_artifact_reserved(
+                        access,
+                        artifact,
+                        bytes.len() as u64,
+                        chunk,
+                        Some(reservation.clone()),
+                    )
                     .await?;
                 if part.total != artifact.bytes
                     || part.offset != bytes.len() as u64
-                    || part.bytes.is_empty()
-                    || part.bytes.len() > chunk
+                    || part.bytes().is_empty()
+                    || part.bytes().len() > chunk
                 {
                     return Err(Error::Conflict);
                 }
-                bytes.extend_from_slice(&part.bytes);
+                bytes.extend_from_slice(part.bytes());
             }
             if content_digest(&bytes) != artifact.hash {
                 return Err(Error::Conflict);
             }
-            Ok(bytes)
+            Ok(PreparedBytes::new(bytes, reservation))
         }
     }
 
@@ -1948,6 +2028,28 @@ impl ArtifactStore for DataStore {
     async fn save(&self, a: &Access, staged: Staged, now: u64) -> Result<ArtifactRef> {
         DataStore::save(self, a, staged, now).await
     }
+    async fn save_prepared(
+        &self,
+        a: &Access,
+        spec: ArtifactSpec,
+        bytes: PreparedBytes,
+        now: u64,
+    ) -> Result<ArtifactRef> {
+        let store = self.clone();
+        let access = a.clone();
+        self.preparation_budget().check_reservation(
+            bytes.reservation(),
+            self.prepared_save_peak_bytes(bytes.len())?,
+        )?;
+        tokio::task::spawn_blocking(move || {
+            let (bytes, _reservation) = bytes.into_parts();
+            let staged = store.stage_named(&access, spec, &bytes, now)?;
+            drop(bytes);
+            store.save_staged(&access, staged, now)
+        })
+        .await
+        .map_err(|_| Error::Storage)?
+    }
     async fn put(
         &self,
         a: &Access,
@@ -1964,51 +2066,50 @@ impl ArtifactStore for DataStore {
             .map_err(|_| Error::Storage)??;
         self.save(&a, staged, now).await
     }
-    async fn read_artifact(
+    async fn read_artifact_reserved(
         &self,
         a: &Access,
-        r: &ArtifactRef,
+        artifact: &ArtifactRef,
         offset: u64,
         length: usize,
+        reservation: Option<MemoryReservation>,
     ) -> Result<ByteRange> {
-        let this = self.clone();
-        let a = a.to_owned();
-        let r = r.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let this = &this;
-            let a = &a;
-            let r = &r;
-            let body = this.artifact_body(a, r)?;
-            this.read_stored_body(a, &body, offset, length, this.policy.max_read)
-        })
+        self.read_body_range(
+            a,
+            body::BodyLocation::Artifact(artifact.clone()),
+            offset,
+            length,
+            reservation,
+        )
         .await
-        .map_err(|_| Error::Storage)?
     }
+
     async fn read_artifact_body(
         &self,
         access: &Access,
         artifact: &ArtifactRef,
         max_chunk: usize,
         max_bytes: usize,
-        reservation: Option<preparation::MemoryReservation>,
-    ) -> Result<Vec<u8>> {
-        let chunk = max_chunk.min(self.policy.max_read);
-        let length = body_length(artifact.bytes, chunk, max_bytes)?;
-        let store = self.clone();
-        let access = access.clone();
+        reservation: Option<MemoryReservation>,
+    ) -> Result<PreparedBytes> {
         let artifact = artifact.clone();
-        tokio::task::spawn_blocking(move || {
-            let _reservation = reservation;
-            let body = store.artifact_body(&access, &artifact)?;
-            match body {
-                StoredBody::Inline(bytes) => Ok(bytes),
-                StoredBody::External(body) => {
-                    store.verified_range(&access, &body, 0..length as u64, chunk)
-                }
-            }
-        })
+        self.read_full_body(
+            access,
+            artifact.bytes,
+            max_chunk,
+            max_bytes,
+            reservation,
+            move |store, access| {
+                let location = body::BodyLocation::Artifact(artifact);
+                store.with_body_at(access, &location, |body, hash| {
+                    if body.content_hash() != hash {
+                        return Err(Error::Conflict);
+                    }
+                    Ok(body.clone())
+                })
+            },
+        )
         .await
-        .map_err(|_| Error::Storage)?
     }
 
     async fn delete_artifact(&self, a: &Access, r: &ArtifactRef, now: u64) -> Result<Progress> {
@@ -2049,23 +2150,6 @@ impl ArtifactStore for DataStore {
     }
 }
 impl DataStore {
-    fn artifact_body(&self, access: &Access, artifact: &ArtifactRef) -> Result<StoredBody> {
-        if artifact.owner != access.target {
-            return Err(Error::PermissionDenied);
-        }
-        let body = self.tx(access, false, |state| {
-            let blob = state.blobs.get(&artifact.id).ok_or(Error::NotFound)?;
-            if blob.reference != *artifact || blob.body.length() != artifact.bytes {
-                return Err(Error::Conflict);
-            }
-            Ok(blob.body.clone())
-        })?;
-        if body.content_hash() != artifact.hash {
-            return Err(Error::Conflict);
-        }
-        Ok(body)
-    }
-
     /// Host supplied purpose and constraints remain separate from model summaries.
     pub async fn context_contract(
         &self,
@@ -2484,6 +2568,10 @@ pub trait StandardToolStore: WorkspaceStore + ArtifactStore {
     fn preparation_budget(&self) -> &preparation::MemoryBudget {
         preparation::default_budget()
     }
+    /// Peak byte weight to compose with other preparation allocations before reading.
+    fn body_read_peak_bytes(&self, bytes: u64, max_chunk: usize) -> Result<usize> {
+        chunked_read_peak_bytes(bytes, max_chunk)
+    }
     fn policy(&self) -> &StoragePolicy;
     fn exact_replace(
         &self,
@@ -2505,6 +2593,9 @@ impl StandardToolStore for DataStore {
         self.preparation_budget
             .as_ref()
             .unwrap_or_else(|| preparation::default_budget())
+    }
+    fn body_read_peak_bytes(&self, bytes: u64, max_chunk: usize) -> Result<usize> {
+        self.full_read_peak_bytes(bytes, max_chunk)
     }
     fn policy(&self) -> &StoragePolicy {
         DataStore::policy(self)

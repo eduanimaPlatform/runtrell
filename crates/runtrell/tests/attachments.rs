@@ -527,3 +527,109 @@ fn pdf_page_batch_bounds_xref_work_by_reachable_objects() {
         assert!(xref_size as usize <= 2 * objects + 2);
     }
 }
+
+#[tokio::test]
+async fn pdf_rebuild_reuses_full_worker_reservation_until_output_is_dropped() {
+    use runtrell::{
+        data::*,
+        images::*,
+        memory::MemoryStore,
+        preparation::{MemoryBudget, PreparedBytes},
+        *,
+    };
+    use std::{num::NonZeroUsize, time::Duration};
+
+    struct Allow;
+    impl Policy for Allow {
+        fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let control = MemoryStore::default();
+    let account = control
+        .create_account("test", Amount::new(1000, 1000), None)
+        .await
+        .unwrap();
+    let owner = control
+        .start(RunSpec::new("test", "pdf-test", account, "prepare"))
+        .await
+        .unwrap();
+    let run = control.get(&owner).await.unwrap();
+    let access = Access::owner(Namespace {
+        owner,
+        agent: "main".into(),
+    });
+    let original = pdf_with_nested_catalog_array(1);
+    let pages = PageRange { first: 1, last: 1 };
+    let selected = select_pdf(&original, Some(&pages), 1, 1024 * 1024)
+        .unwrap()
+        .1
+        .unwrap();
+    let capacity =
+        NonZeroUsize::new(original.len() * 8 + 16 * 1024 * 1024 + selected.len() * 2).unwrap();
+    let budget = MemoryBudget::new(NonZeroUsize::MIN, capacity).unwrap();
+    let store = DataStore::memory(StoragePolicy::default()).with_preparation_budget(budget.clone());
+    let file = store
+        .write(&access, "input.pdf", None, &original)
+        .await
+        .unwrap();
+    let reference = ImageReference::PdfSelection {
+        source: PdfSelectionSource::Workspace {
+            namespace: access.namespace().clone(),
+            file,
+        },
+        pages,
+        bytes: selected.len() as u64,
+        hash: content_digest(&selected),
+    };
+    let resolver = ImageResolver {
+        store,
+        accesses: vec![access],
+        policy: Allow,
+        limits: ImageLimits::default(),
+    };
+
+    let reservation = budget.reserve_memory(capacity).await.unwrap();
+    let prepared = tokio::time::timeout(
+        Duration::from_secs(2),
+        resolver.read_reference_reserved(
+            &run,
+            &reference,
+            "attachment.resolve",
+            1024 * 1024,
+            reservation,
+        ),
+    )
+    .await
+    .expect("rebuild must use the reservation already held")
+    .unwrap();
+    assert_eq!(prepared.as_slice(), selected);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(20),
+            budget.reserve_memory(NonZeroUsize::MIN)
+        )
+        .await
+        .is_err()
+    );
+    let (bytes, mut reservation) = prepared.into_parts();
+    let retained_weight = bytes.capacity();
+    let retained = reservation
+        .split_off(NonZeroUsize::new(retained_weight).unwrap())
+        .unwrap();
+    let cached = PreparedBytes::new(bytes, retained);
+    drop(reservation);
+    assert_eq!(cached.reservation().weight_bytes(), retained_weight);
+    assert_eq!(cached.as_slice(), selected);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), budget.reserve_memory(capacity))
+            .await
+            .is_err()
+    );
+    drop(cached);
+    tokio::time::timeout(Duration::from_secs(2), budget.reserve_memory(capacity))
+        .await
+        .unwrap()
+        .unwrap();
+}

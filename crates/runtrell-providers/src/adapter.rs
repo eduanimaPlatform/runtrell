@@ -27,6 +27,7 @@ pub(crate) enum Wire {
 pub(crate) struct Adapter {
     pub(crate) config: Config,
     pub(crate) managed: Option<Managed>,
+    pub(crate) preparation_budget: preparation::MemoryBudget,
 
     client: Client,
     pub(crate) wire: Wire,
@@ -329,6 +330,7 @@ impl Adapter {
         Ok(Self {
             config,
             managed,
+            preparation_budget: preparation::MemoryBudget::default(),
             client,
             wire,
         })
@@ -629,7 +631,7 @@ impl Adapter {
         };
         let media = WireMedia {
             request: &request,
-            attachments: &resolved,
+            attachments: &resolved.attachments,
             groups: &groups,
             limits: &self.config.image_limits,
         };
@@ -1989,6 +1991,12 @@ fn classify(status: u16, value: &Value) -> ErrorClass {
 pub struct ManagedModel(pub(crate) Adapter);
 
 impl ManagedModel {
+    /// Use the worker's preparation budget when sending without ImageModel.
+    pub fn with_preparation_budget(mut self, budget: preparation::MemoryBudget) -> Self {
+        self.0.preparation_budget = budget;
+        self
+    }
+
     pub fn model(&self) -> &models::ResolvedModel {
         &self.0.managed.as_ref().expect("catalog connection").model
     }
@@ -1997,6 +2005,13 @@ impl ManagedModel {
 macro_rules! adapter {
     ($name:ident) => {
         impl ModelPort for $name {
+            fn external_attachment_weight(
+                &self,
+                input: &runtrell::attachments::ExternalAttachment,
+            ) -> Result<usize> {
+                self.0.external_attachment_weight(input)
+            }
+
             fn check_input_attachments(
                 &self,
                 attachments: &[runtrell::attachments::Attachment],

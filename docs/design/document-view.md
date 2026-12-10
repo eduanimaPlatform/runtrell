@@ -44,11 +44,15 @@ can be linked as workspace references for the same behavior. Unlinked
 resolver inputs publish their selected PDF as a staged artifact.
 
 Pass the worker resources to the data store with
-`DataStore::with_preparation_budget(resources.clone())`. The byte weight is
-eight times the declared PDF bytes plus 16 MiB. A weight that cannot fit is
-rejected before reading. The reservation extends across input acquisition and
-blocking preparation. The default budget permits one synchronous stage with
-256 MiB of byte capacity. The transformer bounds input and output length,
+`DataStore::with_preparation_budget(resources.clone())`. Document views admit
+source bytes, transformation workspace and staged output before reading. The
+PDF workspace estimate is eight times the declared PDF bytes plus 16 MiB.
+Reconstructing a saved PDF selection reuses the supplied reservation or
+obtains one if the read is standalone. Plain and workspace images also use
+the worker budget. A weight that cannot fit is rejected before reading, and
+the reservation stays with any blocking transformation or save after
+cancellation. The default budget permits one synchronous stage with 256 MiB
+of byte capacity. The transformer bounds input and output length,
 object count, direct-object nesting and the decoded size of supported
 streams. Its expansion budget is the larger of 16 MiB and four times the
 input length. Before loading the PDF with lopdf, the transformer checks

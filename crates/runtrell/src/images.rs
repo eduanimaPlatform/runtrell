@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Optional image contracts, authorized resolution and ordinary single-operation tools.
-use crate::{data::*, *};
+use crate::{data::*, preparation::MemoryReservation, *};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -475,7 +475,8 @@ fn parse_size(size: &str) -> Option<(u32, u32)> {
 pub struct ResolvedImage {
     reference: ImageReference,
     mime_type: String,
-    data_base64: String,
+    data_base64: Arc<String>,
+    reservation: MemoryReservation,
 }
 impl std::fmt::Debug for ResolvedImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -505,6 +506,7 @@ pub struct PreparedModelRequest {
     request: ModelRequest,
     images: Vec<ResolvedImage>,
     attachments: Vec<crate::attachments::ResolvedAttachment>,
+    reservation: Option<MemoryReservation>,
 }
 impl Deref for PreparedModelRequest {
     type Target = ModelRequest;
@@ -545,6 +547,7 @@ impl PreparedModelRequest {
             request,
             images: vec![],
             attachments: vec![],
+            reservation: None,
         })
     }
     pub fn text(request: ModelRequest) -> Result<Self> {
@@ -563,6 +566,7 @@ impl PreparedModelRequest {
             request,
             images: vec![],
             attachments: vec![],
+            reservation: None,
         })
     }
     pub fn request(&self) -> &ModelRequest {
@@ -577,11 +581,74 @@ impl PreparedModelRequest {
     pub fn resolved_images(&self) -> &[ResolvedImage] {
         &self.images
     }
+    /// Covers prepared media, including the standard adapter's send workspace.
+    pub fn preparation_reservation(&self) -> Option<&MemoryReservation> {
+        self.reservation.as_ref()
+    }
     pub fn with_max_output(mut self, cap: u64) -> Self {
         self.request.max_output = cap;
         self
     }
 }
+#[derive(Default)]
+struct PreparationPeak {
+    retained: usize,
+    preparing: usize,
+    wire: usize,
+    validation: usize,
+}
+
+fn add_weight(a: usize, b: usize) -> Result<usize> {
+    a.checked_add(b).ok_or(Error::RequestByteLimit)
+}
+
+impl PreparationPeak {
+    fn add(&mut self, length: usize, reading: usize, image_mime: Option<&str>) -> Result<()> {
+        let encoded = length
+            .div_ceil(3)
+            .checked_mul(4)
+            .ok_or(Error::RequestByteLimit)?;
+        let retained = if image_mime.is_some() {
+            encoded
+        } else {
+            length
+        };
+        let mut working = reading;
+        if let Some(mime) = image_mime {
+            let validation = if mime == "image/svg+xml" {
+                // The XML reader keeps namespace declarations and open tags
+                // while inspecting the source.
+                length
+                    .checked_mul(8)
+                    .and_then(|weight| weight.checked_add(1024))
+                    .ok_or(Error::RequestByteLimit)?
+            } else {
+                length
+            };
+            self.validation = self.validation.max(validation);
+            working = working.max(validation).max(add_weight(length, encoded)?);
+        }
+        self.preparing = self.preparing.max(add_weight(self.retained, working)?);
+        self.retained = add_weight(self.retained, retained)?;
+        self.wire = add_weight(self.wire, encoded)?;
+        Ok(())
+    }
+
+    fn weight(&self, wire_copies: usize, external: usize) -> Result<usize> {
+        let wire = self
+            .wire
+            .checked_mul(wire_copies)
+            .ok_or(Error::RequestByteLimit)?;
+        // Model adapters validate images before writing the wire body. Image
+        // adapters can keep the JSON value and serialization live together.
+        let sending = add_weight(
+            self.retained,
+            add_weight(external, wire.max(self.validation))?,
+        )?;
+        Ok(self.preparing.max(sending))
+    }
+}
+
 pub struct ImageResolver<S, P> {
     pub store: S,
     pub policy: P,
@@ -627,77 +694,154 @@ impl<S: StandardToolStore, P: Policy> ImageResolver<S, P> {
             .find(|a| a.actor().owner == run.handle && a.namespace() == reference.namespace())
             .ok_or(Error::PermissionDenied)
     }
+    fn image_cap(&self, reference: &ImageReference) -> usize {
+        if reference.mime() == "image/svg+xml" {
+            self.limits.max_svg_bytes
+        } else {
+            self.limits.max_image_bytes
+        }
+    }
+
+    fn image_peak<'a>(
+        &self,
+        references: impl IntoIterator<Item = &'a ImageReference>,
+    ) -> Result<PreparationPeak> {
+        self.limits.validate()?;
+        let mut peak = PreparationPeak::default();
+        for (index, reference) in references.into_iter().enumerate() {
+            if index >= self.limits.max_images {
+                return Err(invalid("IMAGE_COUNT_LIMIT"));
+            }
+            let reading = self.reference_weight(reference, self.image_cap(reference))?;
+            let length = usize::try_from(reference.bytes()).map_err(|_| Error::RequestByteLimit)?;
+            peak.add(length, reading, Some(reference.mime()))?;
+        }
+        Ok(peak)
+    }
+
+    async fn reserve(&self, weight: usize) -> Result<Option<MemoryReservation>> {
+        if weight == 0 {
+            return Ok(None);
+        }
+        self.store
+            .preparation_budget()
+            .reserve_bytes(weight)
+            .await
+            .map(Some)
+    }
+
     pub async fn resolve(
         &self,
         run: &RunRecord,
         references: &[ImageReference],
     ) -> Result<Vec<ResolvedImage>> {
-        self.limits.validate()?;
-        if references.len() > self.limits.max_images {
-            return Err(invalid("IMAGE_COUNT_LIMIT"));
-        }
-        let mut images = vec![];
+        let peak = self.image_peak(references)?;
+        let reservation = self.reserve(peak.weight(1, 0)?).await?;
+        self.resolve_reserved(run, references, reservation.as_ref())
+            .await
+    }
+
+    async fn resolve_reserved(
+        &self,
+        run: &RunRecord,
+        references: &[ImageReference],
+        reservation: Option<&MemoryReservation>,
+    ) -> Result<Vec<ResolvedImage>> {
+        let mut images = Vec::with_capacity(references.len());
         for reference in references {
-            let cap = if reference.mime() == "image/svg+xml" {
-                self.limits.max_svg_bytes
-            } else {
-                self.limits.max_image_bytes
-            };
             let bytes = self
-                .read_reference(run, reference, "image.resolve", cap)
+                .read_reference_reserved(
+                    run,
+                    reference,
+                    "image.resolve",
+                    self.image_cap(reference),
+                    reservation.ok_or(Error::Conflict)?.clone(),
+                )
                 .await?;
-            self.limits.inspect_payload(reference.mime(), &bytes)?;
+            let (bytes, reservation) = bytes.into_parts();
+            let limits = self.limits.clone();
+            let mime_type: String = reference.mime().into();
+            let mime = mime_type.clone();
+            let (reservation, encoded) = reservation
+                .run_blocking(move || {
+                    limits.inspect_payload(&mime, &bytes)?;
+                    Ok::<_, Error>(STANDARD.encode(bytes))
+                })
+                .await;
             images.push(ResolvedImage {
                 reference: reference.clone(),
-                mime_type: reference.mime().into(),
-                data_base64: STANDARD.encode(bytes),
+                mime_type,
+                data_base64: Arc::new(encoded?),
+                reservation,
             });
         }
         Ok(images)
     }
+    /// Byte weight for reading a pinned reference, including source verification
+    /// and any PDF reconstruction. Callers preparing several inputs can include
+    /// this weight in a single reservation.
+    pub fn reference_weight(&self, reference: &ImageReference, max_bytes: usize) -> Result<usize> {
+        let length = usize::try_from(reference.bytes()).map_err(|_| Error::RequestByteLimit)?;
+        if length == 0 || length > max_bytes {
+            return Err(invalid("ATTACHMENT_BYTES_LIMIT"));
+        }
+        let chunk = self.store.policy().max_read;
+        if let ImageReference::PdfSelection { source, .. } = reference {
+            let source_bytes = source.reference().bytes();
+            let transform = crate::document_view::pdf_weight(source_bytes)?
+                .get()
+                .checked_add(length.checked_mul(2).ok_or(Error::RequestByteLimit)?)
+                .ok_or(Error::RequestByteLimit)?;
+            return Ok(transform.max(self.store.body_read_peak_bytes(source_bytes, chunk)?));
+        }
+        self.store.body_read_peak_bytes(reference.bytes(), chunk)
+    }
+
     pub async fn read_reference(
         &self,
         run: &RunRecord,
         reference: &ImageReference,
         permission: &str,
         max_bytes: usize,
-    ) -> Result<Vec<u8>> {
-        self.read_reference_reserved(run, reference, permission, max_bytes, None)
+    ) -> Result<preparation::PreparedBytes> {
+        self.authorize(run, reference, permission)?;
+        let weight = self.reference_weight(reference, max_bytes)?;
+        let reservation = self
+            .store
+            .preparation_budget()
+            .reserve_bytes(weight)
+            .await?;
+        self.read_reference_reserved(run, reference, permission, max_bytes, reservation)
             .await
     }
 
-    pub(crate) async fn read_reference_reserved(
+    /// Read with a reservation from this store's preparation budget. Include
+    /// at least the reference weight plus any other concurrently live data.
+    pub async fn read_reference_reserved(
         &self,
         run: &RunRecord,
         reference: &ImageReference,
         permission: &str,
         max_bytes: usize,
-        reservation: Option<preparation::MemoryReservation>,
-    ) -> Result<Vec<u8>> {
+        reservation: preparation::MemoryReservation,
+    ) -> Result<preparation::PreparedBytes> {
         let access = self.authorize(run, reference, permission)?;
-        let length =
-            usize::try_from(reference.bytes()).map_err(|_| invalid("IMAGE_BYTES_LIMIT"))?;
-        if length == 0 || length > max_bytes {
-            return Err(invalid("ATTACHMENT_BYTES_LIMIT"));
-        }
+        let budget = self.store.preparation_budget();
+        budget.check_reservation(&reservation, self.reference_weight(reference, max_bytes)?)?;
         let chunk = self.store.policy().max_read;
         match reference {
             ImageReference::Artifact(artifact) => {
                 self.store
-                    .read_artifact_body(access, artifact, chunk, max_bytes, reservation)
+                    .read_artifact_body(access, artifact, chunk, max_bytes, Some(reservation))
                     .await
             }
             ImageReference::Workspace { file, .. } => {
                 self.store
-                    .read_workspace_body_reserved(access, file, chunk, max_bytes, reservation)
+                    .read_workspace_body_reserved(access, file, chunk, max_bytes, Some(reservation))
                     .await
             }
             ImageReference::PdfSelection { source, pages, .. } => {
-                let budget = self.store.preparation_budget();
-                let original = source.reference();
-                let reservation =
-                    crate::document_view::reserve_pdf(budget, original.bytes()).await?;
-                let source = match source {
+                let original = match source {
                     PdfSelectionSource::Workspace { file, .. } => {
                         self.store
                             .read_workspace_body_reserved(
@@ -722,12 +866,13 @@ impl<S: StandardToolStore, P: Policy> ImageResolver<S, P> {
                     }
                 };
                 let pages = pages.clone();
-                let selection_limit = source.len().max(max_bytes);
+                let length = reference.bytes() as usize;
+                let selection_limit = original.len().max(length);
                 let expected_hash = reference.hash().to_owned();
-                let (_reservation, selected) = reservation
+                let (reservation, selected) = reservation
                     .run_blocking(move || {
                         let bytes = crate::document_view::select_pdf(
-                            &source,
+                            &original,
                             Some(&pages),
                             u32::MAX,
                             selection_limit,
@@ -740,7 +885,7 @@ impl<S: StandardToolStore, P: Policy> ImageResolver<S, P> {
                         Ok(bytes)
                     })
                     .await;
-                selected
+                Ok(preparation::PreparedBytes::new(selected?, reservation))
             }
         }
     }
@@ -782,6 +927,12 @@ impl<M: ModelPort, S: StandardToolStore, P: Policy, R: RunStore> ModelPort
     fn retry_policy(&self) -> RetryPolicy {
         self.inner.retry_policy()
     }
+    fn external_attachment_weight(
+        &self,
+        input: &crate::attachments::ExternalAttachment,
+    ) -> Result<usize> {
+        self.inner.external_attachment_weight(input)
+    }
     fn recovery(&self) -> Option<(String, u64)> {
         self.inner.recovery()
     }
@@ -803,23 +954,46 @@ impl<M: ModelPort, S: StandardToolStore, P: Policy, R: RunStore> ModelPort
         run: &RunRecord,
         request: ModelRequest,
     ) -> Result<PreparedModelRequest> {
+        let mut peak = self.resolver.image_peak(&request.images)?;
+        let mut external_weight = 0;
+        let attachment_cap = self.resolver.limits.max_request_bytes;
         for input in &request.attachments {
             input.validate()?;
+            match input {
+                crate::attachments::Attachment::Stored(reference) => {
+                    let reading = self.resolver.reference_weight(reference, attachment_cap)?;
+                    let length =
+                        usize::try_from(reference.bytes()).map_err(|_| Error::RequestByteLimit)?;
+                    peak.add(length, reading, None)?;
+                }
+                crate::attachments::Attachment::External(input) => {
+                    external_weight =
+                        add_weight(external_weight, self.external_attachment_weight(input)?)?;
+                }
+            }
         }
-        let images = self.resolver.resolve(run, &request.images).await?;
+        let reservation = self
+            .resolver
+            .reserve(peak.weight(1, external_weight)?)
+            .await?;
+        let images = self
+            .resolver
+            .resolve_reserved(run, &request.images, reservation.as_ref())
+            .await?;
         let mut attachments = Vec::new();
         for input in &request.attachments {
             if let crate::attachments::Attachment::Stored(reference) = input {
                 let bytes = self
                     .resolver
-                    .read_reference(
+                    .read_reference_reserved(
                         run,
                         reference,
                         "attachment.resolve",
-                        self.resolver.limits.max_request_bytes,
+                        attachment_cap,
+                        reservation.as_ref().ok_or(Error::Conflict)?.clone(),
                     )
                     .await?;
-                attachments.push(crate::attachments::ResolvedAttachment::bytes(
+                attachments.push(crate::attachments::ResolvedAttachment::bytes_reserved(
                     input.declaration(),
                     bytes,
                 ));
@@ -829,6 +1003,7 @@ impl<M: ModelPort, S: StandardToolStore, P: Policy, R: RunStore> ModelPort
             request,
             images,
             attachments,
+            reservation,
         })
     }
     async fn invoke(
@@ -1113,6 +1288,13 @@ impl PreparedImageRequest {
     pub fn mask(&self) -> Option<&ResolvedImage> {
         self.mask.as_ref()
     }
+    /// Covers prepared media, including the standard adapter's send workspace.
+    pub fn preparation_reservation(&self) -> Option<&MemoryReservation> {
+        self.images
+            .first()
+            .or(self.mask.as_ref())
+            .map(|image| &image.reservation)
+    }
     pub fn action(&self) -> ImageAction {
         self.action
     }
@@ -1289,11 +1471,6 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock>
             }
             _ => (),
         }
-        if request.references.len() + usize::from(request.mask.is_some())
-            > self.resolver.limits.max_images
-        {
-            return Err(invalid("IMAGE_COUNT_LIMIT"));
-        }
         if request
             .references
             .iter()
@@ -1302,10 +1479,17 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock>
         {
             return Err(invalid("SVG_EDIT_INPUT_UNSUPPORTED: use raster references"));
         }
-        let images = self.resolver.resolve(run, &request.references).await?;
+        let peak = self
+            .resolver
+            .image_peak(request.references.iter().chain(request.mask.iter()))?;
+        let reservation = self.resolver.reserve(peak.weight(2, 0)?).await?;
+        let images = self
+            .resolver
+            .resolve_reserved(run, &request.references, reservation.as_ref())
+            .await?;
         let mask = self
             .resolver
-            .resolve(run, &request.mask.clone().into_iter().collect::<Vec<_>>())
+            .resolve_reserved(run, request.mask.as_slice(), reservation.as_ref())
             .await?
             .pop();
         let prepared = PreparedImageRequest {

@@ -16,7 +16,7 @@ pub async fn json_artifact_repair_contract<S: ControlStore>(store: Arc<S>) {
             if bytes.truncated {
                 return Err(Error::Storage);
             }
-            let mut diagnostics = schema::json_artifact_diagnostics(&bytes.bytes, &artifact)?;
+            let mut diagnostics = schema::json_artifact_diagnostics(bytes.bytes(), &artifact)?;
             for diagnostic in &mut diagnostics {
                 diagnostic.repair = DiagnosticRepair::Agent;
             }
@@ -406,7 +406,7 @@ pub async fn artifact_progress_contract<S: ControlStore>(store: Arc<S>) {
                     self.data
                         .read(&self.access, "result.json", entry.revision, 0, 1024),
                 )?;
-            let value = schema::parse_json(&file.bytes).map_err(|_| Error::Storage)?;
+            let value = schema::parse_json(file.bytes()).map_err(|_| Error::Storage)?;
             let mut diagnostics = schema_diagnostics(&value, &json!({"minimum":1}))?;
             for diagnostic in &mut diagnostics {
                 diagnostic.code = "BUSINESS_RULE".into();
@@ -417,7 +417,7 @@ pub async fn artifact_progress_contract<S: ControlStore>(store: Arc<S>) {
                     version: if self.revision_only {
                         ArtifactVersion::Revision(entry.revision.to_string())
                     } else {
-                        ArtifactVersion::ContentDigest(content_digest(&file.bytes))
+                        ArtifactVersion::ContentDigest(content_digest(file.bytes()))
                     },
                 });
             }

@@ -448,7 +448,7 @@ fn workspace_copy_is_fixed_and_collected_files_merge_with_same_base() {
             w.read(&a, "generated", snapshot.revision, 0, 20)
                 .await
                 .unwrap()
-                .bytes,
+                .bytes(),
             b"after"
         );
         assert_eq!(

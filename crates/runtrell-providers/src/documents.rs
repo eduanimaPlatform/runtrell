@@ -10,6 +10,7 @@ use serde_json::json;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
+    num::NonZeroUsize,
     ops::Range,
     time::{Duration, SystemTime},
 };
@@ -25,6 +26,12 @@ pub(crate) const RESPONSES_INPUT_KEYS: [&str; 7] = [
 ];
 
 const MAX_URL_BYTES: usize = 8192;
+
+pub(crate) struct ResolvedDocuments<'a> {
+    pub(crate) attachments: Vec<Cow<'a, ResolvedAttachment>>,
+    _reservation: Option<preparation::MemoryReservation>,
+}
+
 fn invalid() -> Error {
     Error::Invalid("ATTACHMENT".into())
 }
@@ -142,13 +149,30 @@ impl Adapter {
             .filter(|n| *n <= self.config.max_request_bytes)
             .ok_or(Error::RequestByteLimit)
     }
+    pub(crate) fn external_attachment_weight(&self, input: &ExternalAttachment) -> Result<usize> {
+        let source_weight = self
+            .config
+            .attachment_resolver
+            .as_ref()
+            .ok_or_else(invalid)?
+            .preparation_weight(input)?;
+        let bytes = usize::try_from(input.bytes).map_err(|_| Error::RequestByteLimit)?;
+        input
+            .inline_preparation_weight()?
+            .checked_add(source_weight.saturating_sub(bytes))
+            .ok_or(Error::RequestByteLimit)
+    }
+
     pub(crate) async fn resolve_documents<'a>(
         &self,
         context: &ToolContext,
         request: &'a PreparedModelRequest,
-    ) -> Result<Vec<Cow<'a, ResolvedAttachment>>> {
+    ) -> Result<ResolvedDocuments<'a>> {
         if request.attachments().is_empty() {
-            return Ok(vec![]);
+            return Ok(ResolvedDocuments {
+                attachments: vec![],
+                _reservation: None,
+            });
         }
         self.authorize_attachments(context, request)?;
         let mut timeout = Duration::from_millis(self.config.capabilities.limits.timeout);
@@ -165,6 +189,31 @@ impl Adapter {
             timeout = timeout.min(Duration::from_millis(deadline - now));
         }
         tokio::time::timeout(timeout, async {
+            let weight = request
+                .attachments()
+                .iter()
+                .try_fold(0usize, |sum, input| {
+                    let Attachment::External(input) = input else {
+                        return Ok(sum);
+                    };
+                    sum.checked_add(self.external_attachment_weight(input)?)
+                        .ok_or(Error::RequestByteLimit)
+                })?;
+            let reservation = match (NonZeroUsize::new(weight), request.preparation_reservation()) {
+                (None, _) => None,
+                (Some(weight), Some(reservation)) => {
+                    if reservation.weight_bytes() < weight.get() {
+                        return Err(Error::RequestByteLimit);
+                    }
+                    Some(reservation.clone())
+                }
+                (Some(weight), None) => Some(
+                    self.preparation_budget
+                        .reserve_memory(weight)
+                        .await
+                        .map_err(|_| Error::RequestByteLimit)?,
+                ),
+            };
             let mut resolved = Vec::new();
             let mut stored = request.prepared_attachments().iter();
             for attachment in request.attachments() {
@@ -175,7 +224,12 @@ impl Adapter {
                             .attachment_resolver
                             .as_ref()
                             .ok_or_else(invalid)?
-                            .resolve(context, &self.config.endpoint, &input)
+                            .resolve(
+                                context,
+                                &self.config.endpoint,
+                                &input,
+                                reservation.as_ref().ok_or_else(invalid)?.clone(),
+                            )
                             .await
                             .map_err(|_| Error::Invalid("ATTACHMENT_RESOLUTION".into()))?,
                     ),
@@ -206,7 +260,10 @@ impl Adapter {
                 }
                 resolved.push(result);
             }
-            Ok(resolved)
+            Ok(ResolvedDocuments {
+                attachments: resolved,
+                _reservation: reservation,
+            })
         })
         .await
         .map_err(|_| Error::Deadline)?

@@ -96,7 +96,7 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
             .read(&access, "output", file.revision, 0, 64)
             .await
             .unwrap()
-            .bytes,
+            .bytes(),
         b"copied"
     );
     let artifact: ArtifactRef = serde_json::from_value(output["artifact"].clone()).unwrap();
@@ -105,7 +105,7 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
             .read_artifact(&access, &artifact, 0, 1024)
             .await
             .unwrap()
-            .bytes
+            .bytes()
             .is_empty()
     );
     assert!(
@@ -145,7 +145,7 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
         .read_artifact(&access, &artifact, 0, 8192)
         .await
         .unwrap();
-    assert_eq!(content_digest(&body.bytes), artifact.hash);
+    assert_eq!(content_digest(body.bytes()), artifact.hash);
     let mut tool = tool;
     tool.workspace = reopened.clone();
     let Lookup::Found(ExternalResult::Applied {
@@ -168,7 +168,7 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
                 .read(&access, name, file.revision, 0, 16)
                 .await
                 .unwrap()
-                .bytes,
+                .bytes(),
             expected
         );
     }

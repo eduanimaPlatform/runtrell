@@ -81,7 +81,7 @@ async fn reopened_isolation_store_enforces_capacity_and_retention_for_every_clas
                 .read_artifact(&owner, &saved, 0, 4)
                 .await
                 .unwrap()
-                .bytes,
+                .bytes(),
             b"1234"
         );
         assert_eq!(
@@ -151,7 +151,7 @@ async fn revoked_workspace_grant_rejects_a_warm_external_body_cache_and_reopen()
             .read(&grant, "body", file.revision, 2, 2)
             .await
             .unwrap()
-            .bytes,
+            .bytes(),
         b"cd"
     );
     let other_agent = Access::for_actor(
@@ -182,7 +182,7 @@ async fn revoked_workspace_grant_rejects_a_warm_external_body_cache_and_reopen()
                 .read(&owner, "body", file.revision, 2, 2)
                 .await
                 .unwrap()
-                .bytes,
+                .bytes(),
             b"cd"
         );
     }

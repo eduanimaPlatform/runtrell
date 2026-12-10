@@ -69,7 +69,7 @@ async fn exercise(store: &DataStore, inspect: impl Fn() -> Vec<Vec<u8>>) {
         store.write(access, "file", None, body).await.unwrap();
     }
     assert_eq!(
-        store.read(&b, "file", 1, 0, 100).await.unwrap().bytes,
+        store.read(&b, "file", 1, 0, 100).await.unwrap().bytes(),
         b"private-second"
     );
     let staged = store
@@ -131,7 +131,7 @@ async fn exercise(store: &DataStore, inspect: impl Fn() -> Vec<Vec<u8>>) {
     assert_eq!(store.context(&a).await.unwrap_err(), Error::Closed);
     assert_eq!(store.snapshot(&grant).await.unwrap_err(), Error::Closed);
     assert_eq!(
-        store.read(&other, "file", 1, 0, 100).await.unwrap().bytes,
+        store.read(&other, "file", 1, 0, 100).await.unwrap().bytes(),
         b"private-other"
     );
     let raw = inspect();

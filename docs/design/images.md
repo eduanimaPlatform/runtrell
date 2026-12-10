@@ -21,7 +21,12 @@ It reads bounded chunks through WorkspaceStore/ArtifactStore. A known ID, parent
 relationship or forged hash is not authority. Cross-Run sharing requires the
 existing store's explicit, revision-bound grant.
 
-All images are resolved before `ModelPort::input_upper_bound` and reservation.
+The resolver admits byte capacity before the first read. It estimates the
+peak across all inputs, including raw bytes and source scratch, retained
+payloads, and encoding. The shared reservation stays with prepared inputs
+and requests through sizing and sending, including cloned request handles.
+Recovery preparation reacquires capacity before rebuilding a request.
+Images are resolved before `ModelPort::input_upper_bound` and usage reservation.
 `PreparedModelRequest` has no mutable request or attachment setters; only
 `with_max_output` adjusts the output cap. Hosts use
 `ImageModel { inner, resolver, runs }` with Runtime's RunStore and Policy.
