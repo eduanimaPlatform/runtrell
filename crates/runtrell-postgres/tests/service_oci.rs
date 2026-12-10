@@ -237,7 +237,7 @@ async fn oci_worker_child() {
             data.read(&access, "report", workspace_revision, 0, 100)
                 .await
                 .unwrap()
-                .bytes,
+                .bytes(),
             WORKSPACE_BYTES,
         );
         let artifact: ArtifactRef =
@@ -246,7 +246,7 @@ async fn oci_worker_child() {
             data.read_artifact(&access, &artifact, 0, 100)
                 .await
                 .unwrap()
-                .bytes,
+                .bytes(),
             ARTIFACT_BYTES,
         );
         store.handoff(&claim, "paused", 100, 11).await.unwrap();

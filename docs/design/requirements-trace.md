@@ -399,3 +399,17 @@ that these tests exercise. The pinned peers are
 | REC-03, ES-01, ES-02, ES-10 | [Worker queue tests](../../crates/runtrell-postgres/tests/service_queue.rs) | The worker retries transient claim failures and retries transient renewal failures within the confirmed lease. The handler stops at expiry and a replacement can claim the Run. Permanent claim and renewal failures reach the worker caller. |
 | REC-07, ES-08 | [Transport failure tests](../../crates/runtrell-service/src/transport.rs) | Pool timeout and closed-pool failures produce different statuses and retry metadata in HTTP and gRPC. |
 | REC-07 | [Image tool tests](../../crates/runtrell-testkit/tests/images.rs) | Preparation distinguishes transient and permanent storage failures before provider dispatch. |
+
+## Worker preparation memory
+
+- [Body read contracts](../../crates/runtrell/tests/external_workspace.rs)
+  exercise admission before source calls, first-read verification, cached
+  ranges, and cancellation while blocking I/O holds the reservation.
+- [Attachment contracts](../../crates/runtrell/tests/attachments.rs) exercise
+  PDF selection rebuilding with a reservation equal to the worker capacity
+  and transferring part of the reservation to a new owner.
+- [Document view contracts](../../crates/runtrell/tests/document_view_budget.rs)
+  cover source admission for local image and PDF preparation.
+- [Image contracts](../../crates/runtrell-testkit/tests/images.rs) exercise
+  aggregate admission for model inputs and image edits and retention until the
+  prepared payload is dropped.

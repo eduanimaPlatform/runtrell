@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 fn model_text_range(range: ByteRange) -> Result<Value> {
     let text =
-        String::from_utf8(range.bytes).map_err(|_| Error::Invalid("NON_UTF8_TEXT".into()))?;
-    if crate::data::binary_text(&text) {
+        std::str::from_utf8(range.bytes()).map_err(|_| Error::Invalid("NON_UTF8_TEXT".into()))?;
+    if crate::data::binary_text(text) {
         return Err(Error::Invalid("BINARY_TEXT".into()));
     }
     Ok(json!({
@@ -35,20 +35,20 @@ fn model_stored_output(stored: StoredOutput) -> Result<Value> {
     Ok(match stored {
         StoredOutput::Inline(value) => json!({"Inline": value}),
         StoredOutput::External { artifact, preview } => {
-            let valid_len = match std::str::from_utf8(&preview.bytes) {
-                Ok(_) => preview.bytes.len(),
+            let valid_len = match std::str::from_utf8(preview.bytes()) {
+                Ok(_) => preview.bytes().len(),
                 Err(error) if error.error_len().is_none() => error.valid_up_to(),
                 Err(_) => return Err(Error::Storage),
             };
             let text =
-                std::str::from_utf8(&preview.bytes[..valid_len]).map_err(|_| Error::Storage)?;
+                std::str::from_utf8(&preview.bytes()[..valid_len]).map_err(|_| Error::Storage)?;
             json!({"External": {
                 "artifact": artifact,
                 "preview": {
                     "text": text,
                     "offset": preview.offset,
                     "total": preview.total,
-                    "truncated": preview.truncated || valid_len < preview.bytes.len(),
+                    "truncated": preview.truncated || valid_len < preview.bytes().len(),
                 }
             }})
         }
@@ -723,8 +723,8 @@ mod tests {
         let StoredOutput::External { preview, .. } = &stored else {
             panic!("expected stored output")
         };
-        assert_eq!(preview.bytes.len(), split);
-        assert!(std::str::from_utf8(&preview.bytes).is_err());
+        assert_eq!(preview.bytes().len(), split);
+        assert!(std::str::from_utf8(preview.bytes()).is_err());
         let output = model_stored_output(stored).unwrap();
         assert_eq!(output["External"]["preview"]["text"], "{\"text\":\"");
         assert_eq!(output["External"]["preview"]["truncated"], true);

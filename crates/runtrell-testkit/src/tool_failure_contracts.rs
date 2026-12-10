@@ -624,7 +624,7 @@ pub async fn exact_replace_recovery_trace<S: ControlStore>(store: Arc<S>) {
     assert_eq!(cp.payload["tool_repair"]["count"], 4);
     assert!(cp.payload["repair"].is_null());
     assert_eq!(
-        data.read(&access, "a.md", 3, 0, 32).await.unwrap().bytes,
+        data.read(&access, "a.md", 3, 0, 32).await.unwrap().bytes(),
         b"three one"
     );
     {

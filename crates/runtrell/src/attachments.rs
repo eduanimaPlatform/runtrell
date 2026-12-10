@@ -38,6 +38,16 @@ fn opaque(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
 }
 impl ExternalAttachment {
+    /// Declared payload plus space for inline base64 encoding and redaction.
+    pub fn inline_preparation_weight(&self) -> Result<usize> {
+        let bytes = usize::try_from(self.bytes).map_err(|_| Error::RequestByteLimit)?;
+        bytes
+            .div_ceil(3)
+            .checked_mul(8)
+            .and_then(|encoded| bytes.checked_add(encoded))
+            .ok_or(Error::RequestByteLimit)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !opaque(&self.reference_id)
             || !opaque(&self.version)
@@ -358,12 +368,21 @@ pub trait AttachmentResolver: Send + Sync {
         destination: &str,
         input: &ExternalAttachment,
     ) -> std::result::Result<(), ResolutionError>;
-    /// Authorize the exact fixed target and destination again; never log locators/bytes.
+    /// Peak source memory used by resolve, including its returned payload.
+    /// Estimate without acquiring content or issuing a URL.
+    fn preparation_weight(&self, input: &ExternalAttachment) -> Result<usize> {
+        usize::try_from(input.bytes).map_err(|_| Error::RequestByteLimit)
+    }
+
+    /// Authorize the exact fixed target and destination again. Keep the supplied
+    /// reservation with any background work that can outlive the returned future.
+    /// Never log locators or bytes.
     fn resolve<'a>(
         &'a self,
         context: &'a ToolContext,
         destination: &'a str,
         input: &'a ExternalAttachment,
+        reservation: crate::preparation::MemoryReservation,
     ) -> ResolveFuture<'a>;
 }
 #[derive(Clone)]
@@ -378,8 +397,9 @@ impl std::fmt::Debug for AttachmentData {
 }
 #[derive(Clone)]
 pub struct ResolvedAttachment {
-    data: AttachmentData,
+    data: std::sync::Arc<AttachmentData>,
     target: ExternalAttachment,
+    _reservation: Option<crate::preparation::MemoryReservation>,
 }
 impl std::fmt::Debug for ResolvedAttachment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -393,15 +413,26 @@ impl ResolvedAttachment {
         target.bytes = bytes.len() as u64;
         Self {
             target,
-            data: AttachmentData::Bytes(bytes),
+            data: std::sync::Arc::new(AttachmentData::Bytes(bytes)),
+            _reservation: None,
         }
+    }
+    pub(crate) fn bytes_reserved(
+        target: ExternalAttachment,
+        bytes: crate::preparation::PreparedBytes,
+    ) -> Self {
+        let (bytes, reservation) = bytes.into_parts();
+        let mut resolved = Self::bytes(target, bytes);
+        resolved._reservation = Some(reservation);
+        resolved
     }
     /// Resolver attests that this URL serves exactly this fixed target and metadata.
     /// Runtrell does not independently fetch the URL target.
     pub fn url(target: ExternalAttachment, url: impl Into<String>) -> Self {
         Self {
-            data: AttachmentData::Url(url.into()),
+            data: std::sync::Arc::new(AttachmentData::Url(url.into())),
             target,
+            _reservation: None,
         }
     }
     pub fn validate(&self, input: &ExternalAttachment) -> Result<()> {
@@ -413,6 +444,12 @@ impl ResolvedAttachment {
     }
     pub fn data(&self) -> &AttachmentData {
         &self.data
+    }
+
+    /// Extract the payload, copying it if another handle shares the data.
+    /// The caller must hold preparation capacity while consuming the result.
+    pub fn into_data(self) -> AttachmentData {
+        std::sync::Arc::unwrap_or_clone(self.data)
     }
 }
 

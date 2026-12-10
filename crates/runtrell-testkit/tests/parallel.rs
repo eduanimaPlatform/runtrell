@@ -31,15 +31,18 @@ impl WorkspaceStore for DelayedStore {
     ) -> Result<Page<FileVersion>> {
         self.inner.list(a, cursor, limit).await
     }
-    async fn read(
+    async fn read_reserved(
         &self,
         a: &Access,
         path: &str,
         revision: u64,
         offset: u64,
         length: usize,
+        reservation: Option<preparation::MemoryReservation>,
     ) -> Result<ByteRange> {
-        self.inner.read(a, path, revision, offset, length).await
+        self.inner
+            .read_reserved(a, path, revision, offset, length, reservation)
+            .await
     }
     async fn write(
         &self,
@@ -101,14 +104,26 @@ impl ArtifactStore for DelayedStore {
     ) -> Result<ArtifactRef> {
         self.inner.put(a, bytes, class, now).await
     }
-    async fn read_artifact(
+    async fn read_artifact_reserved(
         &self,
         a: &Access,
         artifact: &ArtifactRef,
         offset: u64,
         length: usize,
+        reservation: Option<preparation::MemoryReservation>,
     ) -> Result<ByteRange> {
-        self.inner.read_artifact(a, artifact, offset, length).await
+        self.inner
+            .read_artifact_reserved(a, artifact, offset, length, reservation)
+            .await
+    }
+    async fn save_prepared(
+        &self,
+        a: &Access,
+        spec: ArtifactSpec,
+        bytes: preparation::PreparedBytes,
+        now: u64,
+    ) -> Result<ArtifactRef> {
+        self.inner.save_prepared(a, spec, bytes, now).await
     }
     async fn delete_artifact(
         &self,

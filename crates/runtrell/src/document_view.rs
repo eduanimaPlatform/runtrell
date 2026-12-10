@@ -275,7 +275,7 @@ pub struct DocumentView<S, P, R, C> {
     pub limits: DocumentViewLimits,
 }
 // Account for the source, lopdf's object graph and copied streams, and output.
-fn pdf_weight(bytes: u64) -> Result<NonZeroUsize> {
+pub(crate) fn pdf_weight(bytes: u64) -> Result<NonZeroUsize> {
     usize::try_from(bytes)
         .ok()
         .and_then(|bytes| bytes.checked_mul(8))
@@ -284,15 +284,6 @@ fn pdf_weight(bytes: u64) -> Result<NonZeroUsize> {
         .ok_or(Error::RequestByteLimit)
 }
 
-pub(crate) async fn reserve_pdf(
-    budget: &preparation::MemoryBudget,
-    bytes: u64,
-) -> Result<preparation::MemoryReservation> {
-    budget
-        .reserve_memory(pdf_weight(bytes)?)
-        .await
-        .map_err(|_| Error::RequestByteLimit)
-}
 #[derive(Serialize, Deserialize)]
 struct PageRejection {
     path: String,
@@ -386,39 +377,6 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
             attachment,
             pages: selection.pages
         }))
-    }
-
-    async fn workspace_image(
-        &self,
-        run: &RunRecord,
-        parsed: &DocumentViewInput,
-    ) -> Result<Option<Value>> {
-        let Attachment::Stored(reference @ ImageReference::Workspace { file, .. }) =
-            &parsed.attachment
-        else {
-            return Ok(None);
-        };
-        if !reference.mime().starts_with("image/") {
-            return Ok(None);
-        }
-        self.resolver
-            .policy
-            .authorize(run, &file.path, "document.view")?;
-        if parsed
-            .pages
-            .as_ref()
-            .is_some_and(|pages| pages.first != 1 || pages.last != 1)
-        {
-            return Err(invalid_page_range());
-        }
-        let bytes = self
-            .resolver
-            .read_reference(run, reference, "attachment.resolve", self.limits.max_bytes)
-            .await?;
-        self.resolver.limits.inspect(reference.mime(), &bytes)?;
-        Ok(Some(
-            json!({"page_count":1,"source":parsed,"image_inputs":[reference]}),
-        ))
     }
 
     fn authorize(
@@ -533,21 +491,69 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
         Ok(Some(applied(output)))
     }
 
+    fn validate_image_pages(parsed: &DocumentViewInput) -> Result<()> {
+        if parsed
+            .pages
+            .as_ref()
+            .is_some_and(|range| range.first != 1 || range.last != 1)
+        {
+            return Err(invalid_page_range());
+        }
+        Ok(())
+    }
+
     async fn evaluate(&self, c: &ToolContext, input: &Value) -> Result<Value> {
         let run = self.runs.get(&c.claim.run).await?;
         let parsed = self.resolve_input(&run, input).await?;
         let run = self.bound(c, &parsed).await?;
-        if input.get("workspace").is_some()
-            && let Some(output) = self.workspace_image(&run, &parsed).await?
-        {
-            return Ok(output);
-        }
         let target = parsed.attachment.declaration();
-        let reservation = if target.mime_type == "application/pdf" {
-            Some(reserve_pdf(self.resolver.store.preparation_budget(), target.bytes).await?)
-        } else {
-            None
+        let is_pdf = target.mime_type == "application/pdf";
+        let workspace_image = match &parsed.attachment {
+            Attachment::Stored(reference @ ImageReference::Workspace { file, .. })
+                if !is_pdf && input.get("workspace").is_some() =>
+            {
+                self.resolver
+                    .policy
+                    .authorize(&run, &file.path, "document.view")?;
+                Self::validate_image_pages(&parsed)?;
+                Some(reference)
+            }
+            _ => None,
         };
+        let read_weight = match &parsed.attachment {
+            Attachment::Stored(reference) => self
+                .resolver
+                .reference_weight(reference, self.limits.max_bytes)?,
+            Attachment::External(_) => self
+                .external
+                .as_ref()
+                .ok_or(Error::PermissionDenied)?
+                .preparation_weight(&target)?,
+        };
+        let pdf_work = if is_pdf {
+            pdf_weight(target.bytes)?.get()
+        } else {
+            0
+        };
+        let save_bytes = match (&parsed.attachment, is_pdf, &parsed.pages) {
+            // Only an external source needs a newly persisted body. A PDF
+            // selection can grow beyond its source size up to the output cap.
+            (Attachment::External(_), true, Some(_)) => Some(self.limits.max_bytes),
+            (Attachment::External(_), false, _) => {
+                Some(usize::try_from(target.bytes).map_err(|_| Error::RequestByteLimit)?)
+            }
+            _ => None,
+        };
+        let save_work = save_bytes
+            .map(|length| self.resolver.store.prepared_save_peak_bytes(length))
+            .transpose()?
+            .unwrap_or(0);
+        let reservation = self
+            .resolver
+            .store
+            .preparation_budget()
+            .reserve_bytes(read_weight.max(pdf_work).max(save_work))
+            .await?;
         let bytes = match &parsed.attachment {
             Attachment::Stored(reference) => {
                 self.resolver
@@ -556,7 +562,7 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
                         reference,
                         "attachment.resolve",
                         self.limits.max_bytes,
-                        reservation.clone(),
+                        reservation,
                     )
                     .await?
             }
@@ -565,43 +571,44 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
                     .external
                     .as_ref()
                     .ok_or(Error::PermissionDenied)?
-                    .resolve(c, "document.view", &target)
+                    .resolve(c, "document.view", &target, reservation.clone())
                     .await
                     .map_err(|_| Error::Invalid("ATTACHMENT_RESOLUTION".into()))?;
                 result.validate(&target)?;
-                match result.data() {
-                    AttachmentData::Bytes(bytes) => bytes.clone(),
+                match result.into_data() {
+                    AttachmentData::Bytes(bytes) => {
+                        preparation::PreparedBytes::new(bytes, reservation)
+                    }
                     AttachmentData::Url(_) => {
                         return Err(Error::Unsupported("document_view_requires_bytes".into()));
                     }
                 }
             }
         };
-        let (_reservation, count, selected, selected_hash) = if let Some(reservation) = reservation
-        {
+        let (count, selected, selected_hash) = if is_pdf {
             let pages = parsed.pages.clone();
             let max_pages = self.limits.max_selected_pages;
             let max_bytes = self.limits.max_bytes;
+            let (source, reservation) = bytes.into_parts();
             let (reservation, selection) = reservation
                 .run_blocking(move || {
                     let (count, selected) =
-                        select_pdf(&bytes, pages.as_ref(), max_pages, max_bytes)?;
+                        select_pdf(&source, pages.as_ref(), max_pages, max_bytes)?;
                     let hash = selected.as_deref().map(content_digest);
                     Ok::<_, Error>((count, selected, hash))
                 })
                 .await;
             let (count, selected, hash) = selection?;
-            (Some(reservation), count, selected, hash)
+            let selected =
+                selected.map(|bytes| preparation::PreparedBytes::new(bytes, reservation));
+            (count, selected, hash)
         } else {
             self.resolver.limits.inspect(&target.mime_type, &bytes)?;
-            if parsed
-                .pages
-                .as_ref()
-                .is_some_and(|r| r.first != 1 || r.last != 1)
-            {
-                return Err(invalid_page_range());
+            if let Some(reference) = workspace_image {
+                return Ok(json!({"page_count":1,"source":parsed,"image_inputs":[reference]}));
             }
-            (None, 1, Some(bytes), None)
+            Self::validate_image_pages(&parsed)?;
+            (1, Some(bytes), None)
         };
         let mut output = json!({"page_count":count,"source":parsed});
         if let Some(selected) = selected {
@@ -609,7 +616,7 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
             self.resolver
                 .policy
                 .authorize(&current, "document.view", "attachment.save")?;
-            let selection_source = if target.mime_type == "application/pdf" {
+            let selection_source = if is_pdf {
                 match &parsed.attachment {
                     Attachment::Stored(ImageReference::Workspace {
                         namespace, file, ..
@@ -632,35 +639,28 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
                     hash: selected_hash.ok_or(Error::Storage)?,
                     bytes: selected.len() as u64,
                 },
-                (Attachment::Stored(reference), _, _) if target.mime_type.starts_with("image/") => {
-                    reference.clone()
-                }
+                (Attachment::Stored(reference), _, _) if !is_pdf => reference.clone(),
                 _ => {
                     let hash = selected_hash.unwrap_or_else(|| content_digest(&selected));
                     let selection = digest(&json!([parsed, hash]));
-                    let staged = self
-                        .resolver
-                        .store
-                        .stage_named(
-                            &self.output_access,
-                            ArtifactSpec {
-                                id: format!("document-view-{selection}"),
-                                media_type: target.mime_type.clone(),
-                                class: DataClass::Intermediate,
-                            },
-                            &selected,
-                            self.clock.now(),
-                        )
-                        .await?;
                     ImageReference::Artifact(
                         self.resolver
                             .store
-                            .save(&self.output_access, staged, self.clock.now())
+                            .save_prepared(
+                                &self.output_access,
+                                ArtifactSpec {
+                                    id: format!("document-view-{selection}"),
+                                    media_type: target.mime_type.clone(),
+                                    class: DataClass::Intermediate,
+                                },
+                                selected,
+                                self.clock.now(),
+                            )
                             .await?,
                     )
                 }
             };
-            if target.mime_type.starts_with("image/") {
+            if !is_pdf {
                 output["image_inputs"] = json!([reference]);
             } else {
                 output["attachments"] = json!([Attachment::Stored(reference)]);

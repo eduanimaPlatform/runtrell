@@ -428,7 +428,7 @@ async fn linux_python_workspace_output_is_saved_before_cleanup() {
             .read(&access, "answer.txt", f.revision, 0, 100)
             .await
             .unwrap()
-            .bytes,
+            .bytes(),
         b"42"
     );
 }

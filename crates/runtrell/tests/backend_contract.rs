@@ -456,11 +456,11 @@ async fn stable_raw_contract<S: ArtifactStore>(open: impl Fn() -> S) {
         Err(Error::Conflict)
     ));
     let slice = s.read_artifact(&a, &saved, 255_999, 4096).await.unwrap();
-    assert_eq!(slice.bytes, bytes[255_999..260_095]);
+    assert_eq!(slice.bytes(), &bytes[255_999..260_095]);
     assert_eq!(slice.total, bytes.len() as u64);
     assert!(slice.truncated);
     let end = s.read_artifact(&a, &saved, 599_990, 100).await.unwrap();
-    assert_eq!(end.bytes, bytes[599_990..]);
+    assert_eq!(end.bytes(), &bytes[599_990..]);
     assert!(!end.truncated);
     for namespace in [
         Namespace {
@@ -706,7 +706,7 @@ async fn local_stable_raw_bytes_survive_process_exit_at_stage_and_save() {
             assert_eq!(saved, previous);
         }
         assert_eq!(
-            s.read_artifact(&a, &saved, 0, 100).await.unwrap().bytes,
+            s.read_artifact(&a, &saved, 0, 100).await.unwrap().bytes(),
             b"\0\xffresult"
         );
     }
@@ -733,7 +733,7 @@ async fn random_artifact_stage_preserves_explicit_write_sharing_contract() {
     let saved = s.save(&shared, staged, 0).await.unwrap();
     assert_eq!(saved.owner, *a.namespace());
     assert_eq!(
-        s.read_artifact(&a, &saved, 0, 100).await.unwrap().bytes,
+        s.read_artifact(&a, &saved, 0, 100).await.unwrap().bytes(),
         b"shared bytes"
     );
 }

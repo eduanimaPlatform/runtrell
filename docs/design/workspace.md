@@ -143,6 +143,26 @@ denial, `NotFound` for an absent version, `Conflict` for a version or integrity
 mismatch, and `Storage` for transport or service failures. A source never
 receives provider credentials or model-chosen URLs.
 
+Configure the store with `DataStore::with_preparation_budget` using the same
+budget as the worker. Before calling a source, the store reserves space for
+the result and the source's peak working set. Override
+`BodySource::read_peak_bytes` when the source uses more memory than the chunk
+it returns. The estimate must cover both verified reads and cache misses for
+the declared body size. The source receives a borrowed `MemoryReservation`
+and can share it with work that outlives the callback.
+
+Workspace and artifact range reads return a `ByteRange` that owns the
+reservation, and full-body reads return `PreparedBytes`. Consume a borrowed
+slice or transfer the entire result. `PreparedBytes::into_parts` separates
+its bytes and reservation for callers that need to move both into their own
+type. When a higher-level operation has already reserved its peak, use
+the reserved read method to pass the same reservation. A cache can retain
+bytes and their reservation as one entry. For an exclusively held reservation,
+`MemoryReservation::split_off` transfers permits to the cache entry so the
+remainder can return to the worker. Evict entries before waiting for capacity
+they occupy. Fence old fills at ownership handoff, and keep a cache entry's
+reservation alive while a reader still shares its bytes.
+
 The source must serve the exact immutable version for every range. Runtrell
 verifies the full length and SHA-256 before exposing bytes on the first read
 of a version in a `DataStore`. A bounded cache shared by its clones remembers

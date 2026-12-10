@@ -86,13 +86,14 @@ impl BodySource for TrackedSource {
         access: &Access,
         body: &ExternalBody,
         range: Range<u64>,
+        reservation: &runtrell::preparation::MemoryReservation,
     ) -> Result<Vec<u8>> {
         assert_eq!(access.actor(), access.namespace());
         self.reads
             .lock()
             .unwrap()
             .push((body.version_id.clone(), range.clone()));
-        self.bodies.read_range(access, body, range)
+        self.bodies.read_range(access, body, range, reservation)
     }
 
     fn put(&self, access: &Access, body: &ExternalBody, bytes: &[u8]) -> Result<()> {
@@ -182,7 +183,8 @@ async fn external_workspace_and_derived_bodies_round_trip_through_postgres_metad
         open()
             .read_workspace_body(&access, &file, CHUNK, bytes.len())
             .await
-            .unwrap(),
+            .unwrap()
+            .as_slice(),
         bytes,
     );
     assert_eq!(backend.loads.load(Ordering::Relaxed), 1);
@@ -244,7 +246,7 @@ async fn external_workspace_and_derived_bodies_round_trip_through_postgres_metad
         .read_artifact(&access, &artifact, CHUNK as u64, CHUNK)
         .await
         .unwrap();
-    assert_eq!(part.bytes, derived[CHUNK..]);
+    assert_eq!(part.bytes(), &derived[CHUNK..]);
     assert_eq!(part.total, derived.len() as u64);
     assert!(!part.truncated);
     assert_eq!(

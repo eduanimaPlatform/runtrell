@@ -119,7 +119,7 @@ async fn img26_svg_wire_exact_bytes_digest_and_receipt_replay() {
             )
             .await
             .unwrap();
-        assert_eq!(bytes, SVG_SOURCE.as_bytes());
+        assert_eq!(bytes.as_slice(), SVG_SOURCE.as_bytes());
         assert_eq!(
             usage.svg_usage.as_ref().unwrap().reported,
             body["svg_usage"]

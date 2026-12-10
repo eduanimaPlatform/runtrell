@@ -195,7 +195,10 @@ fn execution_model_call_copies_only_selected_inputs_saves_and_reclaims() {
         let snap = w.snapshot(&a).await.unwrap();
         let out = snap.files.iter().find(|f| f.path == "out").unwrap();
         assert_eq!(
-            w.read(&a, "out", out.revision, 0, 20).await.unwrap().bytes,
+            w.read(&a, "out", out.revision, 0, 20)
+                .await
+                .unwrap()
+                .bytes(),
             b"result"
         );
         assert_eq!(s.slot_count(OperationKind::Sandbox).await, 0);
@@ -328,7 +331,7 @@ fn execution_rejects_undeclared_outputs_without_overwriting_workspace() {
             w.read(&a, "input", snap.files[0].revision, 0, 20)
                 .await
                 .unwrap()
-                .bytes,
+                .bytes(),
             b"source"
         );
         let op = s
@@ -462,7 +465,7 @@ fn save_conflict_preserves_newer_workspace_and_artifact() {
             w.read(&a, "out", current.revision, 0, 20)
                 .await
                 .unwrap()
-                .bytes,
+                .bytes(),
             b"newer"
         );
         let artifact: ArtifactRef = serde_json::from_value(output["artifact"].clone()).unwrap();

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Admit shared worker memory before reading workspace or artifact bodies, and
+  retain the reservation with the returned range or prepared bytes.
+- Reserve model and image inputs as a group before reading them. Prepared
+  requests retain admission through sizing and sending. Document views reuse
+  their reservation when reading or rebuilding a PDF selection.
+- **Breaking Rust API:** Body and attachment sources receive the caller's
+  reservation and can declare their read working set. Hosts can hand off
+  prepared bytes and split an exclusively held reservation for cache storage.
+
 ## 0.13.0-rc.17
 
 - Search linked and inline workspace text in path and line order through

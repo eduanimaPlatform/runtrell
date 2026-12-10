@@ -57,6 +57,7 @@ impl AttachmentResolver for Resolver {
         _: &'a ToolContext,
         _: &'a str,
         _: &'a ExternalAttachment,
+        _: runtrell::preparation::MemoryReservation,
     ) -> ResolveFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -179,6 +180,7 @@ async fn document_errors_debug_trace_and_provider_echoes_are_redacted() {
                 _: &'a ToolContext,
                 _: &'a str,
                 _: &'a ExternalAttachment,
+                _: runtrell::preparation::MemoryReservation,
             ) -> ResolveFuture<'a> {
                 Box::pin(async { Err(ResolutionError) })
             }
@@ -219,6 +221,7 @@ async fn image_document_wire<T: ModelPort>(make: fn(Config) -> Result<T>, kind: 
             _: &'a ToolContext,
             _: &'a str,
             input: &'a ExternalAttachment,
+            _: runtrell::preparation::MemoryReservation,
         ) -> ResolveFuture<'a> {
             Box::pin(async move {
                 let png = runtrell_testkit::image_contracts::png();
@@ -893,6 +896,7 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
             _: &'a ToolContext,
             _: &'a str,
             input: &'a ExternalAttachment,
+            _: runtrell::preparation::MemoryReservation,
         ) -> ResolveFuture<'a> {
             Box::pin(async move {
                 assert!(self.approved.load(Ordering::SeqCst));
@@ -1207,4 +1211,48 @@ fn uuid_id() -> String {
         .unwrap()
         .as_nanos()
         .to_string()
+}
+
+#[cfg(feature = "gemini")]
+#[tokio::test]
+async fn external_document_resolution_waits_for_worker_admission() {
+    use runtrell::preparation::MemoryBudget;
+    use std::{num::NonZeroUsize, time::Duration};
+
+    let resolver = Arc::new(Resolver {
+        calls: AtomicUsize::new(0),
+        url: false,
+        mismatch: true,
+    });
+    let mut config = config("https://example.test/model".into());
+    config.capabilities.documents.pdf.inline_bytes = true;
+    config.attachment_resolver = Some(resolver.clone());
+    let capacity = NonZeroUsize::new(1024).unwrap();
+    let budget = MemoryBudget::new(NonZeroUsize::MIN, capacity).unwrap();
+    let held = budget.reserve_memory(capacity).await.unwrap();
+    let mut model = Gemini::new(config).unwrap();
+    model.0.preparation_budget = budget.clone();
+    let ctx = context();
+    let send = model.invoke(&ctx, text(declared()));
+    tokio::pin!(send);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut send)
+            .await
+            .is_err()
+    );
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+
+    drop(held);
+    let outcome = tokio::time::timeout(Duration::from_secs(2), send)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(outcome, ExternalResult::Failed { code, .. } if code == "ATTACHMENT_NOT_SENT")
+    );
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(Duration::from_secs(2), budget.reserve_memory(capacity))
+        .await
+        .unwrap()
+        .unwrap();
 }

@@ -757,7 +757,11 @@ async fn pg_page_window(continuation: bool) {
             .read(&access, &file.path, file.revision, 0, file.bytes as usize)
             .await
             .unwrap();
-        assert!(String::from_utf8(bytes.bytes).unwrap().contains("PAGE_"));
+        assert!(
+            std::str::from_utf8(bytes.bytes())
+                .unwrap()
+                .contains("PAGE_")
+        );
     }
     std::fs::remove_dir_all(root).unwrap();
 }

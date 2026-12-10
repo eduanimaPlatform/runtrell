@@ -4051,7 +4051,7 @@ async fn responses_compaction_with_file_history(reply: CompactedReply) {
         data.read(&access, "work/result.txt", 3, 0, 20)
             .await
             .unwrap()
-            .bytes,
+            .bytes(),
         b"17 and 42"
     );
 

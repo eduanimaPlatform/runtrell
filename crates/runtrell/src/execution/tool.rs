@@ -173,14 +173,16 @@ impl<
                         65_536,
                     )
                     .await?;
-                if part.bytes.is_empty() || part.total != file.bytes {
+                if part.bytes().is_empty() || part.total != file.bytes {
                     return Err(Error::Conflict);
                 }
-                total = total.checked_add(part.bytes.len()).ok_or(Error::Conflict)?;
+                total = total
+                    .checked_add(part.bytes().len())
+                    .ok_or(Error::Conflict)?;
                 if total > 16_777_216 {
                     return Err(Error::Invalid("COPY_LIMIT".into()));
                 }
-                bytes.extend(part.bytes);
+                bytes.extend_from_slice(part.bytes());
             }
             request.input_files.insert(file.path.clone(), bytes);
         }

@@ -498,7 +498,8 @@ pub trait Clock: Send + Sync {
 }
 pub trait Policy: Send + Sync {
     fn authorize(&self, run: &RunRecord, target: &str, permission: &str) -> Result<()>;
-    /// Clone the host worker's shared, one-way shutdown signal.
+    /// The worker's shutdown signal. Return a clone of the same signal for
+    /// each dispatch. The runtime will yield unstarted managed sends on stop.
     fn dispatch_stop(&self) -> Option<DispatchStop> {
         None
     }
@@ -543,6 +544,16 @@ pub trait Policy: Send + Sync {
     }
 }
 pub trait ModelPort: Send + Sync {
+    /// Byte weight needed to resolve and encode an external attachment at send.
+    /// Wrappers that route or delegate preparation should forward this estimate
+    /// to the adapter selected for the request.
+    fn external_attachment_weight(
+        &self,
+        input: &crate::attachments::ExternalAttachment,
+    ) -> Result<usize> {
+        input.inline_preparation_weight()
+    }
+
     fn supports_output_schema(&self) -> bool {
         false
     }
@@ -681,6 +692,21 @@ pub trait Tool: Send + Sync {
         async move { Ok(None) }
     }
 
+    fn requires_dispatch_preparation(&self) -> bool {
+        false
+    }
+
+    /// Prepare a local result after approval and before marking the attempt
+    /// sent. Implementations must be safe to retry under the same operation
+    /// identity and persist any metadata needed for lookup before returning.
+    fn prepare_dispatch(
+        &self,
+        _context: &ToolContext,
+        _input: &Value,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     fn cancel(
         &self,
         _context: &ToolContext,
@@ -759,8 +785,13 @@ pub trait Finalizer: Send + Sync {
         receipt: ValidationReceipt,
     ) -> Result<Completion>;
 
-    /// Confirm an intermediate phase's owner operation before sealing.
-    /// The stable ID survives retry and lease takeover.
+    /// Confirm the host's intermediate-phase operation under the current claim,
+    /// after final validation and before the control store seals the phase.
+    ///
+    /// Use the operation ID to deduplicate retries across lease takeovers and
+    /// require a confirmed receipt before returning success. A returned error
+    /// leaves the phase open for retry. Hosts that perform no operation can use
+    /// the default implementation. Use the claim to fence host-side writes.
     fn complete_phase(
         &self,
         _claim: &Claim,
@@ -868,6 +899,8 @@ pub trait RunStore: Send + Sync {
     }
     /// `now` is Unix milliseconds and `lease` is a nonzero duration in
     /// milliseconds; the owner is valid while `now < lease_until`.
+    /// Returns `Pending("terminal settlement")` during a terminal settlement
+    /// backoff. The current retry time is available in the Run record.
     fn claim(
         &self,
         run: &RunHandle,
@@ -965,6 +998,17 @@ pub trait BudgetAuthority: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Vec<Warning>>> + Send;
 }
 pub trait OperationStore: Send + Sync {
+    /// Undo the current dispatch if the runtime prevented its invocation or
+    /// withheld its required body. Preserve the attempt and its reservation.
+    fn defer_unsent(
+        &self,
+        _claim: &Claim,
+        _id: &str,
+        _prior_send_count: u32,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Err(Error::Unsupported("worker dispatch stop".into())) }
+    }
     /// Atomic append or resolution under the operation and owner fence.
     fn approval(
         &self,
@@ -1042,17 +1086,6 @@ pub trait OperationStore: Send + Sync {
         _now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send {
         async { Err(Error::Unsupported("approved operation dispatch".into())) }
-    }
-    /// Roll back the current dispatch when invocation or body release was prevented.
-    /// Keep its operation identity and reservation for takeover.
-    fn defer_unsent(
-        &self,
-        _claim: &Claim,
-        _id: &str,
-        _prior_send_count: u32,
-        _now: u64,
-    ) -> impl std::future::Future<Output = Result<()>> + Send {
-        async { Err(Error::Unsupported("worker dispatch stop".into())) }
     }
     /// Every send, including a proven-not-sent replay, requires a fresh fence.
     /// A replay acquires a send slot again if result recording released it.
@@ -1146,13 +1179,15 @@ pub struct Capacity {
     pub tenant: BTreeMap<OperationKind, usize>,
     /// Concurrency per Run by operation kind.
     pub run: BTreeMap<OperationKind, usize>,
-    /// Queued Runs across the store (default 64).
+    /// Store-wide queue capacity (default 64). Execution-service admission
+    /// counts all unfinished service Runs against this bound.
     pub queue: usize,
-    /// Queued Runs per tenant (default 16).
+    /// Per-tenant queue capacity (default 16). Execution-service admission
+    /// counts all unfinished service Runs for the tenant against this bound.
     pub tenant_queue: usize,
-    /// Concurrent execution-service Runs per tenant and source (default 8).
+    /// Concurrent execution-service Runs per tenant and authenticated source (default 8).
     pub service_source_runs: usize,
-    /// Concurrent execution-service Runs per tenant and principal (default 8).
+    /// Concurrent execution-service Runs per tenant and authenticated principal (default 8).
     pub service_principal_runs: usize,
 }
 impl Default for Capacity {

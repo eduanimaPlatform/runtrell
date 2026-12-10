@@ -102,6 +102,7 @@ impl AttachmentResolver for Resolver {
         _: &'a ToolContext,
         _: &'a str,
         input: &'a ExternalAttachment,
+        _: runtrell::preparation::MemoryReservation,
     ) -> ResolveFuture<'a> {
         Box::pin(async move {
             self.resolved.fetch_add(1, Ordering::SeqCst);

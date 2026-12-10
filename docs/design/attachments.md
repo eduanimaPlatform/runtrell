@@ -35,6 +35,14 @@ checks token pressure against the request after media demotion.
 `AttachmentResolver::authorize` checks current trusted Run/operation/destination
 authorization without acquiring content or issuing URLs. `resolve` may perform
 host RPCs and returns transport information for the exact declared target.
+It receives a worker memory reservation, which must follow any in-flight work
+that survives cancellation. Implement `preparation_weight` when source
+resolution needs additional memory beyond its declared bytes. `ImageModel`
+includes the adapter's external attachment estimate alongside stored inputs
+so send-time resolution uses the same reservation. Model wrappers forward
+`ModelPort::external_attachment_weight` for their selected adapter. A managed
+HTTP model used directly can accept the shared worker budget via
+`ManagedModel::with_preparation_budget`.
 Bytes are measured and hashed locally. URL metadata is an owner/resolver
 attestation of the fixed version: Runtrell does not independently fetch or verify
 the URL target. Rotating a URL changes no logical request or persistent digest.

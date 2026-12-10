@@ -351,10 +351,10 @@ pub async fn freeze_workspace<W: WorkspaceStore>(
             let part = store
                 .read(access, &file.path, file.revision, bytes.len() as u64, chunk)
                 .await?;
-            if part.bytes.is_empty() || part.total != file.bytes {
+            if part.bytes().is_empty() || part.total != file.bytes {
                 return Err(Error::Conflict);
             }
-            bytes.extend_from_slice(&part.bytes);
+            bytes.extend_from_slice(part.bytes());
         }
         if crate::data::content_digest(&bytes) != file.hash {
             return Err(Error::Conflict);

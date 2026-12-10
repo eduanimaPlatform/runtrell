@@ -1996,6 +1996,16 @@ pub trait Policy: Send + Sync {
     }
 }
 pub trait ModelPort: Send + Sync {
+    /// Byte weight needed to resolve and encode an external attachment at send.
+    /// Wrappers that route or delegate preparation should forward this estimate
+    /// to the adapter selected for the request.
+    fn external_attachment_weight(
+        &self,
+        input: &crate::attachments::ExternalAttachment,
+    ) -> Result<usize> {
+        input.inline_preparation_weight()
+    }
+
     fn supports_output_schema(&self) -> bool {
         false
     }

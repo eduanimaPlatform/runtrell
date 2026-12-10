@@ -54,14 +54,15 @@ async fn external_workspace_body_is_verified_and_not_serialized() {
             .read(&access, &file.path, file.revision, 2, 3)
             .await
             .unwrap()
-            .bytes,
-        bytes[2..5]
+            .bytes(),
+        &bytes[2..5]
     );
     assert_eq!(
         store
             .read_workspace_body(&access, &file, 256, bytes.len())
             .await
-            .unwrap(),
+            .unwrap()
+            .as_slice(),
         bytes
     );
     let wrong = ExternalBody {
@@ -98,9 +99,10 @@ impl BodySource for CountingBodySource {
         access: &Access,
         body: &ExternalBody,
         range: std::ops::Range<u64>,
+        reservation: &runtrell::preparation::MemoryReservation,
     ) -> runtrell::Result<Vec<u8>> {
         self.reads.lock().unwrap().push(range.clone());
-        self.inner.read_range(access, body, range)
+        self.inner.read_range(access, body, range, reservation)
     }
 }
 
@@ -142,7 +144,7 @@ async fn external_range_fetches_only_requested_bytes_after_verification() {
             .read(&access, &file.path, file.revision, 7, 3)
             .await
             .unwrap()
-            .bytes,
+            .bytes(),
         [7, 8, 9]
     );
     assert_eq!(
@@ -150,7 +152,7 @@ async fn external_range_fetches_only_requested_bytes_after_verification() {
             .read(&access, &file.path, file.revision, 15, 2)
             .await
             .unwrap()
-            .bytes,
+            .bytes(),
         [15, 16]
     );
     assert_eq!(*source.reads.lock().unwrap(), [0..8, 8..16, 16..20, 15..17]);
@@ -277,4 +279,167 @@ async fn search_scan_budget_resumes_at_the_next_file() {
     assert_eq!(second.entries[0].path, "b");
     assert_eq!(second.next, None);
     assert_eq!(source.reads.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn budget_waits_before_external_reads_and_follows_the_output() {
+    use runtrell::preparation::MemoryBudget;
+    use std::{num::NonZeroUsize, time::Duration};
+    use tokio::time::timeout;
+
+    let weight = NonZeroUsize::new(28).unwrap();
+    let budget = MemoryBudget::new(NonZeroUsize::MIN, weight).unwrap();
+    let (store, access, body, source) = counting_workspace();
+    let store = store.with_preparation_budget(budget.clone());
+    let file = store
+        .link_external(&access, "input", None, body)
+        .await
+        .unwrap();
+    let held = budget.reserve_memory(weight).await.unwrap();
+    let waiting = timeout(
+        Duration::from_millis(30),
+        store.read(&access, &file.path, file.revision, 7, 3),
+    )
+    .await;
+    assert!(waiting.is_err());
+    assert!(source.reads.lock().unwrap().is_empty());
+
+    let result = timeout(
+        Duration::from_secs(2),
+        store.read_workspace_body_reserved(&access, &file, 8, 20, Some(held)),
+    )
+    .await
+    .expect("a full-budget read must use its caller's reservation")
+    .unwrap();
+    assert_eq!(result.as_slice(), (0..20).collect::<Vec<u8>>());
+    assert!(
+        timeout(Duration::from_millis(30), budget.reserve_memory(weight))
+            .await
+            .is_err()
+    );
+    drop(result);
+    let range = store
+        .read(&access, &file.path, file.revision, 7, 3)
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(30), budget.reserve_memory(weight))
+            .await
+            .is_err()
+    );
+    assert_eq!(range.reservation().unwrap().weight_bytes(), 3);
+    let retained_range = range.clone();
+    drop(range);
+    assert_eq!(retained_range.bytes(), &[7, 8, 9]);
+    assert!(
+        timeout(Duration::from_millis(30), budget.reserve_memory(weight))
+            .await
+            .is_err()
+    );
+    drop(retained_range);
+    assert!(
+        timeout(Duration::from_secs(2), budget.reserve_memory(weight))
+            .await
+            .is_ok()
+    );
+}
+
+struct BlockingBodySource {
+    inner: Arc<CountingBodySource>,
+    started: tokio::sync::Notify,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    cached: Mutex<Option<runtrell::preparation::PreparedBytes>>,
+}
+
+impl BodySource for BlockingBodySource {
+    fn read_peak_bytes(&self, body_bytes: u64, range_bytes: usize) -> runtrell::Result<usize> {
+        Ok(body_bytes as usize + range_bytes)
+    }
+
+    fn read_range(
+        &self,
+        access: &Access,
+        body: &ExternalBody,
+        range: std::ops::Range<u64>,
+        reservation: &runtrell::preparation::MemoryReservation,
+    ) -> runtrell::Result<Vec<u8>> {
+        let peak = self.read_peak_bytes(body.bytes, (range.end - range.start) as usize)?;
+        assert!(reservation.weight_bytes() >= peak);
+        self.started.notify_one();
+        self.release
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|_| Error::Storage)?;
+        let final_chunk = range.end == body.bytes;
+        let bytes = self.inner.read_range(access, body, range, reservation)?;
+        if final_chunk {
+            *self.cached.lock().unwrap() = Some(runtrell::preparation::PreparedBytes::new(
+                bytes.clone(),
+                reservation.clone(),
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+#[tokio::test]
+async fn cancelled_read_holds_capacity_until_blocking_read_and_cache_retirement() {
+    use runtrell::preparation::MemoryBudget;
+    use std::{num::NonZeroUsize, time::Duration};
+    use tokio::time::timeout;
+
+    let (store, access, body, inner) = counting_workspace();
+    let weight = NonZeroUsize::new(48).unwrap();
+    let budget = MemoryBudget::new(NonZeroUsize::MIN, weight).unwrap();
+    let (release, receiver) = std::sync::mpsc::channel();
+    let source = Arc::new(BlockingBodySource {
+        inner,
+        started: tokio::sync::Notify::new(),
+        release: Mutex::new(receiver),
+        cached: Mutex::new(None),
+    });
+    let store = store
+        .with_body_source(source.clone())
+        .with_preparation_budget(budget.clone());
+    let file = store
+        .link_external(&access, "input", None, body)
+        .await
+        .unwrap();
+    let first_request =
+        tokio::spawn(async move { store.read_workspace_body(&access, &file, 20, 20).await });
+    timeout(Duration::from_secs(2), source.started.notified())
+        .await
+        .unwrap();
+    first_request.abort();
+    assert!(first_request.await.unwrap_err().is_cancelled());
+    assert!(
+        timeout(Duration::from_millis(30), budget.reserve_memory(weight))
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    drop(release);
+    timeout(Duration::from_secs(2), async {
+        while source.inner.reads.lock().unwrap().len() != 3
+            || source.cached.lock().unwrap().is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(30), budget.reserve_memory(weight))
+            .await
+            .is_err()
+    );
+    drop(source.cached.lock().unwrap().take());
+    assert!(
+        timeout(Duration::from_secs(2), budget.reserve_memory(weight))
+            .await
+            .is_ok()
+    );
 }
