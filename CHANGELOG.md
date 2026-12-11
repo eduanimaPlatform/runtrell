@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Allow hosts to register memory reclaimers on a `MemoryBudget`. Reservations
+  that would wait, including internal reservations, try to reclaim held bytes
+  while keeping FIFO admission.
+- Expose `MemoryBudget::has_waiters()` so holders can release newly reclaimable
+  bytes while reservations are already waiting.
 - Admit shared worker memory before reading workspace or artifact bodies, and
   retain the reservation with the returned range or prepared bytes.
 - Reserve model and image inputs as a group before reading them. Prepared

@@ -8,7 +8,7 @@ use std::{
     future::pending,
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -142,6 +142,26 @@ fn external_image() -> (Arc<ExternalImage>, Value) {
         release: Notify::new(),
     });
     (source, input)
+}
+
+#[tokio::test]
+async fn document_view_reclaims_memory_before_opening_external_image() {
+    let (source, input) = external_image();
+    let capacity = NonZeroUsize::new(3 * source.bytes.len()).unwrap();
+    let budget = MemoryBudget::new(NonZeroUsize::MIN, capacity).unwrap();
+    let (tool, context) = view(budget.clone(), Some(source.clone())).await;
+    let held = Mutex::new(Some(budget.reserve_memory(capacity).await.unwrap()));
+    budget.register_reclaimer(move || held.lock().unwrap().take().is_some());
+
+    source.release.notify_one();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        tool.prepare_dispatch(&context, &input),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
