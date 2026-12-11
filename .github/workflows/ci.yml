@@ -53,11 +53,11 @@ jobs:
       RUNTRELL_TEST_DATABASE_URL: postgres://postgres:runtrell-ci-disposable@127.0.0.1:5432/postgres
       RIG_SNAPSHOT: ${{ github.workspace }}/rig-snapshot
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: source
           persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0xPlaygrounds/rig
           ref: 98ed06d7f1c911e6e4c7fdb5d690093bc964c514
@@ -86,7 +86,7 @@ jobs:
           cargo test --workspace --locked ${{ matrix.args }}
       - name: Python for the A2A SDK
         if: matrix.feature == 'default'
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12.16'
       - name: Standard protocol interoperability
@@ -138,7 +138,7 @@ jobs:
           - feature: python
             args: --features python
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: source
           persist-credentials: false
@@ -230,7 +230,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: source
           persist-credentials: false
