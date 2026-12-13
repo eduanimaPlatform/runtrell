@@ -8,9 +8,26 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::process::Command;
+
+trait StopClock: Send + 'static {
+    fn now(&self) -> Instant;
+    fn sleep(&mut self, duration: Duration);
+}
+
+struct SystemStopClock;
+
+impl StopClock for SystemStopClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
 
 /// Host-selected cgroup CPU bandwidth, separate from the per-request cumulative threshold.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -628,11 +645,11 @@ impl LinuxBackend {
             Ok(Ok(c)) => c,
             Err(e) => {
                 r.observation.failure = Some(format!("START_FAILED: {e}"));
-                return self.finish(&id, &mut r, None, lock).await;
+                return self.finish(&id, &mut r, None, lock, SystemStopClock).await;
             }
             Ok(Err(e)) => {
                 r.observation.failure = Some(format!("START_FAILED: {e}"));
-                return self.finish(&id, &mut r, None, lock).await;
+                return self.finish(&id, &mut r, None, lock, SystemStopClock).await;
             }
         };
         let stdout = child.stdout.take().expect("piped stdout");
@@ -697,7 +714,7 @@ impl LinuxBackend {
                 None
             }
         };
-        self.finish_before(&id, &mut r, value, stop_deadline, lock)
+        self.finish_before(&id, &mut r, value, stop_deadline, lock, SystemStopClock)
             .await
     }
     async fn finish(
@@ -706,17 +723,20 @@ impl LinuxBackend {
         r: &mut Record,
         value: Option<Value>,
         lock: File,
+        clock: impl StopClock,
     ) -> Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_millis(r.request.limits.stop_ms);
-        self.finish_before(id, r, value, deadline, lock).await
+        let deadline = clock.now() + Duration::from_millis(r.request.limits.stop_ms);
+        self.finish_before(id, r, value, deadline, lock, clock)
+            .await
     }
     async fn finish_before(
         &self,
         id: &str,
         r: &mut Record,
         value: Option<Value>,
-        deadline: std::time::Instant,
+        deadline: Instant,
         lock: File,
+        clock: impl StopClock,
     ) -> Result<()> {
         let b = self.clone();
         let id = id.to_owned();
@@ -725,7 +745,7 @@ impl LinuxBackend {
             // The writer, rather than its awaiting Future, owns the OS lock.
             // Runtime shutdown/drop must not allow another record writer in.
             let _lock = lock;
-            let result = b.finish_blocking(&id, &mut row, value, deadline);
+            let result = b.finish_blocking(&id, &mut row, value, deadline, clock);
             if let Err(e) = &result {
                 row.observation.state = ExecutionState::Unknown;
                 row.observation.failure = Some(format!("STOP_UNCONFIRMED: {e}"));
@@ -745,7 +765,8 @@ impl LinuxBackend {
         id: &str,
         r: &mut Record,
         value: Option<Value>,
-        deadline: std::time::Instant,
+        deadline: Instant,
+        mut clock: impl StopClock,
     ) -> Result<()> {
         self.kill(id, r)?;
         // Never issue a stop receipt while any descendant remains in the cgroup.
@@ -753,11 +774,11 @@ impl LinuxBackend {
             if self.empty(id, r)? {
                 break;
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(clock.now());
             if remaining.is_zero() {
                 return Err(Error::Invalid("STOP_DEADLINE_EXCEEDED".into()));
             }
-            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            clock.sleep(remaining.min(Duration::from_millis(10)));
         }
         r.usage = Some(read_usage(&self.group(id))?);
         r.observation.state = ExecutionState::Collecting;
@@ -1880,6 +1901,24 @@ mod tests {
     #[tokio::test]
     async fn stop_timeout_is_durable_and_later_recovery_confirms_only_cpu_pid() {
         use std::os::unix::fs::MetadataExt;
+        use std::sync::mpsc;
+
+        struct SimulatedStopClock {
+            now: Instant,
+            delays: mpsc::Sender<Duration>,
+        }
+
+        impl StopClock for SimulatedStopClock {
+            fn now(&self) -> Instant {
+                self.now
+            }
+
+            fn sleep(&mut self, duration: Duration) {
+                self.delays.send(duration).unwrap();
+                self.now += duration;
+            }
+        }
+
         let root = tempfile::tempdir().unwrap();
         let groups = tempfile::tempdir().unwrap();
         let b = fixture(root.path(), groups.path());
@@ -1892,7 +1931,8 @@ mod tests {
         fs::create_dir(b.group(&id)).unwrap();
         fs::write(b.group(&id).join("cgroup.events"), "populated 1\n").unwrap();
         let mut request = ExecutionRequest::process("/bin/sh", vec![]);
-        request.limits.stop_ms = 30;
+        let stop_ms = 25;
+        request.limits.stop_ms = stop_ms;
         let mut row = Record {
             plan: b.plan(&id).unwrap(),
             preparing: false,
@@ -1915,11 +1955,18 @@ mod tests {
         };
         b.save(&id, &row).unwrap();
         let lock = b.lock(&id).unwrap().unwrap();
-        let started = std::time::Instant::now();
-        assert!(b.finish(&id, &mut row, None, lock).await.is_err());
-        assert!(
-            started.elapsed() < Duration::from_millis(800),
-            "must use request stop_ms, not fixed one-second polling"
+        let (delays, recorded_delays) = mpsc::channel();
+        let clock = SimulatedStopClock {
+            now: Instant::now(),
+            delays,
+        };
+        assert!(matches!(
+            b.finish(&id, &mut row, None, lock, clock).await,
+            Err(Error::Invalid(message)) if message == "STOP_DEADLINE_EXCEEDED"
+        ));
+        assert_eq!(
+            recorded_delays.try_iter().sum::<Duration>(),
+            Duration::from_millis(stop_ms)
         );
         let b = fixture(root.path(), groups.path());
         let mut saved = b.load(&id).unwrap();
@@ -1936,7 +1983,11 @@ mod tests {
         // An I/O error during confirmation must take the same durable path.
         fs::remove_file(b.group(&id).join("cgroup.events")).unwrap();
         let lock = b.lock(&id).unwrap().unwrap();
-        assert!(b.finish(&id, &mut saved, None, lock).await.is_err());
+        assert!(
+            b.finish(&id, &mut saved, None, lock, SystemStopClock)
+                .await
+                .is_err()
+        );
         let mut saved = b.load(&id).unwrap();
         assert_eq!(saved.observation.state, ExecutionState::Unknown);
         assert!(
