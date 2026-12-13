@@ -16,6 +16,11 @@
   reservation and can declare their read working set. Hosts can hand off
   prepared bytes and split an exclusively held reservation for cache storage.
 
+### Fixed
+
+- Classify all PostgreSQL I/O failures, including temporary name resolution
+  failures, as transient storage errors so workers can retry after an outage.
+
 ## 0.13.0-rc.17
 
 - Search linked and inline workspace text in path and line order through
