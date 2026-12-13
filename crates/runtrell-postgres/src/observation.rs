@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use runtrell::Error;
-use std::{error::Error as StdError, io::ErrorKind};
+use std::error::Error as StdError;
 
 /// Record a storage failure without exposing an error's message or its inputs.
 /// `operation` must be a static adapter operation name, never a caller value.
@@ -41,18 +41,7 @@ fn is_transient(error: Option<&sqlx::Error>, sqlstate: &str) -> bool {
                 | "57P02"
                 | "57P03"
         ),
-        Some(sqlx::Error::PoolTimedOut) => true,
-        Some(sqlx::Error::Io(error)) => matches!(
-            error.kind(),
-            ErrorKind::BrokenPipe
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::ConnectionRefused
-                | ErrorKind::ConnectionReset
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::NotConnected
-                | ErrorKind::TimedOut
-                | ErrorKind::UnexpectedEof
-        ),
+        Some(sqlx::Error::PoolTimedOut | sqlx::Error::Io(_)) => true,
         _ => false,
     }
 }

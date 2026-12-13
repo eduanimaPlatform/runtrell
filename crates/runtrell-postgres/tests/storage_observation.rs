@@ -197,7 +197,7 @@ fn storage_canary_non_database_error_logs_class_without_payload() {
     assert_eq!(storage_error("test.connect", error), Error::Storage);
     assert_eq!(
         storage_error("test.io", sqlx::Error::Io(std::io::Error::other(canary))),
-        Error::Storage
+        Error::TransientStorage
     );
     assert_eq!(
         storage_error(
@@ -301,23 +301,108 @@ async fn storage_retry_class_distinguishes_postgres_failures() {
 }
 
 #[test]
-fn storage_retry_class_distinguishes_pool_and_io_failures() {
+fn storage_retry_class_treats_database_io_as_transient() {
     let _observation = OBSERVATION_TEST.blocking_lock();
     let _outcomes = runtrell::test_outcomes::guard();
     use std::io::{Error as IoError, ErrorKind};
+
+    let failures: Vec<_> = [
+        IoError::from(ErrorKind::Other),
+        IoError::from(ErrorKind::HostUnreachable),
+        IoError::from(ErrorKind::NetworkDown),
+        IoError::from(ErrorKind::AddrNotAvailable),
+        IoError::other(
+            "failed to look up address information: Temporary failure in name resolution",
+        ),
+        IoError::from(ErrorKind::ConnectionReset),
+        IoError::from(ErrorKind::UnexpectedEof),
+        IoError::from(ErrorKind::PermissionDenied),
+    ]
+    .into_iter()
+    .filter_map(|error| {
+        let description = format!("{error:?}");
+        (storage_error("service metrics", sqlx::Error::Io(error)) != Error::TransientStorage)
+            .then_some(description)
+    })
+    .collect();
+    assert!(
+        failures.is_empty(),
+        "I/O failures classified as permanent: {failures:?}"
+    );
+}
+
+#[test]
+fn storage_retry_class_distinguishes_non_io_failures() {
+    let _observation = OBSERVATION_TEST.blocking_lock();
+    let _outcomes = runtrell::test_outcomes::guard();
+    use std::io::Error as IoError;
+
     for (error, expected) in [
         (sqlx::Error::PoolTimedOut, Error::TransientStorage),
         (sqlx::Error::PoolClosed, Error::Storage),
         (
-            sqlx::Error::Io(IoError::from(ErrorKind::ConnectionReset)),
-            Error::TransientStorage,
-        ),
-        (
-            sqlx::Error::Io(IoError::from(ErrorKind::PermissionDenied)),
+            sqlx::Error::Configuration(IoError::other("invalid connection option").into()),
             Error::Storage,
         ),
+        (
+            sqlx::Error::Tls(IoError::other("invalid certificate").into()),
+            Error::Storage,
+        ),
+        (
+            sqlx::Error::Decode(IoError::other("invalid column value").into()),
+            Error::Storage,
+        ),
+        (
+            sqlx::Error::Protocol("unexpected message format".into()),
+            Error::Storage,
+        ),
+        (sqlx::Error::from(TestSqlstate("23505")), Error::Storage),
+        (sqlx::Error::from(TestSqlstate("42P01")), Error::Storage),
+        (sqlx::Error::from(TestSqlstate("40003")), Error::Storage),
     ] {
-        assert_eq!(storage_error("test.retry_class", error), expected);
+        let description = format!("{error:?}");
+        assert_eq!(
+            storage_error("test.retry_class", error),
+            expected,
+            "{description}"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct TestSqlstate(&'static str);
+
+impl std::fmt::Display for TestSqlstate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for TestSqlstate {}
+
+impl sqlx::error::DatabaseError for TestSqlstate {
+    fn message(&self) -> &str {
+        self.0
+    }
+
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(self.0.into())
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
     }
 }
 

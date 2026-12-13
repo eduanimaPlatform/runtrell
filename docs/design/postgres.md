@@ -103,17 +103,20 @@ receipt is visible from an independent connection.
 
 Storage failure events are emitted at the PostgreSQL adapter boundary. Each event records a static operation identifier, a five-character SQLSTATE when available, an allowlisted failure class, and a generated correlation ID for that diagnostic event. The public storage errors carry no diagnostic payload; hosts must attach a safe request/run correlation field on the active tracing span when they need to group events across a request. The adapter does not log SQL text, bound values, database message or DETAIL, error Display/Debug output, connection strings, or input data.
 
-`Error::TransientStorage` identifies connection loss or temporary unavailability,
-pool acquisition timeout, lock unavailability, serialization failure, and deadlock.
+`Error::TransientStorage` covers every `sqlx::Error::Io`, including name
+resolution failures and unexpected EOF when a connection closes. It also covers
+pool acquisition timeout and selected SQLSTATEs for connection loss or temporary
+unavailability, lock unavailability, serialization failure, and deadlock.
 `Error::Storage` covers permanent or unclassified failures, including a closed
-pool, configuration errors, and constraint violations. The service worker keeps
-polling after transient claim acquisition failures and returns permanent failures
-to the host. Lease renewal retries transient failures with a short backoff bounded
-by the last confirmed lease deadline, including time spent waiting on storage. A
-successful renewal updates that deadline. At expiry the worker drops the handler
-future and makes no further renewal attempt. Takeover uses the persisted lease expiry, which can be later if renewal
-committed without confirmation. PostgreSQL preserves pending reconciliation and
-capacity accounting across the fenced takeover.
+pool, configuration, TLS, protocol and decode errors, and constraint violations.
+The service worker keeps polling after transient claim acquisition failures and
+returns permanent failures to the host. Lease renewal retries transient failures
+with a short backoff bounded by the last confirmed lease deadline, including time
+spent waiting on storage. A successful renewal updates that deadline. At expiry
+the worker drops the handler future and makes no further renewal attempt.
+Takeover uses the persisted lease expiry, which can be later if renewal committed
+without confirmation. PostgreSQL preserves pending reconciliation and capacity
+accounting across the fenced takeover.
 A permanent storage error during renewal stops the handler and is returned to
 the host. For other writes, classify replay safety
 separately and look up the stable operation identity when the outcome is unknown.
