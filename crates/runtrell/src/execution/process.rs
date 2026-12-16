@@ -564,7 +564,7 @@ async fn supervise(mut command: Command, job: &Entry) -> (Option<Value>, Option<
     }
 }
 
-fn output_open_error(error: rustix::io::Errno) -> Error {
+pub(super) fn output_open_error(error: rustix::io::Errno) -> Error {
     match error {
         rustix::io::Errno::LOOP
         | rustix::io::Errno::NOTDIR

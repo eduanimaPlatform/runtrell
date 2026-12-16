@@ -400,6 +400,7 @@ impl<
         };
         match poll_backend(ledger, backend, &ctx, &self.clock, &expected, authorize).await {
             Ok(Lookup::Found(result)) => {
+                authorize().await?;
                 self.store
                     .record(c, &op.id, result, self.clock.now())
                     .await?;

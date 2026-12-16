@@ -1812,6 +1812,7 @@ pub struct ToolContext {
     pub attempt: u32,
     /// Absolute operation/Run deadline in Unix milliseconds (Clock epoch).
     pub deadline: Option<u64>,
+    /// Permission required by the caller. Sandbox reconciliation carries its management grant.
     pub permission: String,
     pub account_binding: String,
 }

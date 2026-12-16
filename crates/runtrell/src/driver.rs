@@ -286,6 +286,7 @@ impl<
             }
             let saved = op.saved_settlement_result()?.cloned();
             let ctx = self.context(c, &r, &op, permission);
+            let mut sandbox_permission = None;
             let found = if matches!(
                 op.request.kind,
                 OperationKind::Model | OperationKind::Compaction
@@ -328,7 +329,11 @@ impl<
                     self.policy.authorize(&r, &op.request.target, permission)?;
                 }
                 let mut tool_context = ctx;
-                tool_context.permission = descriptor.permission;
+                if registered_sandbox {
+                    sandbox_permission = Some(descriptor.permission);
+                } else {
+                    tool_context.permission = descriptor.permission;
+                }
                 if let Some(result) = saved {
                     Lookup::Found(result)
                 } else {
@@ -354,6 +359,13 @@ impl<
             } else {
                 continue;
             };
+            if let Some(execute_permission) = sandbox_permission {
+                let run = bx(|| self.store.check(c, self.clock.now(), false)).await?;
+                self.policy
+                    .authorize(&run, &op.request.target, permission)?;
+                self.policy
+                    .authorize(&run, &op.request.target, &execute_permission)?;
+            }
             self.remember_lookup_failure(c, &op, &found).await?;
             if let Lookup::Found(result) = found
                 && Self::can_adopt_lookup_result(&op, &result)
@@ -799,6 +811,16 @@ impl<
         };
         if send.as_ref().is_some_and(ManagedSend::stopped_before_body) {
             return bx(|| self.defer_dispatch(c, &op)).await;
+        }
+        if op.request.kind == OperationKind::Sandbox
+            && matches!(
+                result,
+                ExternalResult::Applied { .. } | ExternalResult::Failed { .. }
+            )
+        {
+            let run = bx(|| self.store.check(c, self.clock.now(), false)).await?;
+            self.policy
+                .authorize(&run, &op.request.target, permission)?;
         }
         bx(|| self.persist_result(c, &op, result)).await
     }

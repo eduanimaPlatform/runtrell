@@ -13,11 +13,16 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 
 #[derive(Clone, Default)]
-struct ExecutionPolicy(Arc<AtomicBool>);
+struct ExecutionPolicy {
+    execute_revoked: Arc<AtomicBool>,
+    reconcile_revoked: Arc<AtomicBool>,
+}
 
 impl Policy for ExecutionPolicy {
     fn authorize(&self, _: &RunRecord, _: &str, permission: &str) -> Result<()> {
-        if permission == "execute" && self.0.load(Ordering::SeqCst) {
+        if permission == "execute" && self.execute_revoked.load(Ordering::SeqCst)
+            || permission == "reconcile" && self.reconcile_revoked.load(Ordering::SeqCst)
+        {
             return Err(Error::PermissionDenied);
         }
         Ok(())
@@ -97,25 +102,35 @@ impl ExecutionBackend for RecordedBackend {
 
 #[tokio::test]
 async fn registered_execution_requests_stop_when_revoked_during_acquire() {
-    stops_after_revocation(false, false, false).await;
+    stops_after_revocation(false, false, false, false).await;
 }
 
 #[tokio::test]
 async fn registered_execution_requests_stop_when_successor_finds_revocation() {
-    stops_after_revocation(true, false, false).await;
+    stops_after_revocation(true, false, false, false).await;
 }
 
 #[tokio::test]
 async fn registered_execution_rechecks_after_poll_lookup() {
-    stops_after_revocation(true, true, false).await;
+    stops_after_revocation(true, true, false, false).await;
 }
 
 #[tokio::test]
 async fn direct_execution_rechecks_after_poll_lookup() {
-    stops_after_revocation(true, true, true).await;
+    stops_after_revocation(true, true, true, false).await;
 }
 
-async fn stops_after_revocation(takeover: bool, pause_lookup: bool, direct: bool) {
+#[tokio::test]
+async fn registered_execution_rechecks_reconcile_after_poll_lookup() {
+    stops_after_revocation(true, true, false, true).await;
+}
+
+async fn stops_after_revocation(
+    takeover: bool,
+    pause_lookup: bool,
+    direct: bool,
+    reconcile_only: bool,
+) {
     let _outcomes = test_outcomes::guard();
     let store = Arc::new(MemoryStore::default());
     let account = store
@@ -232,25 +247,35 @@ async fn stops_after_revocation(takeover: bool, pause_lookup: bool, direct: bool
             .claim(&run, "successor", clock.now(), 100)
             .await
             .unwrap();
-        let mut recovery = Box::pin(run_execution(successor.clone()));
+        let mut recovery = Box::pin(async {
+            if reconcile_only {
+                runtime.reconcile(&successor).await
+            } else {
+                run_execution(successor.clone()).await
+            }
+        });
         if pause_lookup {
             tokio::select! {
                 () = backend.looking_up.notified() => {}
                 result = &mut recovery => panic!("recovery completed before lookup waited: {result:?}"),
             }
         }
-        policy.0.store(true, Ordering::SeqCst);
+        if reconcile_only {
+            policy.reconcile_revoked.store(true, Ordering::SeqCst);
+        } else {
+            policy.execute_revoked.store(true, Ordering::SeqCst);
+        }
         backend.lookup_ready.add_permits(1);
         let result = recovery.await;
         assert_eq!(backend.destroys.load(Ordering::SeqCst), 0);
-        if direct {
+        if direct || reconcile_only {
             assert_eq!(result, Err(Error::PermissionDenied));
         } else {
             result.unwrap();
         }
         successor
     } else {
-        policy.0.store(true, Ordering::SeqCst);
+        policy.execute_revoked.store(true, Ordering::SeqCst);
         backend.acquired.add_permits(1);
         first.await.unwrap();
         claim
@@ -272,14 +297,18 @@ async fn stops_after_revocation(takeover: bool, pause_lookup: bool, direct: bool
         };
         expect_operations(&run, [expected]);
         let stops = backend.stops.lock().unwrap();
-        let stop = stops
-            .first()
-            .expect("revocation must stop the bound environment");
-        assert_eq!(stop.permission, "cancel");
-        assert_eq!(stop.claim, stop_claim);
-        assert_eq!(stop.operation, op.id);
-        assert!(stop.managed_send.is_none());
-        assert_eq!(stops.len(), 1);
+        if reconcile_only {
+            assert!(stops.is_empty());
+        } else {
+            let stop = stops
+                .first()
+                .expect("revocation must stop the bound environment");
+            assert_eq!(stop.permission, "cancel");
+            assert_eq!(stop.claim, stop_claim);
+            assert_eq!(stop.operation, op.id);
+            assert!(stop.managed_send.is_none());
+            assert_eq!(stops.len(), 1);
+        }
     }
     assert_eq!(backend.starts.load(Ordering::SeqCst), usize::from(takeover));
     assert_eq!(
@@ -288,9 +317,13 @@ async fn stops_after_revocation(takeover: bool, pause_lookup: bool, direct: bool
     );
     assert_eq!(backend.destroys.load(Ordering::SeqCst), 0);
     let record = ledger.get(&run, &op.id).await.unwrap();
-    assert!(record.cancel_requested);
+    assert_eq!(record.cancel_requested, !reconcile_only);
     assert!(!record.resources[&Resource::Disk].released);
-    assert!(record.observation.unwrap().result.is_none());
+    if reconcile_only {
+        assert!(record.observation.is_none());
+    } else {
+        assert!(record.observation.unwrap().result.is_none());
+    }
     assert_eq!(workspace.snapshot(&access).await.unwrap(), base);
     assert_eq!(model.requests.lock().unwrap().len(), usize::from(!direct));
     assert!(
