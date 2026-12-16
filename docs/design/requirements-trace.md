@@ -17,6 +17,8 @@ agent evaluations, including failure classifications and zero inconclusive or
 incomplete evaluations. That result set is open and sits outside the catalog,
 execution-service and protocol row counts.
 
+Regenerate with `cargo run -p xtask -- trace`.
+
 ## Done
 
 | ID | Scope | Status | rc.17 evidence or remaining acceptance |
@@ -180,6 +182,7 @@ execution-service and protocol row counts.
 | U06 | host | open | Need consumer evidence that changed source revisions or corrected inputs invalidate the old decision before publication. [`validation_rejects_old_evidence_and_forged_receipt`](../../crates/runtrell/tests/data.rs) covers local receipts. |
 | U07 | host | open | Need consumer acceptance across API, event, schedule and appended input, preserving order and terminal history. [`u07_triggers_new_runs_input_order_and_session_cas`](../../crates/runtrell-testkit/tests/runtime.rs). |
 | U09 | host | open | Need consumer evidence for account allocation, cumulative limits, pricing and measured versus unknown usage across Runs. [`all_paid_paths_use_dispatch_and_cannot_reset_parent_budget_or_deadline`](../../crates/runtrell-testkit/tests/runtime.rs) covers runtime limits. |
+
 
 <!-- supplemental-evidence -->
 
