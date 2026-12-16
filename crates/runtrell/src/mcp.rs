@@ -218,6 +218,12 @@ impl Tool for McpTool {
         .await;
         let result = match response {
             Ok(Ok(CallToolResponse::Complete(result))) => result,
+            Ok(Ok(CallToolResponse::InputRequired(_))) => {
+                return Ok(ExternalResult::ambiguous(
+                    AmbiguityEvidence::ReceiptObserved,
+                    AmbiguityReason::InteractiveInputRequired,
+                ));
+            }
             _ => {
                 return Ok(ExternalResult::ambiguous(
                     AmbiguityEvidence::InvocationStarted,

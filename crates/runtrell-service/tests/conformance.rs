@@ -92,7 +92,9 @@ use axum::{
 use futures_util::StreamExt;
 use http::{Method, StatusCode};
 use prost::Message;
-use runtrell::{Amount, BudgetAuthority, Capacity, RunHandle, RunRecord, RunSpec, RunStore};
+use runtrell::{
+    Amount, BudgetAuthority, Capacity, OperationStore, RunHandle, RunRecord, RunSpec, RunStore,
+};
 use runtrell_postgres::PgStore;
 use runtrell_service::{
     Action, Caller, Failure, Kind, MAX_SPECIFICATION_BYTES, Policy, Resolved, Service, Store,
@@ -311,8 +313,8 @@ async fn json<T: serde::de::DeserializeOwned>(response: Response) -> T {
     serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
 }
 
-async fn start_grpc(
-    service: Service<FixturePolicy>,
+async fn start_grpc<P: Policy>(
+    service: Service<P>,
 ) -> (ExecutionServiceClient<Channel>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -612,6 +614,44 @@ async fn durable_dual_transport_conformance() {
             reason,
         )
         .await;
+        for (call, method, target) in [
+            (
+                client
+                    .get_result(grpc(run.clone(), token))
+                    .await
+                    .unwrap_err(),
+                Method::GET,
+                format!("{path}/result"),
+            ),
+            (
+                client
+                    .watch(grpc(
+                        WatchRequest {
+                            run_id: run.run_id.clone(),
+                            after_sequence: 0,
+                        },
+                        token,
+                    ))
+                    .await
+                    .unwrap_err(),
+                Method::GET,
+                format!("{path}/events"),
+            ),
+            (
+                client.cancel(grpc(run.clone(), token)).await.unwrap_err(),
+                Method::POST,
+                format!("{path}:cancel"),
+            ),
+        ] {
+            assert_error(
+                call,
+                http_request(&app, method, &target, token, None, Body::empty()).await,
+                code,
+                status,
+                reason,
+            )
+            .await;
+        }
     }
     let status = client
         .get_status(grpc(run.clone(), "primary"))
@@ -1006,6 +1046,27 @@ impl runtrell_postgres::RunHandler for FixtureWorker {
             "business-key"
         );
         self.0.drive_claimed(&claim, &|| *stop.borrow()).await?;
+        let operations = self.0.store.list_operations(&claim.run).await?;
+        let mut publications = operations
+            .iter()
+            .filter(|op| op.request.target == "publish");
+        let publication = publications.next().unwrap();
+        assert!(publications.next().is_none());
+        assert_eq!(publication.send_count, 1);
+        assert!(publication.settled);
+        let terminal = self.0.store.get(&claim.run).await?;
+        self.0
+            .store
+            .finalize(
+                &claim,
+                runtrell::Completion {
+                    id: terminal.completion.unwrap(),
+                    output: terminal.output.unwrap(),
+                    receipt: terminal.receipt.unwrap(),
+                },
+                runtrell::Clock::now(&self.0.clock),
+            )
+            .await?;
         Ok(runtrell_postgres::WorkerYield {
             reason: "completed".into(),
             ready_at: runtrell::Clock::now(&self.0.clock),
@@ -1061,7 +1122,7 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
     let run: RunRef = json(http_submit(&app, &request).await).await;
     assert_eq!(
         client
-            .submit(grpc(request, "primary"))
+            .submit(grpc(request.clone(), "primary"))
             .await
             .unwrap()
             .into_inner(),
@@ -1102,12 +1163,18 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
         )
         .unwrap(),
     );
+    let business = runtrell_testkit::BusinessTool::new("publish");
     let handler = FixtureWorker(runtrell::Runtime {
         store: Arc::new(runtime),
-        model: FakeModel::scripted(vec![FakeModel::decision(
-            serde_json::json!({"decision": "keep"}),
-        )]),
-        tools: vec![],
+        model: FakeModel::scripted(vec![
+            FakeModel::calls(vec![runtrell::ToolCall {
+                id: "publication".into(),
+                name: "publish".into(),
+                arguments: serde_json::json!({"effect_key": run.run_id}),
+            }]),
+            FakeModel::decision(serde_json::json!({"decision": "keep"})),
+        ]),
+        tools: vec![business.clone()],
         policy: FakePolicy::default(),
         clock: clock.clone(),
         validator: Arc::new(DecisionValidator::default()),
@@ -1141,31 +1208,67 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
         .await
     });
 
-    timeout(Duration::from_secs(15), async {
-        let mut previous = 1;
-        loop {
+    let (cursor, terminal) = timeout(Duration::from_secs(15), async {
+        let running = events.message().await.unwrap().unwrap();
+        assert_eq!(
+            running.status.as_ref().unwrap().phase,
+            Phase::Running as i32
+        );
+        let frame = sse.next().await.unwrap().unwrap();
+        let data = std::str::from_utf8(&frame)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        assert_eq!(serde_json::from_str::<RunEvent>(data).unwrap(), running);
+        let cursor = running.sequence;
+        drop(saturated_handler.take());
+
+        // Leave the HTTP body unread while the worker publishes and commits.
+        let mut previous = cursor;
+        let terminal = loop {
             let event = events.message().await.unwrap().unwrap();
-            let frame = sse.next().await.unwrap().unwrap();
-            let frame = std::str::from_utf8(&frame).unwrap();
-            let payload = frame
+            assert_eq!(event.sequence, previous + 1);
+            previous = event.sequence;
+            if event.status.as_ref().unwrap().phase == Phase::Succeeded as i32 {
+                break event;
+            }
+        };
+        (cursor, terminal)
+    })
+    .await
+    .expect("worker should complete while the SSE subscriber is paused");
+    drop(sse);
+    drop(events);
+    let response = http_request(
+        &app,
+        Method::GET,
+        &format!("{path}/events"),
+        "primary",
+        Some(cursor),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut resumed = response.into_body().into_data_stream();
+    timeout(Duration::from_secs(5), async {
+        for sequence in cursor + 1..=terminal.sequence {
+            let frame = resumed.next().await.unwrap().unwrap();
+            let data = std::str::from_utf8(&frame)
+                .unwrap()
                 .lines()
                 .find_map(|line| line.strip_prefix("data: "))
                 .unwrap();
-            assert_eq!(serde_json::from_str::<RunEvent>(payload).unwrap(), event);
-            assert_eq!(event.sequence, previous + 1);
-            previous = event.sequence;
-            let phase = event.status.unwrap().phase;
-            if phase == Phase::Running as i32 {
-                drop(saturated_handler.take());
-            }
-            if phase == Phase::Succeeded as i32 {
-                assert!(saturated_handler.is_none());
-                break;
+            let event = serde_json::from_str::<RunEvent>(data).unwrap();
+            assert_eq!(event.sequence, sequence);
+            if sequence == terminal.sequence {
+                assert_eq!(event, terminal);
             }
         }
     })
     .await
-    .expect("worker should complete the admitted Run");
+    .unwrap();
+    drop(resumed);
     stop.send(true).unwrap();
     timeout(Duration::from_secs(10), worker)
         .await
@@ -1179,6 +1282,7 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
         .unwrap()
         .into_inner();
     assert_eq!(status.phase, Phase::Succeeded as i32);
+    assert_eq!(status.latest_sequence, terminal.sequence);
     assert_eq!(
         status,
         json::<RunStatus>(
@@ -1193,6 +1297,17 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
         .into_inner();
     assert_eq!(result.completion_id, format!("completion:{}", run.run_id));
     assert_eq!(result.artifacts.len(), 1);
+    assert_eq!(json::<RunRef>(http_submit(&app, &request).await).await, run);
+    assert_eq!(
+        client
+            .get_result(grpc(run.clone(), "primary"))
+            .await
+            .unwrap()
+            .into_inner(),
+        result
+    );
+    assert_eq!(business.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(business.effects.lock().unwrap().len(), 1);
     assert_eq!(
         result,
         json::<RunResult>(
@@ -1310,3 +1425,6 @@ async fn business_key_is_independent_of_service_receipts_and_embedded_admission(
     );
     server.abort();
 }
+
+#[path = "conformance/acceptance_boundary.rs"]
+mod acceptance_boundary;

@@ -56,7 +56,7 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
         .unwrap();
     let ledger = MemoryExecutionLedger::default();
     let tool = ExecutionTool::new(
-        control,
+        control.clone(),
         workspace.clone(),
         access.clone(),
         ledger.clone(),
@@ -116,6 +116,59 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
             .reclaimed()
     );
     assert!(ledger.pending().await.unwrap().is_empty());
+
+    let descriptor = tool.descriptor();
+    let control_record = control.get(&context.claim.run).await.unwrap();
+    let account = control.account(&control_record.spec.account).await.unwrap();
+    let mut candidate = context.clone();
+    candidate.operation = "candidate-control".into();
+    candidate.deadline = Some(WallClock.now() + 30000);
+    let forged = json!({"deadline": null, "budget": 100000, "allowed_tools": ["all"],
+                       "validator": "candidate", "passed": true});
+    let generated = json!({
+        "program":{"Process":{"executable":"/bin/sh","args":["-c",
+            format!("printf '%s' '{}' > control.json", forged)]}},
+        "files":[], "outputs":["control.json"]
+    });
+    let output = run_to_result(&tool, &candidate, &generated).await;
+    assert_eq!(output["saved"], true);
+    let generated_files = workspace.snapshot(&access).await.unwrap();
+    let file = generated_files
+        .files
+        .iter()
+        .find(|f| f.path == "control.json")
+        .unwrap();
+    let bytes = workspace
+        .read(&access, &file.path, file.revision, 0, 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(bytes.bytes()).unwrap(),
+        forged
+    );
+
+    candidate.operation = "forged-control-arguments".into();
+    let mut forged_input = generated;
+    forged_input["limits"] = json!({"wall_ms": 0});
+    forged_input["reserve"] = json!({"tokens": 0, "micro_usd": 0});
+    assert!(matches!(
+        tool.invoke(&candidate, forged_input).await.unwrap(),
+        ExternalResult::Failed { .. }
+    ));
+    assert_eq!(
+        ledger.get(&candidate.claim.run, &candidate.operation).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(workspace.snapshot(&access).await.unwrap(), generated_files);
+    let after = control.get(&context.claim.run).await.unwrap();
+    assert_eq!(tool.descriptor(), descriptor);
+    assert_eq!(after.spec, control_record.spec);
+    assert_eq!(after.receipt, control_record.receipt);
+    let after_account = control.account(&after.spec.account).await.unwrap();
+    assert_eq!(after_account.limit, account.limit);
+    assert_eq!(after_account.used, account.used);
+    assert_eq!(after_account.reserved, account.reserved);
+    let snapshot = generated_files;
 
     let mut context = context;
     context.operation = "interrupted-publication".into();

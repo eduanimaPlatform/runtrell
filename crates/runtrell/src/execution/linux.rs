@@ -604,6 +604,16 @@ impl LinuxBackend {
         r.observation
             .released_resources
             .extend([Resource::Cpu, Resource::Pid]);
+        self.save(id, r)?;
+        Ok(Progress::Confirmed)
+    }
+    fn collect_recovered_output(&self, id: &str, r: &mut Record) -> Result<()> {
+        if r.observation.state != ExecutionState::Stopped
+            || r.observation.failure.as_deref() != Some("RECOVERED_STOP_RESULT_UNKNOWN")
+            || r.observation.result.is_some()
+        {
+            return Ok(());
+        }
         if !r.preparing
             && r.scratch_mount_id.is_some()
             && self.scratch_identity(id)? == r.scratch_mount_id
@@ -623,8 +633,10 @@ impl LinuxBackend {
                 }
             }
         }
-        self.save(id, r)?;
-        Ok(Progress::Confirmed)
+        if r.observation.result.is_some() {
+            self.save(id, r)?;
+        }
+        Ok(())
     }
     async fn run(
         self,
@@ -1006,7 +1018,12 @@ impl ExecutionBackend for LinuxBackend {
                 return Ok(None);
             }
             // Malformed/mismatched evidence is an error, never a missing-resource receipt.
-            Ok(Some(backend.load(&id)?.observation))
+            let lock = backend.lock(&id)?;
+            let mut record = backend.load(&id)?;
+            if let Some(_lock) = lock {
+                backend.collect_recovered_output(&id, &mut record)?;
+            }
+            Ok(Some(record.observation))
         })
         .await
         .map_err(|_| Error::Storage)?

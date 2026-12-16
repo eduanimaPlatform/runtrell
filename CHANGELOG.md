@@ -18,6 +18,15 @@
 
 ### Fixed
 
+- A principal has its own admission limit inside a shared tenant
+  (`Capacity::service_principal_queue`, default 8), so one caller cannot fill
+  the tenant queue.
+- After authorization is revoked, the environment bound to a stored operation
+  is still asked to stop. Nothing is resent, started or read.
+- A late reply from a replaced execution environment is rejected before the
+  saved state is retried.
+- An MCP server that asks for input ends the Run and keeps the unresolved
+  effect recorded instead of waiting.
 - Classify all PostgreSQL I/O failures, including temporary name resolution
   failures, as transient storage errors so workers can retry after an outage.
 

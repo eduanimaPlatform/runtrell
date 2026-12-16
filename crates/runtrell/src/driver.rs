@@ -2415,6 +2415,13 @@ impl<
                 )
             })
             .await?;
+            if result.ambiguity().is_some_and(|outcome| {
+                outcome.reason() == AmbiguityReason::InteractiveInputRequired
+            }) {
+                // No unattended continuation exists. End the turn while retaining
+                // the uncertain operation for separate reconciliation.
+                return Err(Error::UsageUnknown);
+            }
             self.require_settlement(c, &key, attempt).await?;
             if let ExternalResult::Failed {
                 code,

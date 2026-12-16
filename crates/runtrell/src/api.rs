@@ -1150,6 +1150,7 @@ pub enum AmbiguityEvidence {
 /// Why the effect is unresolved. Usage has its own classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AmbiguityReason {
+    InteractiveInputRequired,
     TransportAfterPossibleWrite,
     ResponseLost,
     ResponseDecode,
@@ -2637,6 +2638,8 @@ pub struct Capacity {
     /// Per-tenant queue capacity (default 16). Execution-service admission
     /// counts all unfinished service Runs for the tenant against this bound.
     pub tenant_queue: usize,
+    /// Unfinished service Runs per tenant and authenticated principal (default 8).
+    pub service_principal_queue: usize,
     /// Concurrent execution-service Runs per tenant and authenticated source (default 8).
     pub service_source_runs: usize,
     /// Concurrent execution-service Runs per tenant and authenticated principal (default 8).
@@ -2660,6 +2663,7 @@ impl Default for Capacity {
             run: limits,
             queue: 64,
             tenant_queue: 16,
+            service_principal_queue: 8,
             service_source_runs: 8,
             service_principal_runs: 8,
         }

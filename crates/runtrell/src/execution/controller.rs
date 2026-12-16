@@ -24,6 +24,9 @@ async fn save_observation<L: ExecutionLedger>(
     c: &ToolContext,
     o: Observation,
 ) -> Result<ExecutionRecord> {
+    if o.execution.owner != c.claim.run || o.execution.id != c.operation {
+        return Err(Error::PermissionDenied);
+    }
     loop {
         let mut r = ledger.get(&c.claim.run, &c.operation).await?;
         let rev = r.revision;
@@ -50,9 +53,6 @@ pub(super) async fn poll_backend<L: ExecutionLedger, B: ExecutionBackend, C: Clo
     let Some(mut o) = bounded(clock, cleanup_deadline, backend.lookup(c)).await? else {
         return Ok(Lookup::Unknown);
     };
-    if o.execution.owner != c.claim.run || o.execution.id != c.operation {
-        return Err(Error::PermissionDenied);
-    }
     let observed = save_observation(ledger, c, o.clone()).await?;
     let needs_cleanup = [Resource::Disk, Resource::Volume]
         .iter()
@@ -124,72 +124,164 @@ impl<
         // Backend owns its wall watchdog; dropping dispatch must not stop supervision.
         dispatch.timeout = None;
         let invoke_request = request.clone();
-        self.dispatch(
-            c,
-            dispatch,
-            "execute",
-            |ctx| async move {
-                invoke_request.validate_owner(&ctx)?;
-                ledger
-                    .insert(ExecutionRecord::intent(&ctx, invoke_request.clone()))
-                    .await?;
-                // Acquisition can finish after cancellation or after this future is dropped.
-                let deadline = self
-                    .clock
-                    .now()
-                    .saturating_add(invoke_request.limits.acquire_ms);
-                let deadline = ctx.deadline.map_or(deadline, |d| d.min(deadline));
-                let execution = bounded(
-                    &self.clock,
-                    deadline,
-                    backend.acquire(&ctx, &invoke_request),
-                )
-                .await?;
-                let r = self.store.check(c, self.clock.now(), true).await;
-                let record = ledger.get(&c.run, &ctx.operation).await?;
-                if r.is_err() || record.cancel_requested {
-                    request_cancel(ledger, &ctx).await?;
+        let result = self
+            .dispatch(
+                c,
+                dispatch.clone(),
+                "execute",
+                |ctx| async move {
+                    invoke_request.validate_owner(&ctx)?;
+                    ledger
+                        .insert(ExecutionRecord::intent(&ctx, invoke_request.clone()))
+                        .await?;
+                    // Acquisition can finish after cancellation or after this future is dropped.
                     let deadline = self
                         .clock
                         .now()
-                        .saturating_add(invoke_request.limits.stop_ms);
-                    bounded(&self.clock, deadline, backend.cancel(&ctx)).await?;
-                    bounded(&self.clock, deadline, backend.stop(&ctx)).await?;
-                } else {
-                    let run = r?;
-                    self.policy
-                        .authorize(&run, &execution.runtime_version, "execute")?;
-                    backend.start(&ctx, &execution).await?;
-                }
-                match poll_backend(ledger, backend, &ctx, &self.clock).await? {
-                    Lookup::Found(result) => Ok(result),
-                    _ => Ok(ExternalResult::Accepted {
-                        external_id: execution.id,
-                    }),
-                }
-            },
-            |ctx| async move {
-                // Discover the original acquisition; never acquire a replacement during recovery.
-                match self.store.check(c, self.clock.now(), true).await {
-                    Err(_) => request_cancel(ledger, &ctx).await?,
-                    Ok(run) => {
-                        let row = ledger.get(&c.run, &ctx.operation).await?;
-                        if !row.cancel_requested
-                            && let Some(o) = backend.lookup(&ctx).await?
-                            && o.state == ExecutionState::Ready
-                        {
-                            self.policy
-                                .authorize(&run, &o.execution.runtime_version, "execute")?;
-                            self.store.check(c, self.clock.now(), true).await?;
-                            backend.start(&ctx, &o.execution).await?;
+                        .saturating_add(invoke_request.limits.acquire_ms);
+                    let deadline = ctx.deadline.map_or(deadline, |d| d.min(deadline));
+                    let execution = bounded(
+                        &self.clock,
+                        deadline,
+                        backend.acquire(&ctx, &invoke_request),
+                    )
+                    .await?;
+                    let r = self.store.check(c, self.clock.now(), true).await;
+                    let record = ledger.get(&c.run, &ctx.operation).await?;
+                    if r.is_err() || record.cancel_requested {
+                        request_cancel(ledger, &ctx).await?;
+                        let deadline = self
+                            .clock
+                            .now()
+                            .saturating_add(invoke_request.limits.stop_ms);
+                        bounded(&self.clock, deadline, backend.cancel(&ctx)).await?;
+                        bounded(&self.clock, deadline, backend.stop(&ctx)).await?;
+                    } else {
+                        let run = r?;
+                        self.policy
+                            .authorize(&run, &execution.runtime_version, "execute")?;
+                        backend.start(&ctx, &execution).await?;
+                    }
+                    match poll_backend(ledger, backend, &ctx, &self.clock).await? {
+                        Lookup::Found(result) => Ok(result),
+                        _ => Ok(ExternalResult::Accepted {
+                            external_id: execution.id,
+                        }),
+                    }
+                },
+                |ctx| async move {
+                    // Discover the original acquisition; never acquire a replacement during recovery.
+                    match self.store.check(c, self.clock.now(), true).await {
+                        Err(_) => request_cancel(ledger, &ctx).await?,
+                        Ok(run) => {
+                            let row = ledger.get(&c.run, &ctx.operation).await?;
+                            if !row.cancel_requested
+                                && let Some(o) = backend.lookup(&ctx).await?
+                                && o.state == ExecutionState::Ready
+                            {
+                                self.policy.authorize(
+                                    &run,
+                                    &o.execution.runtime_version,
+                                    "execute",
+                                )?;
+                                self.store.check(c, self.clock.now(), true).await?;
+                                backend.start(&ctx, &o.execution).await?;
+                            }
                         }
                     }
-                }
-                poll_backend(ledger, backend, &ctx, &self.clock).await
-            },
-        )
-        .await
+                    poll_backend(ledger, backend, &ctx, &self.clock).await
+                },
+            )
+            .await;
+        if result == Err(Error::PermissionDenied) {
+            self.stop_revoked_execution(c, dispatch, ledger, backend)
+                .await?;
+        }
+        result
     }
+
+    async fn stop_revoked_execution<L: ExecutionLedger, B: ExecutionBackend>(
+        &self,
+        claim: &Claim,
+        mut dispatch: DispatchRequest,
+        ledger: &L,
+        backend: &B,
+    ) -> Result<()> {
+        let Some(op) = self.store.operation(&claim.run, &dispatch.key).await? else {
+            return Ok(());
+        };
+        // The first dispatch may have pinned a quota group through host policy.
+        dispatch.provider_quota_group = op.request.provider_quota_group.clone();
+        if op.request != dispatch || op.is_unsent_intent() || op.settled {
+            return Ok(());
+        }
+        let record = match ledger.get(&claim.run, &op.id).await {
+            Ok(record) => record,
+            Err(Error::NotFound) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let execution = ExecutionRef {
+            owner: claim.run.clone(),
+            id: op.id.clone(),
+            runtime_version: op.request.target,
+        };
+        if record.owner != execution.owner
+            || record.context_operation != execution.id
+            || record
+                .observation
+                .as_ref()
+                .is_some_and(|o| o.execution != execution)
+            || serde_json::to_value(&record.request).map_err(|e| Error::Invalid(e.to_string()))?
+                != op.request.input
+        {
+            return Err(Error::Conflict);
+        }
+        let run = self.store.check(claim, self.clock.now(), false).await?;
+        if self
+            .policy
+            .authorize(&run, &execution.runtime_version, "execute")
+            != Err(Error::PermissionDenied)
+        {
+            return Ok(());
+        }
+        self.policy
+            .authorize(&run, &execution.runtime_version, "cancel")?;
+        let ctx = ToolContext {
+            managed_send: None,
+            recovery_proof: None,
+            claim: claim.clone(),
+            principal: run.spec.principal,
+            operation: op.id,
+            attempt: op.request.attempt,
+            deadline: None,
+            permission: "cancel".into(),
+            account_binding: op.request.account_binding,
+        };
+        request_cancel(ledger, &ctx).await?;
+        let run = self.store.check(claim, self.clock.now(), false).await?;
+        self.policy
+            .authorize(&run, &execution.runtime_version, &ctx.permission)?;
+        let deadline = self
+            .clock
+            .now()
+            .saturating_add(record.request.limits.stop_ms);
+        // Revocation permits physical stop only. Record the stop receipt without
+        // collecting outputs, destroying the environment or settling usage.
+        if bounded(&self.clock, deadline, backend.stop(&ctx)).await? == Progress::Confirmed {
+            self.store.check(claim, self.clock.now(), false).await?;
+            let stopped = Observation {
+                execution,
+                state: ExecutionState::Stopped,
+                result: None,
+                failure: None,
+                cost_micro_usd: None,
+                released_resources: [Resource::Cpu, Resource::Pid].into(),
+            };
+            save_observation(ledger, &ctx, stopped).await?;
+        }
+        Ok(())
+    }
+
     /// Cancels the Run and tracks the selected Sandbox separately from other I/O.
     pub async fn cancel_backend<L: ExecutionLedger, B: ExecutionBackend>(
         &self,

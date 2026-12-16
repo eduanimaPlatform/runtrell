@@ -449,22 +449,22 @@ impl ExecutionBackend for ProcessBackend {
     }
     async fn stop(&self, c: &ToolContext) -> Result<Progress> {
         self.cancel(c).await?;
-        Ok(match self.lookup(c).await? {
-            Some(o)
-                if matches!(
-                    o.state,
-                    ExecutionState::Collecting
-                        | ExecutionState::Stopped
-                        | ExecutionState::Reclaiming
-                        | ExecutionState::Destroyed
-                ) =>
+        let entries = self.entries.lock().map_err(|_| Error::Storage)?;
+        Ok(
+            match entries
+                .get(&Self::entry_key(c))
+                .map(|e| e.observation.state)
             {
-                Progress::Confirmed
-            }
-            Some(o) if o.state == ExecutionState::Unknown => Progress::Unknown,
-            Some(_) => Progress::Pending,
-            None => Progress::Unknown,
-        })
+                Some(
+                    ExecutionState::Collecting
+                    | ExecutionState::Stopped
+                    | ExecutionState::Reclaiming
+                    | ExecutionState::Destroyed,
+                ) => Progress::Confirmed,
+                Some(ExecutionState::Unknown) | None => Progress::Unknown,
+                Some(_) => Progress::Pending,
+            },
+        )
     }
     async fn destroy(&self, c: &ToolContext) -> Result<Progress> {
         let scratch = {

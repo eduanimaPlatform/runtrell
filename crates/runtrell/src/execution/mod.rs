@@ -270,6 +270,7 @@ pub trait ExecutionBackend: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Option<Observation>>> + Send;
     fn cancel(&self, context: &ToolContext)
     -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Request physical stop and report its progress without collecting outputs.
     fn stop(
         &self,
         context: &ToolContext,

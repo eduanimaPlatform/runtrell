@@ -149,7 +149,11 @@ impl PgStore {
             .chain(capacity.run.values())
             .chain(capacity.provider_quota.values())
             .copied()
-            .chain([capacity.queue, capacity.tenant_queue]);
+            .chain([
+                capacity.queue,
+                capacity.tenant_queue,
+                capacity.service_principal_queue,
+            ]);
         if permit_limits.any(|limit| i64::try_from(limit).is_err()) {
             return Err(Error::Invalid(
                 "PostgreSQL capacity permit count exceeds bigint".into(),
@@ -506,6 +510,7 @@ fn capacity_value(c: &Capacity) -> Value {
         "provider_quota": c.provider_quota,
         "queue": c.queue,
         "tenant_queue": c.tenant_queue,
+        "service_principal_queue": c.service_principal_queue,
         "service_source_runs": c.service_source_runs,
         "service_principal_runs": c.service_principal_runs,
     })

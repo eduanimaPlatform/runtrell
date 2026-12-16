@@ -160,6 +160,7 @@ async fn postgres_service_benchmark() {
     let mut capacity = Capacity {
         queue: n,
         tenant_queue: n,
+        service_principal_queue: n,
         service_source_runs: n,
         service_principal_runs: n,
         ..Capacity::default()

@@ -20,6 +20,10 @@ use tokio::{
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+use runtrell_testkit::acceptance_boundary_unattended::{
+    modern_server, status_descriptor, unattended_interaction_refusals,
+};
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 const WORKSPACE: &str = "/workspace";
 
@@ -540,60 +544,6 @@ async fn stdio_rejects_legacy_only_server_without_fallback() {
     ));
 }
 
-fn modern_server(mode: &str, control: Option<SocketAddr>) -> Command {
-    let mut command = Command::new(if control.is_some() {
-        "/bin/bash"
-    } else {
-        "/bin/sh"
-    });
-    command.env_clear().env("PATH", "/usr/bin:/bin").args(["-ec",
-        r#"
-        request() {
-            read -r line
-            case "$line" in *'2026-07-28'*) ;; *) exit 2;; esac
-            case "$line" in *"\"$1\""*) ;; *) exit 3;; esac
-            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-            test -n "$id"
-        }
-        respond() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
-        request server/discover
-        if [ "$MODE" = dynamic ]; then
-            respond '{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}},"ttlMs":0,"cacheScope":"private"}'
-            request subscriptions/listen
-            subscription=$id
-            printf '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"notifications":{"toolsListChanged":true},"_meta":{"io.modelcontextprotocol/subscriptionId":%s}}}\n' "$subscription"
-        else
-            respond '{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"}'
-        fi
-        request tools/list
-        respond '{"resultType":"complete","tools":[],"nextCursor":"page-2"}'
-        request tools/list
-        case "$line" in *'"cursor":"page-2"'*) ;; *) exit 4;; esac
-        respond '{"resultType":"complete","tools":[{"name":"remote.status","description":"Status","inputSchema":{"type":"object"}}]}'
-        request tools/call
-        case "$line" in *'"name":"remote.status"'*'"arguments":{}'*) ;; *) exit 5;; esac
-        if [ "$MODE" = cancel ]; then
-            # Opening the control stream acknowledges receipt of tools/call.
-            exec 3<>"/dev/tcp/127.0.0.1/$CONTROL_PORT"
-            read -r release <&3
-            test "$release" = release
-            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"No tool result available"}}\n' "$id"
-        else
-            respond '{"resultType":"complete","content":[{"type":"text","text":"available"}]}'
-            if [ "$MODE" = dynamic ]; then
-                printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":%s}}}\n' "$subscription"
-            fi
-        fi
-        while read -r line; do :; done
-    "#,
-    ]);
-    if let Some(address) = control {
-        command.env("CONTROL_PORT", address.port().to_string());
-    }
-    command.env("MODE", mode);
-    command
-}
-
 async fn mcp_connection(mode: &str) -> Arc<McpClient> {
     let command = if mode == "official" {
         let path = std::env::var_os("RUNTRELL_MCP_PEER")
@@ -614,12 +564,6 @@ async fn connect_mcp(command: Command) -> Arc<McpClient> {
         ["remote.status"]
     );
     connection
-}
-
-fn status_descriptor() -> ToolDescriptor {
-    let mut descriptor = BusinessTool::new("status").descriptor();
-    descriptor.timeout = 3_000;
-    descriptor
 }
 
 #[tokio::test]
@@ -681,6 +625,17 @@ async fn mcp_tool_is_never_sent_without_an_approval_route() {
     assert!(op.settled);
     assert_eq!(op.send_count, 0);
     close(client, agent).await;
+}
+
+#[tokio::test]
+async fn unattended_mcp_input_request_and_interactive_setup_do_not_wait_for_input() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let store = Arc::new(MemoryStore::default());
+    let account = store
+        .create_account("test", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    unattended_interaction_refusals(store, "test", account, TestClock::default()).await;
 }
 
 #[tokio::test]
