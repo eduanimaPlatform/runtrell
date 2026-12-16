@@ -36,6 +36,7 @@ mod openai_image_contracts {
     }
     include!("support/images.rs");
     include!("support/openai_images.rs");
+    include!("support/output_redaction.rs");
     include!("support/img26.rs");
 }
 #[cfg(feature = "gemini")]
@@ -2153,7 +2154,7 @@ async fn bundled_model_requires_reservation_and_settles_once() {
             let calls = calls.clone();
             move |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(ApiKey::new("FIXTURE-KEY"))
+                Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })
             }
         }),
         context_cap: None,
@@ -2320,7 +2321,7 @@ async fn managed_input_count_failure_preserves_safe_diagnostic() {
             Connection {
                 run,
                 session: None,
-                credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+                credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
                 attachment_resolver: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: 10_000,
@@ -2430,7 +2431,7 @@ async fn managed_context_cap_counts_final_input_and_blocks_long_context() {
             Connection {
                 run,
                 session: None,
-                credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+                credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
                 attachment_resolver: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: 10_000,
@@ -2598,7 +2599,9 @@ async fn managed_openrouter_requires_the_bound_payer_and_checks_the_charge() {
             Connection {
                 run: run.clone(),
                 session: None,
-                credentials: Arc::new(move |_| Ok(ApiKey::openrouter("FIXTURE-KEY", payer))),
+                credentials: Arc::new(move |_| {
+                    Box::pin(async move { Ok(ApiKey::openrouter("FIXTURE-KEY", payer)) })
+                }),
                 attachment_resolver: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: 10_000,
@@ -3136,7 +3139,7 @@ async fn managed_background_contract<S: ControlStore>(
         Connection {
             run: run.clone(),
             session: None,
-            credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+            credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
             attachment_resolver: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: 10_000,
@@ -3461,7 +3464,7 @@ async fn managed_gemini_wire_binds_the_thinking_budget_and_verifies_the_sku() {
         Connection {
             run: run.clone(),
             session: None,
-            credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+            credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
             attachment_resolver: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: 10_000,
@@ -3676,7 +3679,7 @@ async fn responses_worker_stop(stop_after_body: bool) {
         Connection {
             run: run.clone(),
             session: None,
-            credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+            credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
             attachment_resolver: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: 10_000,
@@ -3875,7 +3878,7 @@ async fn responses_compaction_with_file_history(reply: CompactedReply) {
         Connection {
             run: run.clone(),
             session: None,
-            credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+            credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
             attachment_resolver: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: 10_000,

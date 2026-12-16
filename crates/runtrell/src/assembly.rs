@@ -25,6 +25,7 @@ trait ErasedTool: Send + Sync {
     fn prepare_dispatch<'a>(&'a self, c: &'a ToolContext, v: &'a Value) -> Call<'a, ()>;
     fn invoke<'a>(&'a self, c: &'a ToolContext, v: Value) -> Call<'a, ExternalResult>;
     fn lookup<'a>(&'a self, c: &'a ToolContext, v: Value) -> Call<'a, Lookup>;
+    fn stop_revoked<'a>(&'a self, c: &'a ToolContext) -> Call<'a, ()>;
     fn cancel<'a>(&'a self, c: &'a ToolContext, v: Value) -> Call<'a, Progress>;
 }
 struct Erase<T>(T);
@@ -74,6 +75,9 @@ impl<T: Tool> ErasedTool for Erase<T> {
     }
     fn lookup<'a>(&'a self, c: &'a ToolContext, v: Value) -> Call<'a, Lookup> {
         Box::pin(self.0.lookup(c, v))
+    }
+    fn stop_revoked<'a>(&'a self, c: &'a ToolContext) -> Call<'a, ()> {
+        Box::pin(self.0.stop_revoked(c))
     }
     fn cancel<'a>(&'a self, c: &'a ToolContext, v: Value) -> Call<'a, Progress> {
         Box::pin(self.0.cancel(c, v))
@@ -133,6 +137,9 @@ impl Tool for RegisteredTool {
     }
     async fn lookup(&self, c: &ToolContext, v: Value) -> Result<Lookup> {
         self.0.lookup(c, v).await
+    }
+    async fn stop_revoked(&self, c: &ToolContext) -> Result<()> {
+        self.0.stop_revoked(c).await
     }
     async fn cancel(&self, c: &ToolContext, v: Value) -> Result<Progress> {
         self.0.cancel(c, v).await

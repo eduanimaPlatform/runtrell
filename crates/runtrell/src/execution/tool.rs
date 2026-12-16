@@ -2,7 +2,7 @@
 //! Model-callable execution. Compilation, catalog selection and Policy are separate gates.
 use super::*;
 use crate::data::{Access, ArtifactSpec, DataClass, StandardToolStore};
-use controller::{bounded, poll_backend};
+use controller::{bound_execution, bounded, check_execution, poll_backend};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -237,7 +237,8 @@ impl<
         Ok(request)
     }
     async fn finish(&self, c: &ToolContext) -> Result<Lookup> {
-        let result = poll_backend(&self.ledger, &self.backend, c, &self.clock).await?;
+        let expected = bound_execution(c, &self.backend.capabilities().runtime_version);
+        let result = poll_backend(&self.ledger, &self.backend, c, &self.clock, &expected).await?;
         let Lookup::Found(result) = result else {
             return Ok(result);
         };
@@ -428,24 +429,24 @@ impl<
             .deadline
             .unwrap_or(u64::MAX)
             .min(self.clock.now().saturating_add(request.limits.acquire_ms));
-        let execution =
-            match bounded(&self.clock, deadline, self.backend.acquire(c, &request)).await {
-                Ok(execution) => execution,
-                Err(error) => {
-                    // Acquisition may finish late. Persist cancellation before attempting stop.
-                    request_cancel(&self.ledger, c).await?;
-                    let _ = self.cancel(c, Value::Null).await;
-                    return Err(error);
-                }
-            };
-        if execution.owner != c.claim.run
-            || execution.id != c.operation
-            || execution.runtime_version != self.backend.capabilities().runtime_version
-        {
-            request_cancel(&self.ledger, c).await?;
+        let acquisition = bounded(&self.clock, deadline, self.backend.acquire(c, &request)).await;
+        let authorization = self.check(c).await;
+        if authorization == Err(Error::PermissionDenied) {
+            self.stop_revoked(c).await?;
             return Err(Error::PermissionDenied);
         }
-        let cancelled = self.check(c).await.is_err()
+        let execution = match acquisition {
+            Ok(execution) => execution,
+            Err(error) => {
+                // Acquisition may finish late. Persist cancellation before attempting stop.
+                request_cancel(&self.ledger, c).await?;
+                let _ = self.cancel(c, Value::Null).await;
+                return Err(error);
+            }
+        };
+        let expected = bound_execution(c, &self.backend.capabilities().runtime_version);
+        check_execution(&expected, &execution)?;
+        let cancelled = authorization.is_err()
             || self
                 .ledger
                 .get(&c.claim.run, &c.operation)
@@ -473,9 +474,14 @@ impl<
         self.control
             .check(&c.claim, self.clock.now(), false)
             .await?;
+        let authorization = self.check(c).await;
+        if authorization == Err(Error::PermissionDenied) {
+            self.stop_revoked(c).await?;
+            return Err(Error::PermissionDenied);
+        }
         // No replacement acquisition or replay of a Ready environment on recovery.
         let record = self.ledger.get(&c.claim.run, &c.operation).await?;
-        if bounded(
+        if let Some(o) = bounded(
             &self.clock,
             self.clock
                 .now()
@@ -483,14 +489,39 @@ impl<
             self.backend.lookup(c),
         )
         .await?
-        .is_some_and(|o| o.state == ExecutionState::Ready)
         {
-            self.cancel(c, Value::Null).await?;
-        }
-        if self.check(c).await.is_err() {
+            let expected = bound_execution(c, &self.backend.capabilities().runtime_version);
+            check_execution(&expected, &o.execution)?;
+            let current = self.check(c).await;
+            if current == Err(Error::PermissionDenied) {
+                self.stop_revoked(c).await?;
+                return Err(Error::PermissionDenied);
+            }
+            if o.state == ExecutionState::Ready || current.is_err() {
+                self.cancel(c, Value::Null).await?;
+            }
+        } else if authorization.is_err() {
             self.cancel(c, Value::Null).await?;
         }
         self.finish(c).await
+    }
+    async fn stop_revoked(&self, c: &ToolContext) -> Result<()> {
+        if c.claim.run != self.access.actor().owner
+            || self.access.actor() != self.access.namespace()
+            || c.account_binding != self.descriptor().account
+        {
+            return Err(Error::PermissionDenied);
+        }
+        controller::stop_revoked(
+            &*self.control,
+            &self.policy,
+            &self.clock,
+            &self.ledger,
+            &self.backend,
+            c,
+            ("execute", &self.backend.capabilities().runtime_version),
+        )
+        .await
     }
     async fn cancel(&self, c: &ToolContext, _: Value) -> Result<Progress> {
         self.control

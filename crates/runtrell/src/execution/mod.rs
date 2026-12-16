@@ -351,7 +351,12 @@ impl ExecutionRecord {
                     .is_none_or(|n| n.condition != v.condition || (v.released && !n.released))
             })
             || next.observation.as_ref().is_some_and(|o| {
-                o.execution.owner != next.owner || o.execution.id != next.context_operation
+                o.execution.owner != next.owner
+                    || o.execution.id != next.context_operation
+                    || self
+                        .observation
+                        .as_ref()
+                        .is_some_and(|old| old.execution != o.execution)
             })
         {
             return Err(Error::Conflict);

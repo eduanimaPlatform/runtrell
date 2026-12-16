@@ -17,6 +17,7 @@ enum BackendEvent {
 
 struct BoundaryBackend {
     fixture: FakeExecutionBackend,
+    acquire_waiting: AtomicBool,
     version: &'static str,
     event: BackendEvent,
     observation: Mutex<Option<Observation>>,
@@ -30,6 +31,7 @@ impl BoundaryBackend {
     fn new(version: &'static str, event: BackendEvent) -> Self {
         Self {
             fixture: FakeExecutionBackend::default(),
+            acquire_waiting: AtomicBool::new(false),
             version,
             event,
             observation: Mutex::new(None),
@@ -66,6 +68,14 @@ impl ExecutionBackend for BoundaryBackend {
             cost_micro_usd: Some(0),
             released_resources: Default::default(),
         });
+        std::future::poll_fn(|_| {
+            if self.acquire_waiting.load(Ordering::SeqCst) {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
         Ok(execution)
     }
 
@@ -171,6 +181,65 @@ impl Policy for ExecutionPolicy {
             Err(Error::PermissionDenied)
         }
     }
+}
+
+#[test]
+fn revocation_during_acquire_stops_the_bound_environment() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    block_on(async {
+        let store = Arc::new(MemoryStore::new(Capacity {
+            provider_quota: [("execution".into(), 1)].into(),
+            ..Capacity::default()
+        }));
+        let (claim, _) = claimed(&store, "revoked-acquire").await;
+        let base = runtime(store.clone(), FakeModel::default(), vec![]);
+        let rt = Runtime {
+            policy: ExecutionPolicy::default(),
+            store: base.store,
+            model: base.model,
+            tools: base.tools,
+            clock: base.clock,
+            validator: base.validator,
+            finalizer: base.finalizer,
+        };
+        rt.policy.stop_enabled.store(true, Ordering::SeqCst);
+        let ledger = MemoryExecutionLedger::default();
+        let backend = BoundaryBackend::new("original", BackendEvent::Running);
+        backend.acquire_waiting.store(true, Ordering::SeqCst);
+        let mut request = ExecutionRequest::process("fixture-only", vec![]);
+        request.limits.isolation = Isolation::Untrusted;
+        let mut acquire = pin!(rt.execute_backend(
+            &claim,
+            "code",
+            request,
+            Amount::new(0, 5),
+            &ledger,
+            &backend,
+        ));
+        assert!(
+            acquire
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(backend.acquisitions.load(Ordering::SeqCst), 1);
+        rt.policy.revoked.store(true, Ordering::SeqCst);
+        backend.acquire_waiting.store(false, Ordering::SeqCst);
+        let _ = acquire.await;
+        let op = store.operation(&claim.run, "code").await.unwrap().unwrap();
+        let stops = backend.stopped.lock().unwrap();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].operation, op.id);
+        assert_eq!(stops[0].permission, "cancel");
+        assert_eq!(stops[0].claim, claim);
+        assert_eq!(backend.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.lookups.load(Ordering::SeqCst), 0);
+    });
 }
 
 #[test]

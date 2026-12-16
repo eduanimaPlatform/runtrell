@@ -31,6 +31,7 @@ fn request() -> ExecutionRequest {
 struct RecycledObservation {
     backend: FakeExecutionBackend,
     other: ToolContext,
+    same_owner: bool,
 }
 
 impl ExecutionBackend for RecycledObservation {
@@ -49,6 +50,12 @@ impl ExecutionBackend for RecycledObservation {
             .as_ref()
             .is_some_and(|o| o.state == ExecutionState::Destroyed)
         {
+            if self.same_owner {
+                let mut stale = observation.unwrap();
+                stale.execution.runtime_version = "retired-runtime".into();
+                stale.cost_micro_usd = Some(97);
+                return Ok(Some(stale));
+            }
             return self.backend.lookup(&self.other).await;
         }
         Ok(observation)
@@ -66,6 +73,15 @@ impl ExecutionBackend for RecycledObservation {
 
 #[tokio::test]
 async fn takeover_rejects_stale_result_and_recycled_execution_observation() {
+    rejects_recycled_execution(false).await;
+}
+
+#[tokio::test]
+async fn rejects_late_release_from_a_different_runtime_version() {
+    rejects_recycled_execution(true).await;
+}
+
+async fn rejects_recycled_execution(same_owner: bool) {
     let _outcomes = test_outcomes::guard();
     let store = Arc::new(MemoryStore::default());
     let (old, account) = run(&store, "old").await;
@@ -140,6 +156,7 @@ async fn takeover_rejects_stale_result_and_recycled_execution_observation() {
     let recycled = RecycledObservation {
         backend: backend.clone(),
         other: other_context,
+        same_owner,
     };
     let after = rt
         .execute_backend(&current, "code", request(), reserve, &ledger, &recycled)
@@ -157,6 +174,10 @@ async fn takeover_rejects_stale_result_and_recycled_execution_observation() {
     let evidence = ledger.get(&current.run, &op.id).await.unwrap();
     assert_eq!(evidence.observation.unwrap().execution.owner, current.run);
     assert!(!evidence.resources[&Resource::Disk].released);
+    assert_eq!(
+        store.account(&account).await.unwrap().used,
+        Amount::default()
+    );
     assert_eq!(store.account(&account).await.unwrap().reserved, reserve);
     assert!(store.list_operations(&other.run).await.unwrap().is_empty());
     assert_eq!(

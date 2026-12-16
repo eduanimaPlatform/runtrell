@@ -3,6 +3,124 @@
 use super::still_images::encoded_output;
 
 #[tokio::test]
+async fn pending_credential_refresh_is_dropped_at_the_send_deadline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RefreshGuard(Arc<AtomicBool>);
+    impl Drop for RefreshGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let _outcomes = runtrell::test_outcomes::guard();
+    let (mut tool, ctx) = fixture(
+        image_config("http://127.0.0.1:1/test".into()),
+        ImageAction::Generate,
+    )
+    .await;
+    let dropped = Arc::new(AtomicBool::new(false));
+    tool.provider = Images::connect(
+        "openai/gpt-image-2.6-sunburst",
+        models::OperationKind::RasterGenerate,
+        None,
+        Connection {
+            run: ctx.claim.run.clone(),
+            session: None,
+            credentials: Arc::new({
+                let dropped = dropped.clone();
+                move |_| {
+                    let dropped = dropped.clone();
+                    Box::pin(async move {
+                        let _guard = RefreshGuard(dropped);
+                        std::future::pending().await
+                    })
+                }
+            }),
+            attachment_resolver: None,
+            retry_policy: RetryPolicy::default(),
+            timeout_ms: 10_000,
+            context_cap: None,
+            input_token_cap: None,
+            max_output_tokens: None,
+            reasoning: None,
+            prompt_cache_key: None,
+        },
+    )
+    .unwrap();
+    tool.provider
+        .set_fixture_endpoint("http://127.0.0.1:1/v1/images/generations".into());
+    tool.config.reserve = Amount::default();
+    let runtime = Runtime {
+        store: tool.runs.clone(),
+        model: runtrell_testkit::FakeModel::default(),
+        policy: FakePolicy::default(),
+        clock: tool.clock.clone(),
+        tools: vec![tool],
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let tool = &runtime.tools[0];
+    let run = runtime.store.get(&ctx.claim.run).await.unwrap();
+    let descriptor = tool.descriptor();
+    let input = json!({
+        "prompt":"Draw a labeled diagram", "size":"1024x1024",
+        "output_format":"png", "complexity":"medium", "background":"opaque", "quality":"low"
+    });
+    let mut request = DispatchRequest::new(
+        "credential-refresh",
+        OperationKind::Tool,
+        &descriptor.name,
+        input.clone(),
+        tool.quote(&run, &input).await.unwrap(),
+    );
+    request.account_binding = descriptor.account;
+    request.pricing = tool.pricing_snapshot().map(Box::new);
+    request.scope = Some(runtrell::file_tools::catalog_digest(&tool.descriptor()));
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.dispatch(
+            &ctx.claim,
+            request,
+            &descriptor.permission,
+            |mut context| async move {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64;
+                // Give the adapter a shorter deadline than its own configured timeout,
+                // without an outer dispatch deadline that could mask an unbounded refresh.
+                context.deadline = Some(now + 250);
+                tool.invoke(&context, input).await
+            },
+            |_| async { panic!("an unsent request requires no lookup") },
+        ),
+    )
+    .await
+    .expect("credential refresh exceeded the send deadline")
+    .unwrap();
+
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "refresh was never polled and dropped"
+    );
+    assert!(
+        matches!(
+            &result,
+            ExternalResult::Failed {
+                code, provider_diagnostic: Some(diagnostic), ..
+            } if code == "CREDENTIAL_UNAVAILABLE"
+                && diagnostic.phase == ProviderFailurePhase::PreSend
+                && diagnostic.send_certainty == ProviderSendCertainty::DefinitelyNotSent
+        ),
+        "{result:?}"
+    );
+    let totals = runtime.store.account(&run.spec.account).await.unwrap();
+    assert_eq!(totals.reserved, Amount::default());
+    assert_eq!(totals.used, Amount::default());
+}
+
+#[tokio::test]
 async fn unsupported_image_options_name_the_field_and_offer_a_correction() {
     let _outcomes = runtrell::test_outcomes::guard();
     let (mut tool, ctx) = fixture(
@@ -299,9 +417,9 @@ async fn managed_image_feedback(pre_send: bool) -> (Arc<MemoryStore>, String, Te
             credentials: Arc::new(move |_| {
                 if pre_send {
                     transport_clock.set(transport_clock.now() + 233);
-                    return Err(Error::Deadline);
+                    return Box::pin(std::future::ready(Err(Error::Deadline)));
                 }
-                Ok(ApiKey::new("TEST-KEY-DO-NOT-PRINT"))
+                Box::pin(std::future::ready(Ok(ApiKey::new("TEST-KEY-DO-NOT-PRINT"))))
             }),
             attachment_resolver: None,
             retry_policy: RetryPolicy::default(),

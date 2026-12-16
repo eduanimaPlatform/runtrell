@@ -607,11 +607,13 @@ impl LinuxBackend {
         self.save(id, r)?;
         Ok(Progress::Confirmed)
     }
+    fn needs_recovered_output(r: &Record) -> bool {
+        r.observation.state == ExecutionState::Stopped
+            && r.observation.failure.as_deref() == Some("RECOVERED_STOP_RESULT_UNKNOWN")
+            && r.observation.result.is_none()
+    }
     fn collect_recovered_output(&self, id: &str, r: &mut Record) -> Result<()> {
-        if r.observation.state != ExecutionState::Stopped
-            || r.observation.failure.as_deref() != Some("RECOVERED_STOP_RESULT_UNKNOWN")
-            || r.observation.result.is_some()
-        {
+        if !Self::needs_recovered_output(r) {
             return Ok(());
         }
         if !r.preparing
@@ -1022,6 +1024,10 @@ impl ExecutionBackend for LinuxBackend {
             let mut record = backend.load(&id)?;
             if let Some(_lock) = lock {
                 backend.collect_recovered_output(&id, &mut record)?;
+            } else if Self::needs_recovered_output(&record) {
+                // Physical stop is known, but this lookup could not collect output.
+                // Expose the stop evidence without making scratch eligible for deletion.
+                record.observation.state = ExecutionState::Collecting;
             }
             Ok(Some(record.observation))
         })
@@ -1109,6 +1115,7 @@ impl ExecutionBackend for LinuxBackend {
                 return Ok(Progress::Unknown);
             }
             if r.observation.state == ExecutionState::Stopped {
+                backend.collect_recovered_output(&id, &mut r)?;
                 r.observation.state = ExecutionState::Reclaiming;
                 backend.save(&id, &r)?;
             }
@@ -1339,6 +1346,37 @@ mod tests {
         drop(inherited_lock);
         assert_eq!(b.destroy(&c).await.unwrap(), Progress::Confirmed);
     }
+    #[tokio::test]
+    async fn contended_lookup_defers_destruction_until_output_collection() {
+        let root = tempfile::tempdir().unwrap();
+        let groups = tempfile::tempdir().unwrap();
+        let b = fixture(root.path(), groups.path());
+        let c = crash_context();
+        let id = LinuxBackend::id(&c);
+        let mut row = ready_record(&b, &c);
+        row.preparing = true;
+        row.observation.state = ExecutionState::Stopped;
+        row.observation.failure = Some("RECOVERED_STOP_RESULT_UNKNOWN".into());
+        row.observation.released_resources = [Resource::Cpu, Resource::Pid].into();
+        b.save(&id, &row).unwrap();
+        let writer = b.lock(&id).unwrap().unwrap();
+        let observation = b.lookup(&c).await.unwrap().unwrap();
+        drop(writer);
+        if observation.state == ExecutionState::Stopped {
+            b.destroy(&c).await.unwrap();
+        }
+        assert_eq!(
+            b.load(&id).unwrap().observation,
+            row.observation,
+            "contended lookup allowed premature destruction"
+        );
+        assert_eq!(observation.state, ExecutionState::Collecting);
+        assert_eq!(
+            b.lookup(&c).await.unwrap().unwrap().state,
+            ExecutionState::Stopped
+        );
+    }
+
     #[tokio::test]
     async fn destroy_contention_requires_valid_terminal_receipt() {
         let root = tempfile::tempdir().unwrap();

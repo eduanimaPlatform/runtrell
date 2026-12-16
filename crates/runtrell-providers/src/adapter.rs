@@ -783,8 +783,17 @@ impl Adapter {
             }
         }
         tokio::time::sleep(POLL_INTERVAL).await;
+        let timeout = self
+            .request_timeout(context)
+            .map_err(|_| LookupFailure::Transport)?;
+        let started = Instant::now();
         let key =
-            (managed.credentials)(managed.model.id()).map_err(|_| LookupFailure::Configuration)?;
+            Self::resolve_credential(managed, timeout)
+                .await
+                .map_err(|error| match error {
+                    Error::Deadline => LookupFailure::Transport,
+                    _ => LookupFailure::Configuration,
+                })?;
         if key.0.is_empty() || self.config.endpoint.contains(&key.0) || id.contains(&key.0) {
             return Err(LookupFailure::Configuration);
         }
@@ -796,9 +805,10 @@ impl Adapter {
         url.path_segments_mut()
             .map_err(|_| LookupFailure::Configuration)?
             .push(id);
-        let timeout = self
-            .request_timeout(context)
-            .map_err(|_| LookupFailure::Transport)?;
+        let timeout = timeout.saturating_sub(started.elapsed());
+        if timeout.is_zero() {
+            return Err(LookupFailure::Transport);
+        }
         let mut response = self
             .client
             .get(url)
@@ -1148,6 +1158,12 @@ impl Adapter {
         }
     }
 
+    async fn resolve_credential(managed: &Managed, timeout: Duration) -> Result<ApiKey> {
+        tokio::time::timeout(timeout, (managed.credentials)(managed.model.id()))
+            .await
+            .map_err(|_| Error::Deadline)?
+    }
+
     fn deadline_remaining(deadline: u64) -> Result<Duration> {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1208,10 +1224,13 @@ impl Adapter {
                 .as_ref()
                 .ok_or(Error::ReservationDenied)?;
             grant.check(context, &managed.pricing, quote)?;
-            let key = match (managed.credentials)(managed.model.id()) {
-                Ok(key) => key,
+            let started = Instant::now();
+            let key = Self::resolve_credential(managed, timeout).await;
+            timeout = timeout.saturating_sub(started.elapsed());
+            let key = match key {
+                Ok(key) if !timeout.is_zero() => key,
                 Err(Error::PermissionDenied) => return Err(Error::PermissionDenied),
-                Err(_) => {
+                _ => {
                     return Ok(self.unsent(
                         "CREDENTIAL_UNAVAILABLE",
                         NonBillableReason::RetryableNotSent,

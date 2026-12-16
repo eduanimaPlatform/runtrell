@@ -2160,6 +2160,14 @@ pub trait Tool: Send + Sync {
         async { Ok(()) }
     }
 
+    /// Request a stop for a previously sent operation after its execution grant is revoked.
+    fn stop_revoked(
+        &self,
+        _context: &ToolContext,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     fn cancel(
         &self,
         _context: &ToolContext,

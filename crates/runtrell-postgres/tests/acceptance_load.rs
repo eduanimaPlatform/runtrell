@@ -373,6 +373,66 @@ async fn busy_principal_cannot_exclude_another_principal_from_shared_tenant_queu
     }
 }
 
+#[tokio::test]
+async fn service_child_occupancy_counts_against_later_root_admission() {
+    let pool = pool().await;
+    let schema = format!("child_occupancy_{}", uuid::Uuid::new_v4().simple());
+    let store = PgStore::initialize(
+        pool.clone(),
+        &schema,
+        Capacity {
+            queue: 8,
+            tenant_queue: 4,
+            service_principal_queue: 3,
+            ..Capacity::default()
+        },
+    )
+    .await
+    .unwrap();
+    let now = 1;
+    let submit =
+        |principal, key| start(&store, &pool, ("shared", principal), "web", key, now, None);
+    let parent = submit("batch", "parent").await.unwrap();
+    let parent_claim = store.claim_next("parent", now, 100).await.unwrap().unwrap();
+    assert_eq!(parent_claim.run, parent);
+    let mut child_spec = RunSpec::new(
+        "shared",
+        "child",
+        store.get(&parent).await.unwrap().spec.account,
+        "child",
+    );
+    child_spec.principal = "batch".into();
+
+    submit("batch", "second").await.unwrap();
+    let child = store
+        .admit_child(&parent_claim, "delegate", child_spec.clone(), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        submit("batch", "third").await,
+        Err(Error::Backpressure),
+        "the admitted child must count toward its principal's occupancy"
+    );
+    submit("peer", "peer").await.unwrap();
+    assert_eq!(
+        submit("other", "other").await,
+        Err(Error::Backpressure),
+        "the admitted child must also count toward tenant occupancy"
+    );
+    assert_eq!(
+        store
+            .admit_child(&parent_claim, "delegate", child_spec.clone(), now)
+            .await
+            .unwrap(),
+        child
+    );
+    let second_child = store
+        .admit_child(&parent_claim, "delegate-again", child_spec, now)
+        .await
+        .expect("child admission uses its own permits even at the service root limit");
+    assert_ne!(second_child, child);
+}
+
 struct StoppableJob {
     fixture: BusinessTool,
     stopped: std::sync::atomic::AtomicBool,

@@ -279,7 +279,11 @@ impl<
             } else {
                 "reconcile"
             };
-            self.policy.authorize(&r, &op.request.target, permission)?;
+            let registered_sandbox =
+                op.request.kind == OperationKind::Sandbox && op.request.scope.is_some();
+            if !registered_sandbox {
+                self.policy.authorize(&r, &op.request.target, permission)?;
+            }
             let saved = op.saved_settlement_result()?.cloned();
             let ctx = self.context(c, &r, &op, permission);
             let found = if matches!(
@@ -296,9 +300,7 @@ impl<
                         .await
                         .unwrap_or_else(Self::lookup_error)
                 }
-            } else if op.request.kind == OperationKind::Tool
-                || (op.request.kind == OperationKind::Sandbox && op.request.scope.is_some())
-            {
+            } else if op.request.kind == OperationKind::Tool || registered_sandbox {
                 let tool = self
                     .tools
                     .iter()
@@ -312,8 +314,19 @@ impl<
                     })
                     .ok_or(Error::Conflict)?;
                 let descriptor = tool.descriptor();
-                self.policy
-                    .authorize(&r, &op.request.target, &descriptor.permission)?;
+                if let Err(error) =
+                    self.policy
+                        .authorize(&r, &op.request.target, &descriptor.permission)
+                {
+                    if error == Error::PermissionDenied && op.request.kind == OperationKind::Sandbox
+                    {
+                        bx(|| self.request_revoked_tool_stop(c, &r, tool, &op)).await?;
+                    }
+                    return Err(error);
+                }
+                if registered_sandbox {
+                    self.policy.authorize(&r, &op.request.target, permission)?;
+                }
                 let mut tool_context = ctx;
                 tool_context.permission = descriptor.permission;
                 if let Some(result) = saved {
@@ -2246,6 +2259,51 @@ impl<
         Ok(cp)
     }
 
+    async fn request_revoked_tool_stop(
+        &self,
+        claim: &Claim,
+        run: &RunRecord,
+        tool: &T,
+        op: &Operation,
+    ) -> Result<()> {
+        self.policy.authorize(run, &op.request.target, "cancel")?;
+        let ctx = ToolContext {
+            managed_send: None,
+            recovery_proof: None,
+            deadline: None,
+            ..self.context(claim, run, op, "cancel")
+        };
+        tool.stop_revoked(&ctx).await
+    }
+
+    async fn stop_revoked_tool(
+        &self,
+        claim: &Claim,
+        run: &RunRecord,
+        tool: &T,
+        descriptor: &ToolDescriptor,
+        key: &str,
+        input: &Value,
+    ) -> Result<()> {
+        if tool.operation_kind() != OperationKind::Sandbox {
+            return Ok(());
+        }
+        if let Some(op) = bx(|| self.store.operation(&claim.run, key)).await?
+            && !op.is_unsent_intent()
+            && !op.settled
+            && op.request.kind == OperationKind::Sandbox
+            && op.request.target == descriptor.name
+            && op.request.version == descriptor.version
+            && op.request.account_binding == descriptor.account
+            && op.request.scope.as_ref() == Some(&file_tools::catalog_digest(descriptor))
+            && op.request.input == *input
+        {
+            self.request_revoked_tool_stop(claim, run, tool, &op)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn drive_tools(
         &self,
         c: &Claim,
@@ -2279,9 +2337,18 @@ impl<
             if !current.allows_phase_tool(&descriptor.name) {
                 return Err(Error::PermissionDenied);
             }
-            self.policy
-                .authorize(&current, &descriptor.name, &descriptor.permission)?;
             let prefix = operation_prefix(&current);
+            let key = format!("{prefix}tool:{}:{id}", run.turn());
+            if let Err(error) =
+                self.policy
+                    .authorize(&current, &descriptor.name, &descriptor.permission)
+            {
+                if error == Error::PermissionDenied {
+                    bx(|| self.stop_revoked_tool(c, &current, tool, &descriptor, &key, &input))
+                        .await?;
+                }
+                return Err(error);
+            }
             let model_key = format!("{prefix}model:{}", run.turn());
             let presented = bx(|| self.store.operation(&c.run, &model_key))
                 .await?
@@ -2291,7 +2358,6 @@ impl<
             if !offered.tools.contains(&descriptor) || !catalog.contains(&descriptor) {
                 return Err(Error::Conflict);
             }
-            let key = format!("{prefix}tool:{}:{id}", run.turn());
             let mut diagnostics = schema_diagnostics(&input, &descriptor.input_schema)?;
             if matches!(call, PendingToolCall::Malformed(_)) && diagnostics.is_empty() {
                 diagnostics = schema_diagnostics(&input, &serde_json::json!({"type":"object"}))?;
@@ -2414,7 +2480,12 @@ impl<
                     |ctx| async move { tool.lookup(&ctx, lookup_input).await },
                 )
             })
-            .await?;
+            .await;
+            if result == Err(Error::PermissionDenied) {
+                bx(|| self.stop_revoked_tool(c, &current, tool, &descriptor, &key, &tool_input))
+                    .await?;
+            }
+            let result = result?;
             if result.ambiguity().is_some_and(|outcome| {
                 outcome.reason() == AmbiguityReason::InteractiveInputRequired
             }) {

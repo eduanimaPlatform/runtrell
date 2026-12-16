@@ -2,7 +2,12 @@
 use runtrell::{data::*, execution::*, memory::MemoryStore, *};
 use runtrell_testkit::*;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    future::{Future, poll_fn},
+    pin::Pin,
+    sync::{Arc, Mutex, atomic::Ordering},
+    task::Poll,
+};
 use tokio::sync::{Notify, Semaphore};
 
 struct BlockedSave {
@@ -152,8 +157,69 @@ impl StandardToolStore for BlockedSave {
     }
 }
 
+struct BlockedStop {
+    inner: FakeExecutionBackend,
+    operation: Mutex<Option<String>>,
+    entered: Notify,
+    release: Semaphore,
+}
+
+impl BlockedStop {
+    fn blocks(&self, c: &ToolContext) -> bool {
+        self.operation.lock().unwrap().as_ref() == Some(&c.operation)
+    }
+}
+
+impl ExecutionBackend for BlockedStop {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    async fn acquire(&self, c: &ToolContext, request: &ExecutionRequest) -> Result<ExecutionRef> {
+        if matches!(&request.program, Program::Process { args, .. } if args == &["keep-ready"]) {
+            *self.operation.lock().unwrap() = Some(c.operation.clone());
+        }
+        self.inner.acquire(c, request).await
+    }
+
+    async fn start(&self, c: &ToolContext, execution: &ExecutionRef) -> Result<()> {
+        if self.blocks(c) {
+            return Ok(());
+        }
+        self.inner.start(c, execution).await
+    }
+
+    async fn lookup(&self, c: &ToolContext) -> Result<Option<Observation>> {
+        self.inner.lookup(c).await
+    }
+
+    async fn cancel(&self, c: &ToolContext) -> Result<()> {
+        if self.blocks(c) {
+            // Delivery of cancellation does not acknowledge physical stop.
+            return Ok(());
+        }
+        self.inner.cancel(c).await
+    }
+
+    async fn stop(&self, c: &ToolContext) -> Result<Progress> {
+        if self.blocks(c) {
+            self.entered.notify_one();
+            self.release.acquire().await.unwrap().forget();
+        }
+        self.inner.stop(c).await
+    }
+
+    async fn destroy(&self, c: &ToolContext) -> Result<Progress> {
+        self.inner.destroy(c).await
+    }
+}
+
+async fn poll_once<F: Future>(mut f: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(f.as_mut().poll(cx))).await
+}
+
 #[tokio::test]
-async fn cancellation_confirms_stop_while_execution_output_save_is_blocked() {
+async fn cancellation_enforces_stop_deadline_while_execution_output_save_is_blocked() {
     let _outcomes = test_outcomes::guard();
     let store = Arc::new(MemoryStore::default());
     let account = store
@@ -172,9 +238,7 @@ async fn cancellation_confirms_stop_while_execution_output_save_is_blocked() {
     data.write(&access, "input", None, b"source").await.unwrap();
     let base = data.snapshot(&access).await.unwrap();
     let backend = FakeExecutionBackend::default();
-    backend
-        .fail_cleanup
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    backend.fail_cleanup.store(true, Ordering::SeqCst);
     *backend.output.lock().unwrap() =
         Some(json!({"stdout": [], "stderr": [], "exit": 0, "files": {"out": b"result".to_vec()}}));
     let ledger = MemoryExecutionLedger::default();
@@ -190,7 +254,12 @@ async fn cancellation_confirms_stop_while_execution_output_save_is_blocked() {
         },
         access.clone(),
         ledger.clone(),
-        backend,
+        BlockedStop {
+            inner: backend,
+            operation: Mutex::new(None),
+            entered: Notify::new(),
+            release: Semaphore::new(0),
+        },
         (FakePolicy::default(), clock.clone()),
         ExecutionToolConfig {
             executables: [("fake".into(), ArgumentPolicy::Any)].into_iter().collect(),
@@ -226,14 +295,41 @@ async fn cancellation_confirms_stop_while_execution_output_save_is_blocked() {
         finalizer: Arc::new(DecisionFinalizer),
     };
     let tool = &runtime.tools[0];
+    // A second execution still owns its resources when cancellation starts.
+    // The first execution's Artifact save cannot release or block its stop.
+    let mut second_request = request.clone();
+    second_request.key = "still-acquired".into();
+    let mut second_input = input.clone();
+    second_input["program"]["Process"]["args"] = json!(["keep-ready"]);
+    second_request.input = second_input.clone();
+    assert!(matches!(
+        runtime
+            .dispatch(
+                &claim,
+                second_request,
+                &descriptor.permission,
+                |context| async move { tool.invoke(&context, second_input).await },
+                |_| async { panic!("new operation must invoke before lookup") },
+            )
+            .await
+            .unwrap(),
+        ExternalResult::Accepted { .. }
+    ));
+    let second = store
+        .operation(&run, "still-acquired")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let first_input = input.clone();
     let lookup_input = input.clone();
     assert_eq!(
         runtime
             .dispatch(
                 &claim,
-                request,
+                request.clone(),
                 &descriptor.permission,
-                |context| async move { tool.invoke(&context, input).await },
+                |context| async move { tool.invoke(&context, first_input).await },
                 |context| async move { tool.lookup(&context, lookup_input).await },
             )
             .await
@@ -244,10 +340,10 @@ async fn cancellation_confirms_stop_while_execution_output_save_is_blocked() {
     let physical = ledger.get(&run, &op.id).await.unwrap();
     assert!(physical.resources[&Resource::Cpu].released);
     assert!(!physical.resources[&Resource::Disk].released);
-    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 1);
+    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 2);
     assert_eq!(
         store.account(&account).await.unwrap().reserved,
-        descriptor.reserve
+        Amount::new(0, 200)
     );
 
     let mut reconcile = std::pin::pin!(runtime.reconcile(&claim));
@@ -259,32 +355,69 @@ async fn cancellation_confirms_stop_while_execution_output_save_is_blocked() {
     assert!(ledger.get(&run, &op.id).await.unwrap().reclaimed());
     clock.set(1);
     let mut stop = std::pin::pin!(runtime.cancel(&claim, "requested"));
-    tokio::select! {
-        () = entered.notified() => {}
-        _ = &mut stop => panic!("cancellation returned before the output save was released"),
-    }
-    let stopped = store.get(&run).await.unwrap();
-    assert_eq!(stopped.stop, Progress::Confirmed);
-    assert!(clock.now() < 4);
+    assert!(poll_once(stop.as_mut()).await.is_pending());
+    let mut entered_stop = std::pin::pin!(tool.backend.entered.notified());
+    assert_eq!(poll_once(entered_stop.as_mut()).await, Poll::Ready(()));
+    let cancelled = store.get(&run).await.unwrap();
     assert_eq!(
-        stopped.state,
+        cancelled.state,
         RunState::Terminal(Terminal::Cancelled("requested".into()))
-    );
-    assert_eq!(
-        store.account(&account).await.unwrap().reserved,
-        Amount::new(0, 100)
     );
     assert_eq!(
         store.check(&claim, 2, true).await.unwrap_err(),
         Error::Closed
     );
-    assert_eq!(data.snapshot(&access).await.unwrap(), base);
+    clock.set(3);
+    assert!(poll_once(stop.as_mut()).await.is_pending());
     clock.set(4);
-    // Both reconciliation attempts can now publish the collected Artifact.
-    release.add_permits(2);
-    let (reconciled, cancelled) = tokio::join!(&mut reconcile, &mut stop);
+    // The timer wins even though neither the stop nor the save has been released.
+    let Poll::Ready(result) = poll_once(stop.as_mut()).await else {
+        panic!("cancellation remained blocked at the stop deadline");
+    };
+    assert_eq!(result.unwrap_err(), Error::UsageUnknown);
+    let at_deadline = store.get(&run).await.unwrap();
+    assert_eq!(at_deadline.state, cancelled.state);
+    assert_ne!(at_deadline.stop, Progress::Confirmed);
+    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 2);
+    assert_eq!(
+        store.account(&account).await.unwrap().reserved,
+        Amount::new(0, 200)
+    );
+    let physical = ledger.get(&run, &second.id).await.unwrap();
+    assert!(!physical.resources[&Resource::Cpu].released);
+    assert!(!physical.resources[&Resource::Disk].released);
+    assert_eq!(data.snapshot(&access).await.unwrap(), base);
+
+    request.key = "forbidden-after-cancel".into();
+    assert_eq!(
+        runtime
+            .dispatch(
+                &claim,
+                request,
+                &descriptor.permission,
+                |_| async { panic!("terminal Run must not start new work") },
+                |_| async { panic!("terminal Run has no existing operation to recover") },
+            )
+            .await,
+        Err(Error::Closed)
+    );
+
+    // Confirm the retry while the Artifact save is still blocked. Settlement
+    // can resume afterward without changing the terminal outcome.
+    *tool.backend.operation.lock().unwrap() = None;
+    let mut retry = std::pin::pin!(runtime.cancel(&claim, "requested"));
+    assert!(poll_once(retry.as_mut()).await.is_pending());
+    let stopped = store.get(&run).await.unwrap();
+    assert_eq!(stopped.stop, Progress::Confirmed);
+    assert_eq!(stopped.state, cancelled.state);
+    assert_eq!(
+        store.account(&account).await.unwrap().reserved,
+        Amount::new(0, 200)
+    );
+    release.add_permits(3);
+    let (reconciled, retried) = tokio::join!(&mut reconcile, &mut retry);
     reconciled.unwrap();
-    cancelled.unwrap();
+    retried.unwrap();
     let current = store.get(&run).await.unwrap();
     assert_eq!(current.state, stopped.state);
     assert_eq!(current.settlement, Progress::Confirmed);

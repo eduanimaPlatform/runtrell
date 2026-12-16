@@ -628,6 +628,9 @@ impl<T: Tool, S: StandardToolStore> Tool for StoredOutputTool<T, S> {
             other => other,
         })
     }
+    async fn stop_revoked(&self, context: &ToolContext) -> Result<()> {
+        self.inner.stop_revoked(context).await
+    }
     async fn cancel(&self, context: &ToolContext, input: Value) -> Result<Progress> {
         self.inner.cancel(context, input).await
     }
