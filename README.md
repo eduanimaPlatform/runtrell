@@ -111,7 +111,9 @@ rescan the durable queue. The deployment owns worker startup, replica counts
 and enforced CPU and memory limits.
 
 See the [execution service design](docs/design/execution-service.md) for the
-wire contract, worker recovery and acceptance cases.
+wire contract and worker recovery, and the
+[deployment acceptance runbook](docs/operations/deployment-acceptance.md)
+for Kubernetes and PostgreSQL fault trials.
 
 ## Run erasure
 
