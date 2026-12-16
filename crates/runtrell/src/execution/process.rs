@@ -564,6 +564,18 @@ async fn supervise(mut command: Command, job: &Entry) -> (Option<Value>, Option<
     }
 }
 
+fn output_open_error(error: rustix::io::Errno) -> Error {
+    match error {
+        rustix::io::Errno::LOOP
+        | rustix::io::Errno::NOTDIR
+        | rustix::io::Errno::ACCESS
+        | rustix::io::Errno::PERM
+        | rustix::io::Errno::NXIO
+        | rustix::io::Errno::NODEV => Error::PermissionDenied,
+        _ => Error::Storage,
+    }
+}
+
 pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u8>>>> {
     use rustix::fs::{Mode, OFlags, open, openat};
     use std::{
@@ -575,7 +587,7 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|_| Error::PermissionDenied)?;
+    .map_err(output_open_error)?;
     let mut result = BTreeMap::new();
     let mut remaining = job.request.limits.output_bytes / 3;
     let paths: BTreeSet<_> = job
@@ -601,7 +613,7 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
                     absent = true;
                     break;
                 }
-                Err(_) => return Err(Error::PermissionDenied),
+                Err(error) => return Err(output_open_error(error)),
             }
         }
         let file = if absent {
@@ -615,11 +627,11 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
             ) {
                 Ok(fd) => Some(std::fs::File::from(fd)),
                 Err(rustix::io::Errno::NOENT) => None,
-                Err(_) => return Err(Error::PermissionDenied),
+                Err(error) => return Err(output_open_error(error)),
             }
         };
         if let Some(mut file) = file {
-            let metadata = file.metadata().map_err(io)?;
+            let metadata = file.metadata().map_err(|_| Error::Storage)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -638,7 +650,7 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
                 let mut unchanged = true;
                 let mut buffer = [0u8; 4096];
                 loop {
-                    let n = file.read(&mut buffer).map_err(io)?;
+                    let n = file.read(&mut buffer).map_err(|_| Error::Storage)?;
                     if n == 0 {
                         break;
                     }
@@ -651,7 +663,7 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
                 if unchanged && offset == original.len() {
                     continue;
                 }
-                file.rewind().map_err(io)?;
+                file.rewind().map_err(|_| Error::Storage)?;
             }
             remaining = remaining
                 .checked_sub(path.len().saturating_add(16))
@@ -662,7 +674,7 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
             let mut bytes = Vec::new();
             file.take(remaining as u64 + 1)
                 .read_to_end(&mut bytes)
-                .map_err(io)?;
+                .map_err(|_| Error::Storage)?;
             if bytes.len() > remaining {
                 return Err(Error::Invalid("OUTPUT_FILE_LIMIT".into()));
             }

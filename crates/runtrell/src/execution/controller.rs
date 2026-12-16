@@ -53,24 +53,46 @@ async fn save_observation<L: ExecutionLedger>(
         }
     }
 }
-pub(super) async fn poll_backend<L: ExecutionLedger, B: ExecutionBackend, C: Clock>(
-    ledger: &L,
-    backend: &B,
+pub(super) async fn authorized_lookup<A: std::future::Future<Output = Result<()>>>(
+    backend: &impl ExecutionBackend,
     c: &ToolContext,
-    clock: &C,
+    clock: &impl Clock,
+    deadline: u64,
     expected: &ExecutionRef,
+    authorize: impl Fn() -> A,
+) -> Result<Option<Observation>> {
+    authorize().await?;
+    let observation = bounded(clock, deadline, backend.lookup(c)).await;
+    authorize().await?;
+    let observation = observation?;
+    if let Some(o) = &observation {
+        check_execution(expected, &o.execution)?;
+    }
+    Ok(observation)
+}
+
+pub(super) async fn poll_backend<A: std::future::Future<Output = Result<()>>>(
+    ledger: &impl ExecutionLedger,
+    backend: &impl ExecutionBackend,
+    c: &ToolContext,
+    clock: &impl Clock,
+    expected: &ExecutionRef,
+    authorize: impl Fn() -> A,
 ) -> Result<Lookup> {
     let record = ledger.get(&c.claim.run, &c.operation).await?;
     if let Some(previous) = &record.observation {
         check_execution(expected, &previous.execution)?;
     }
     if record.cancel_requested {
+        authorize().await?;
         let deadline = clock.now().saturating_add(record.request.limits.stop_ms);
         bounded(clock, deadline, backend.cancel(c)).await?;
         bounded(clock, deadline, backend.stop(c)).await?;
     }
     let cleanup_deadline = clock.now().saturating_add(record.request.limits.cleanup_ms);
-    let Some(o) = bounded(clock, cleanup_deadline, backend.lookup(c)).await? else {
+    let Some(o) =
+        authorized_lookup(backend, c, clock, cleanup_deadline, expected, &authorize).await?
+    else {
         return Ok(Lookup::Unknown);
     };
     let observed = save_observation(ledger, expected, o.clone()).await?;
@@ -82,8 +104,9 @@ pub(super) async fn poll_backend<L: ExecutionLedger, B: ExecutionBackend, C: Clo
         ExecutionState::Stopped | ExecutionState::Reclaiming | ExecutionState::Destroyed
     ) && needs_cleanup
     {
+        authorize().await?;
         bounded(clock, cleanup_deadline, backend.destroy(c)).await?;
-        let o = bounded(clock, cleanup_deadline, backend.lookup(c))
+        let o = authorized_lookup(backend, c, clock, cleanup_deadline, expected, &authorize)
             .await?
             .ok_or(Error::UsageUnknown)?;
         save_observation(ledger, expected, o).await?
@@ -93,6 +116,7 @@ pub(super) async fn poll_backend<L: ExecutionLedger, B: ExecutionBackend, C: Clo
     if !record.reclaimed() {
         return Ok(Lookup::Pending);
     }
+    authorize().await?;
     let o = record.observation.ok_or(Error::UsageUnknown)?;
     let usage = Usage::measured(0, 0, o.cost_micro_usd.ok_or(Error::UsageUnknown)?);
     Ok(Lookup::Found(if let Some(code) = o.failure {
@@ -147,6 +171,10 @@ impl<
         dispatch.timeout = None;
         let invoke_request = request.clone();
         let runtime_version = dispatch.target.as_str();
+        let authorize = || async {
+            let run = self.store.check(c, self.clock.now(), false).await?;
+            self.policy.authorize(&run, runtime_version, "execute")
+        };
         let result = self
             .dispatch(
                 c,
@@ -202,7 +230,22 @@ impl<
                     } else {
                         backend.start(&ctx, &execution).await?;
                     }
-                    match poll_backend(ledger, backend, &ctx, &self.clock, &expected).await? {
+                    let polled =
+                        poll_backend(ledger, backend, &ctx, &self.clock, &expected, authorize)
+                            .await;
+                    if polled == Err(Error::PermissionDenied) {
+                        stop_revoked(
+                            &*self.store,
+                            &self.policy,
+                            &self.clock,
+                            ledger,
+                            backend,
+                            &ctx,
+                            (runtime_version, runtime_version),
+                        )
+                        .await?;
+                    }
+                    match polled? {
                         Lookup::Found(result) => Ok(result),
                         _ => Ok(ExternalResult::Accepted {
                             external_id: execution.id,
@@ -210,48 +253,33 @@ impl<
                     }
                 },
                 |ctx| async move {
-                    // Discover the original acquisition; never acquire a replacement during recovery.
+                    // Discover the original acquisition without acquiring a replacement.
                     let expected = bound_execution(&ctx, runtime_version);
                     match self.store.check(c, self.clock.now(), true).await {
                         Err(_) => request_cancel(ledger, &ctx).await?,
                         Ok(_) => {
                             let row = ledger.get(&c.run, &ctx.operation).await?;
                             if !row.cancel_requested
-                                && let Some(o) = bounded(
+                                && let Some(o) = authorized_lookup(
+                                    backend,
+                                    &ctx,
                                     &self.clock,
                                     self.clock
                                         .now()
                                         .saturating_add(row.request.limits.cleanup_ms),
-                                    backend.lookup(&ctx),
+                                    &expected,
+                                    authorize,
                                 )
                                 .await?
+                                && o.state == ExecutionState::Ready
                             {
-                                check_execution(&expected, &o.execution)?;
-                                let run = self.store.check(c, self.clock.now(), true).await?;
-                                if let Err(error) =
-                                    self.policy.authorize(&run, runtime_version, "execute")
-                                {
-                                    if error == Error::PermissionDenied {
-                                        stop_revoked(
-                                            &*self.store,
-                                            &self.policy,
-                                            &self.clock,
-                                            ledger,
-                                            backend,
-                                            &ctx,
-                                            (runtime_version, runtime_version),
-                                        )
-                                        .await?;
-                                    }
-                                    return Err(error);
-                                }
-                                if o.state == ExecutionState::Ready {
-                                    backend.start(&ctx, &o.execution).await?;
-                                }
+                                self.store.check(c, self.clock.now(), true).await?;
+                                authorize().await?;
+                                backend.start(&ctx, &o.execution).await?;
                             }
                         }
                     }
-                    poll_backend(ledger, backend, &ctx, &self.clock, &expected).await
+                    poll_backend(ledger, backend, &ctx, &self.clock, &expected, authorize).await
                 },
             )
             .await;
@@ -365,13 +393,30 @@ impl<
                 .unwrap_or(Progress::Unknown)
         };
         let expected = bound_execution(&ctx, &op.request.target);
-        let result = poll_backend(ledger, backend, &ctx, &self.clock, &expected)
-            .await
-            .unwrap_or(Lookup::Unknown);
-        if let Lookup::Found(result) = result {
-            self.store
-                .record(c, &op.id, result, self.clock.now())
+        let authorize = || async {
+            let run = self.store.check(c, self.clock.now(), false).await?;
+            self.policy.authorize(&run, &op.request.target, "cancel")?;
+            self.policy.authorize(&run, &op.request.target, "execute")
+        };
+        match poll_backend(ledger, backend, &ctx, &self.clock, &expected, authorize).await {
+            Ok(Lookup::Found(result)) => {
+                self.store
+                    .record(c, &op.id, result, self.clock.now())
+                    .await?;
+            }
+            Err(Error::PermissionDenied) => {
+                stop_revoked(
+                    &*self.store,
+                    &self.policy,
+                    &self.clock,
+                    ledger,
+                    backend,
+                    &ctx,
+                    (&op.request.target, &op.request.target),
+                )
                 .await?;
+            }
+            _ => {}
         }
         let rows = ledger.pending().await?;
         let mut other_io = false;
@@ -435,6 +480,13 @@ pub(super) async fn stop_revoked(
     }
     if let Some(previous) = &record.observation {
         check_execution(&execution, &previous.execution)?;
+        if record.cancel_requested
+            && [Resource::Cpu, Resource::Pid]
+                .iter()
+                .all(|resource| record.resources[resource].released)
+        {
+            return Ok(());
+        }
     }
     let ctx = ToolContext {
         managed_send: None,

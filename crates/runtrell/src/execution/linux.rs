@@ -616,29 +616,48 @@ impl LinuxBackend {
         if !Self::needs_recovered_output(r) {
             return Ok(());
         }
-        if !r.preparing
-            && r.scratch_mount_id.is_some()
-            && self.scratch_identity(id)? == r.scratch_mount_id
-        {
+        let mount = self.scratch_identity(id)?;
+        if mount != r.scratch_mount_id {
+            return Err(Error::Conflict);
+        }
+        let files = if mount.is_some() && !r.preparing {
             let job = Entry {
                 request: r.request.clone(),
                 observation: r.observation.clone(),
                 scratch: self.dir(id).join("scratch"),
                 cancel: tokio::sync::watch::channel(false).0,
             };
-            if let Ok(files) = collect_files(&job) {
+            collect_files(&job)
+        } else {
+            Err(Error::Invalid("NO_RECOVERABLE_SCRATCH".into()))
+        };
+        self.record_recovered_output(id, r, files)
+    }
+    fn record_recovered_output(
+        &self,
+        id: &str,
+        r: &mut Record,
+        files: Result<BTreeMap<String, Option<Vec<u8>>>>,
+    ) -> Result<()> {
+        match files {
+            Ok(files) => {
                 let value = json!({"stdout":[],"stderr":[],"exit":null,"files":files});
                 if serde_json::to_vec(&value)
-                    .is_ok_and(|b| b.len() <= r.request.limits.output_bytes)
+                    .map_err(|_| Error::Storage)?
+                    .len()
+                    <= r.request.limits.output_bytes
                 {
                     r.observation.result = Some(value);
+                } else {
+                    r.observation.failure = Some("RECOVERED_OUTPUT_LOST: OUTPUT_LIMIT".into());
                 }
             }
+            Err(error @ (Error::PermissionDenied | Error::Invalid(_))) => {
+                r.observation.failure = Some(format!("RECOVERED_OUTPUT_LOST: {error}"));
+            }
+            Err(error) => return Err(error),
         }
-        if r.observation.result.is_some() {
-            self.save(id, r)?;
-        }
-        Ok(())
+        self.save(id, r)
     }
     async fn run(
         self,
@@ -1023,7 +1042,12 @@ impl ExecutionBackend for LinuxBackend {
             let lock = backend.lock(&id)?;
             let mut record = backend.load(&id)?;
             if let Some(_lock) = lock {
-                backend.collect_recovered_output(&id, &mut record)?;
+                match backend.collect_recovered_output(&id, &mut record) {
+                    Err(Error::Storage | Error::TransientStorage) => {
+                        record.observation.state = ExecutionState::Collecting;
+                    }
+                    result => result?,
+                }
             } else if Self::needs_recovered_output(&record) {
                 // Physical stop is known, but this lookup could not collect output.
                 // Expose the stop evidence without making scratch eligible for deletion.
@@ -1115,7 +1139,10 @@ impl ExecutionBackend for LinuxBackend {
                 return Ok(Progress::Unknown);
             }
             if r.observation.state == ExecutionState::Stopped {
-                backend.collect_recovered_output(&id, &mut r)?;
+                match backend.collect_recovered_output(&id, &mut r) {
+                    Err(Error::Storage | Error::TransientStorage) => return Ok(Progress::Pending),
+                    result => result?,
+                }
                 r.observation.state = ExecutionState::Reclaiming;
                 backend.save(&id, &r)?;
             }
@@ -1302,6 +1329,57 @@ mod tests {
         b.save(&id, &row).unwrap();
         row
     }
+    #[test]
+    fn recovered_output_storage_failure_blocks_reclamation_and_allows_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let groups = tempfile::tempdir().unwrap();
+        let b = fixture(root.path(), groups.path());
+        let c = crash_context();
+        let id = LinuxBackend::id(&c);
+        let mut row = ready_record(&b, &c);
+        row.observation.state = ExecutionState::Stopped;
+        row.observation.failure = Some("RECOVERED_STOP_RESULT_UNKNOWN".into());
+        b.save(&id, &row).unwrap();
+
+        // The shared collector reports a failed dup (including EMFILE) as Storage.
+        assert_eq!(
+            b.record_recovered_output(&id, &mut row, Err(Error::Storage)),
+            Err(Error::Storage)
+        );
+        assert_eq!(b.load(&id).unwrap().observation, row.observation);
+        assert!(LinuxBackend::needs_recovered_output(&row));
+
+        let files = BTreeMap::from([("result".into(), Some(vec![42]))]);
+        b.record_recovered_output(&id, &mut row, Ok(files)).unwrap();
+        let output = b.load(&id).unwrap().observation.result.unwrap();
+        assert_eq!(output["files"]["result"], json!([42]));
+    }
+
+    #[tokio::test]
+    async fn destroy_records_permanently_unavailable_recovered_output() {
+        let root = tempfile::tempdir().unwrap();
+        let groups = tempfile::tempdir().unwrap();
+        let b = fixture(root.path(), groups.path());
+        let c = crash_context();
+        let id = LinuxBackend::id(&c);
+        let mut row = ready_record(&b, &c);
+        row.preparing = true;
+        row.observation.state = ExecutionState::Stopped;
+        row.observation.failure = Some("RECOVERED_STOP_RESULT_UNKNOWN".into());
+        b.save(&id, &row).unwrap();
+        let scratch = b.dir(&id).join("scratch");
+        fs::create_dir(&scratch).unwrap();
+
+        assert_eq!(b.destroy(&c).await.unwrap(), Progress::Confirmed);
+        assert!(!scratch.exists());
+        let observation = b.load(&id).unwrap().observation;
+        assert_eq!(observation.state, ExecutionState::Destroyed);
+        assert_eq!(
+            observation.failure.as_deref(),
+            Some("RECOVERED_OUTPUT_LOST: invalid input: NO_RECOVERABLE_SCRATCH")
+        );
+    }
+
     #[tokio::test]
     async fn destroy_receipt_survives_inherited_operation_lock() {
         let root = tempfile::tempdir().unwrap();

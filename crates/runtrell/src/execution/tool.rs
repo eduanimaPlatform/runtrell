@@ -2,7 +2,7 @@
 //! Model-callable execution. Compilation, catalog selection and Policy are separate gates.
 use super::*;
 use crate::data::{Access, ArtifactSpec, DataClass, StandardToolStore};
-use controller::{bound_execution, bounded, check_execution, poll_backend};
+use controller::{authorized_lookup, bound_execution, bounded, check_execution, poll_backend};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -139,6 +139,24 @@ impl<
         let run = self.control.check(&c.claim, self.clock.now(), true).await?;
         self.policy.authorize(&run, "execute", "execute")
     }
+    async fn authorize_recovery(&self, c: &ToolContext) -> Result<()> {
+        if c.claim.run != self.access.actor().owner
+            || self.access.actor() != self.access.namespace()
+            || c.account_binding != self.descriptor().account
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let run = self
+            .control
+            .check(&c.claim, self.clock.now(), false)
+            .await?;
+        let result = self.policy.authorize(&run, "execute", "execute");
+        if result == Err(Error::PermissionDenied) {
+            // Keep the denial visible to dispatch even if physical stop must be retried.
+            let _ = self.stop_revoked(c).await;
+        }
+        result
+    }
     async fn request(&self, input: Value) -> Result<ExecutionRequest> {
         let input: ExecutionInput =
             serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -238,7 +256,15 @@ impl<
     }
     async fn finish(&self, c: &ToolContext) -> Result<Lookup> {
         let expected = bound_execution(c, &self.backend.capabilities().runtime_version);
-        let result = poll_backend(&self.ledger, &self.backend, c, &self.clock, &expected).await?;
+        let result = poll_backend(
+            &self.ledger,
+            &self.backend,
+            c,
+            &self.clock,
+            &expected,
+            || self.authorize_recovery(c),
+        )
+        .await?;
         let Lookup::Found(result) = result else {
             return Ok(result);
         };
@@ -252,6 +278,7 @@ impl<
         if bytes.len() > 100_663_296 {
             return Err(Error::Invalid("OUTPUT_LIMIT".into()));
         }
+        self.authorize_recovery(c).await?;
         let staged = self
             .workspace
             .stage_named(
@@ -265,6 +292,7 @@ impl<
                 self.clock.now(),
             )
             .await?;
+        self.authorize_recovery(c).await?;
         let artifact = self
             .workspace
             .save(&self.access, staged, self.clock.now())
@@ -286,8 +314,9 @@ impl<
                         .all(|path| record.request.output_paths.contains(path))
             });
         let saved = if failure.is_none() && manifest_valid {
-            match self.check(c).await {
-                Ok(()) => merge_process_copy(&self.workspace, &self.access, &record).await,
+            self.authorize_recovery(c).await?;
+            match self.control.check(&c.claim, self.clock.now(), true).await {
+                Ok(_) => merge_process_copy(&self.workspace, &self.access, &record).await,
                 Err(error) => Err(error),
             }
         } else {
@@ -313,6 +342,7 @@ impl<
                 output["save_error"] = json!(error.to_string());
             }
         }
+        self.authorize_recovery(c).await?;
         Ok(Lookup::Found(ExternalResult::Applied {
             physical_evidence: None,
             output,
@@ -471,36 +501,29 @@ impl<
         })
     }
     async fn lookup(&self, c: &ToolContext, _: Value) -> Result<Lookup> {
-        self.control
-            .check(&c.claim, self.clock.now(), false)
-            .await?;
-        let authorization = self.check(c).await;
-        if authorization == Err(Error::PermissionDenied) {
-            self.stop_revoked(c).await?;
-            return Err(Error::PermissionDenied);
-        }
+        self.authorize_recovery(c).await?;
         // No replacement acquisition or replay of a Ready environment on recovery.
         let record = self.ledger.get(&c.claim.run, &c.operation).await?;
-        if let Some(o) = bounded(
+        let expected = bound_execution(c, &self.backend.capabilities().runtime_version);
+        let observation = authorized_lookup(
+            &self.backend,
+            c,
             &self.clock,
             self.clock
                 .now()
                 .saturating_add(record.request.limits.cleanup_ms),
-            self.backend.lookup(c),
+            &expected,
+            || self.authorize_recovery(c),
         )
-        .await?
+        .await?;
+        if observation.is_some_and(|o| o.state == ExecutionState::Ready)
+            || self
+                .control
+                .check(&c.claim, self.clock.now(), true)
+                .await
+                .is_err()
         {
-            let expected = bound_execution(c, &self.backend.capabilities().runtime_version);
-            check_execution(&expected, &o.execution)?;
-            let current = self.check(c).await;
-            if current == Err(Error::PermissionDenied) {
-                self.stop_revoked(c).await?;
-                return Err(Error::PermissionDenied);
-            }
-            if o.state == ExecutionState::Ready || current.is_err() {
-                self.cancel(c, Value::Null).await?;
-            }
-        } else if authorization.is_err() {
+            self.authorize_recovery(c).await?;
             self.cancel(c, Value::Null).await?;
         }
         self.finish(c).await

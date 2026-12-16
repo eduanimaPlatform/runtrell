@@ -576,7 +576,11 @@ impl<
                 .await
                 .unwrap_or_else(Self::lookup_error);
             // Fence after lookup even when no result was found.
-            bx(|| self.store.check(c, self.clock.now(), false)).await?;
+            let run = bx(|| self.store.check(c, self.clock.now(), false)).await?;
+            if op.request.kind == OperationKind::Sandbox {
+                self.policy
+                    .authorize(&run, &op.request.target, permission)?;
+            }
             self.remember_lookup_failure(c, &op, &found).await?;
             let accepted_model = matches!(
                 op.request.kind,
@@ -615,6 +619,11 @@ impl<
             match (found, known) {
                 (Lookup::Found(result), _) if Self::can_adopt_lookup_result(&op, &result) => {
                     return self.persist_result(c, &op, result).await;
+                }
+                (Lookup::Unavailable(LookupFailure::PermissionDenied), Some(_))
+                    if op.request.kind == OperationKind::Sandbox =>
+                {
+                    return Err(Error::UsageUnknown);
                 }
                 (_, Some(result)) => {
                     if op.result.as_ref() == Some(result) {
