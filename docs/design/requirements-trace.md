@@ -1,207 +1,197 @@
 # Requirements trace
 
-Baseline: Runtrell `v0.13.0-rc.6` (`ec20c3d`).
+Baseline: Runtrell `v0.13.0-rc.17` (`baf49c9`).
 
-Source criteria are in the [requirements catalog](../requirements/catalog.json) and
-[execution-service contract](execution-service.md#acceptance-tests). Verified refers
-to the named local contract or fixture boundary. Designed includes partial implementation
-and lists the remaining acceptance condition. Linux status refers to privileged test
-execution on this baseline. Consumer-side requires evidence from the adopting system.
+The [requirements catalog](../requirements/catalog.json) and
+[execution-service contract](execution-service.md#acceptance-tests) define the
+acceptance criteria. Evidence refers to source at the release tag.
+
+- **done** — A named test, CI check or commit covers the requirement at its stated boundary.
+- **open** — A specific acceptance test, combined scenario or result is missing.
+- **environment-bound** — Acceptance requires privileged Linux, macOS, a live provider or a target deployment.
+
+The table records source evidence. Execution results for this tag were not
+collected for this review. Consumer-side rows require evidence from the
+adopting system. The release also requires a complete result set for the 31
+agent evaluations, including failure classifications and zero inconclusive or
+incomplete evaluations. That result set is open and sits outside the catalog,
+execution-service and protocol row counts.
 
 Regenerate with `cargo run -p xtask -- trace`.
 
-## Verified
+## Done
 
-| ID | Scope | Evidence at rc.6 and remaining acceptance |
-|---|---|---|
-| A01 | core | `support_decision` and `alternate_host` in [public host examples](../../crates/runtrell-testkit/examples), plus the [runtime integration suite](../../crates/runtrell-testkit/tests/runtime.rs). |
-| A04 | core | `hard_resource_requirements_are_rejected_before_acquisition` in [execution](../../crates/runtrell/tests/execution.rs) and [shared execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs). |
-| A12 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| A19 | core | `automatic_context_compaction_resumes_from_committed_summary` and `tool_schema_diagnostics_obey_tool_input_correction_limit` in [driver_loop](../../crates/runtrell-testkit/tests/driver_loop.rs). |
-| A21 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| A22 | optional | `hard_resource_requirements_are_rejected_before_acquisition` in [execution](../../crates/runtrell/tests/execution.rs) and [shared execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs). |
-| ARC-02 | core | `support_decision` and `alternate_host` in [public host examples](../../crates/runtrell-testkit/examples), plus the [runtime integration suite](../../crates/runtrell-testkit/tests/runtime.rs). |
-| ARC-03 | core | `support_decision` and `alternate_host` in [public host examples](../../crates/runtrell-testkit/examples), plus the [runtime integration suite](../../crates/runtrell-testkit/tests/runtime.rs). |
-| ARC-04 | core | `support_decision` and `alternate_host` in [public host examples](../../crates/runtrell-testkit/examples), plus the [runtime integration suite](../../crates/runtrell-testkit/tests/runtime.rs). |
-| ARC-05 | core | `support_decision` and `alternate_host` in [public host examples](../../crates/runtrell-testkit/examples), plus the [runtime integration suite](../../crates/runtrell-testkit/tests/runtime.rs). |
-| DATA-01 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| DATA-02 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| DATA-03 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| DATA-04 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| DATA-05 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| DATA-07 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| DATA-08 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| ES-01 | service | `atomic_claim_rollback_and_generation_handoff` and `one_worker_reaches_two_fake_model_calls_before_either_returns` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs). |
-| ES-03 | service | `durable_dual_transport_conformance`, `business_key_is_independent_of_service_receipts_and_embedded_admission` and `admitted_run_is_executed_and_visible_over_both_transports` in [conformance](../../crates/runtrell-service/tests/conformance.rs). |
-| ES-05 | service | `durable_dual_transport_conformance`, `business_key_is_independent_of_service_receipts_and_embedded_admission` and `admitted_run_is_executed_and_visible_over_both_transports` in [conformance](../../crates/runtrell-service/tests/conformance.rs). |
-| ES-08 | service | `durable_dual_transport_conformance`, `business_key_is_independent_of_service_receipts_and_embedded_admission` and `admitted_run_is_executed_and_visible_over_both_transports` in [conformance](../../crates/runtrell-service/tests/conformance.rs). |
-| F01 | core | `xtask hashes`, [snapshot provenance](../adoption/snapshot-files.json), and `opaque_model_continuation_survives_response_run_and_restore` in [host_contract](../../crates/runtrell-protocol/tests/host_contract.rs), plus inherited protocol tests and doctests. |
-| F02 | core | `xtask hashes`, [snapshot provenance](../adoption/snapshot-files.json), and `opaque_model_continuation_survives_response_run_and_restore` in [host_contract](../../crates/runtrell-protocol/tests/host_contract.rs), plus inherited protocol tests and doctests. |
-| F04 | core | `support_decision` and `alternate_host` in [public host examples](../../crates/runtrell-testkit/examples), plus the [runtime integration suite](../../crates/runtrell-testkit/tests/runtime.rs). |
-| F05 | core | `support_decision` and `alternate_host` in [public host examples](../../crates/runtrell-testkit/examples), plus the [runtime integration suite](../../crates/runtrell-testkit/tests/runtime.rs). |
-| FORK-01 | core | `xtask hashes`, [snapshot provenance](../adoption/snapshot-files.json), and `opaque_model_continuation_survives_response_run_and_restore` in [host_contract](../../crates/runtrell-protocol/tests/host_contract.rs), plus inherited protocol tests and doctests. |
-| FORK-02 | core | `xtask hashes`, [snapshot provenance](../adoption/snapshot-files.json), and `opaque_model_continuation_survives_response_run_and_restore` in [host_contract](../../crates/runtrell-protocol/tests/host_contract.rs), plus inherited protocol tests and doctests. |
-| FORK-03 | core | `xtask hashes`, [snapshot provenance](../adoption/snapshot-files.json), and `opaque_model_continuation_survives_response_run_and_restore` in [host_contract](../../crates/runtrell-protocol/tests/host_contract.rs), plus inherited protocol tests and doctests. |
-| FORK-04 | core | `xtask hashes`, [snapshot provenance](../adoption/snapshot-files.json), and `opaque_model_continuation_survives_response_run_and_restore` in [host_contract](../../crates/runtrell-protocol/tests/host_contract.rs), plus inherited protocol tests and doctests. |
-| FORK-05 | core | `xtask hashes`, [snapshot provenance](../adoption/snapshot-files.json), and `opaque_model_continuation_survives_response_run_and_restore` in [host_contract](../../crates/runtrell-protocol/tests/host_contract.rs), plus inherited protocol tests and doctests. |
-| FORK-06 | core | `xtask hashes`, [snapshot provenance](../adoption/snapshot-files.json), and `opaque_model_continuation_survives_response_run_and_restore` in [host_contract](../../crates/runtrell-protocol/tests/host_contract.rs), plus inherited protocol tests and doctests. |
-| FORK-07 | core | `xtask hashes`, [snapshot provenance](../adoption/snapshot-files.json), and `opaque_model_continuation_survives_response_run_and_restore` in [host_contract](../../crates/runtrell-protocol/tests/host_contract.rs), plus inherited protocol tests and doctests. |
-| FORK-08 | core | `xtask hashes`, [snapshot provenance](../adoption/snapshot-files.json), and `opaque_model_continuation_survives_response_run_and_restore` in [host_contract](../../crates/runtrell-protocol/tests/host_contract.rs), plus inherited protocol tests and doctests. |
-| FORK-09 | core | `xtask hashes`, [snapshot provenance](../adoption/snapshot-files.json), and `opaque_model_continuation_survives_response_run_and_restore` in [host_contract](../../crates/runtrell-protocol/tests/host_contract.rs), plus inherited protocol tests and doctests. |
-| RUN-01 | core | [Runtime and recovery suites](../../crates/runtrell-testkit/tests), including `u03_lost_tool_reply_recovers_original_operation_without_resend`. Service-specific extensions are tracked under ES. |
-| RUN-03 | core | [Runtime and recovery suites](../../crates/runtrell-testkit/tests), including `u03_lost_tool_reply_recovers_original_operation_without_resend`. Service-specific extensions are tracked under ES. |
-| RUN-04 | core | [Runtime and recovery suites](../../crates/runtrell-testkit/tests), including `u03_lost_tool_reply_recovers_original_operation_without_resend`. Service-specific extensions are tracked under ES. |
-| SBX-01 | core | `hard_resource_requirements_are_rejected_before_acquisition` in [execution](../../crates/runtrell/tests/execution.rs) and [shared execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs). |
-| SBX-08 | core | `hard_resource_requirements_are_rejected_before_acquisition` in [execution](../../crates/runtrell/tests/execution.rs) and [shared execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs). |
-| TOOL-01 | core | [Runtime and recovery suites](../../crates/runtrell-testkit/tests), including `u03_lost_tool_reply_recovers_original_operation_without_resend`. Service-specific extensions are tracked under ES. |
-| TOOL-03 | core | [Runtime and recovery suites](../../crates/runtrell-testkit/tests), including `u03_lost_tool_reply_recovers_original_operation_without_resend`. Service-specific extensions are tracked under ES. |
-| TOOL-06 | core | [Runtime and recovery suites](../../crates/runtrell-testkit/tests), including `u03_lost_tool_reply_recovers_original_operation_without_resend`. Service-specific extensions are tracked under ES. |
-| TOOL-07 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| TOOL-08 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| VAL-01 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| VAL-02 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| VAL-04 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| VAL-05 | core | `local_two_instances_cas_and_namespace_concurrency` and `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [storage tests](../../crates/runtrell/tests), plus `validation_rejects_old_evidence_and_forged_receipt` in [data](../../crates/runtrell/tests/data.rs). |
-| VAL-06 | core | `automatic_context_compaction_resumes_from_committed_summary` and `tool_schema_diagnostics_obey_tool_input_correction_limit` in [driver_loop](../../crates/runtrell-testkit/tests/driver_loop.rs). |
+| ID | Scope | Status | rc.17 evidence or remaining acceptance |
+| --- | --- | --- | --- |
+| A01 | core | done | CI locked workspace build, test and public examples `support_decision` and `alternate_host`. |
+| A02 | core | done | [`u01_structured_judgment_no_workspace_or_runner_and_insufficient_is_non_success`](../../crates/runtrell-testkit/tests/runtime.rs) and [`standard_file_tools_use_dispatch_no_vm_and_current_policy`](../../crates/runtrell-testkit/tests/data_tools.rs). |
+| A04 | core | done | [`hard_resource_requirements_are_rejected_before_acquisition`](../../crates/runtrell/tests/execution.rs). |
+| A06 | core | done | [`all_paid_paths_use_dispatch_and_cannot_reset_parent_budget_or_deadline`](../../crates/runtrell-testkit/tests/runtime.rs) and [`child_join_yields_single_run_permit_and_resumes_parent_with_shared_paid_budget`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| A08 | optional | done | [`a08_cancel_during_acquisition_and_late_environment_is_never_started`](../../crates/runtrell-testkit/tests/execution.rs) and [`a08_environment_created_after_cancellation_is_discovered_and_destroyed`](../../crates/runtrell-testkit/tests/execution.rs). |
+| A09 | core | done | [`u03_lost_tool_reply_recovers_original_operation_without_resend`](../../crates/runtrell-testkit/tests/runtime.rs) and [`outcome_matrix_postgres`](../../crates/runtrell-providers/tests/support/outcomes.rs). Consumer effect ownership is tracked in U03 and U04. |
+| A11 | core | done | [`truncated_http_body_after_compaction_holds_usage_without_dispatching_a_write`](../../crates/runtrell-providers/tests/http.rs) and [`automatic_context_compaction_resumes_from_committed_summary`](../../crates/runtrell-testkit/tests/driver_loop.rs). |
+| A12 | core | done | [`validation_rejects_old_evidence_and_forged_receipt`](../../crates/runtrell/tests/data.rs). |
+| A16 | core | done | [`changed_runtime_is_rejected_and_its_unused_environment_is_reclaimable`](../../crates/runtrell/tests/execution.rs), the `alternate_host` example and the [backend contract suite](../../crates/runtrell/tests/backend_contract.rs). |
+| A19 | core | done | [`compaction_cas_keeps_new_history_and_provenance`](../../crates/runtrell/tests/data.rs) and [`cancelled_unsent_compaction_releases_reservations_after_reopen`](../../crates/runtrell-postgres/tests/storage_contracts.rs). |
+| A20 | core | done | [`truncated_http_body_after_compaction_holds_usage_without_dispatching_a_write`](../../crates/runtrell-providers/tests/http.rs) and [`replay_proof_cannot_survive_worker_handoff_without_new_lookup`](../../crates/runtrell-testkit/tests/fences.rs). |
+| A21 | core | done | [`local_two_instances_cas_and_namespace_concurrency`](../../crates/runtrell/tests/data.rs) and [`save_conflict_preserves_newer_workspace_and_artifact`](../../crates/runtrell-testkit/tests/standard_tools.rs). |
+| A22 | optional | done | [`a22_stale_workspace_copy_and_other_run_are_rejected`](../../crates/runtrell-testkit/tests/execution.rs) and [`save_conflict_preserves_newer_workspace_and_artifact`](../../crates/runtrell-testkit/tests/standard_tools.rs). |
+| A23 | core | done | [`sql_failure_at_start_checkpoint_cancel_and_finalize_is_not_success`](../../crates/runtrell-postgres/tests/postgres.rs) and [`atomic_claim_rollback_and_generation_handoff`](../../crates/runtrell-postgres/tests/service_queue.rs). Deployed publication is tracked in ES-06. |
+| A25 | optional | done | [`u07_triggers_new_runs_input_order_and_session_cas`](../../crates/runtrell-testkit/tests/runtime.rs) and [`session_order_waits_before_any_business_io`](../../crates/runtrell-testkit/tests/fences.rs). |
+| ARC-01 | core | done | The `alternate_host` example composes the public contracts. [`external_workspace_and_derived_bodies_round_trip_through_postgres_metadata`](../../crates/runtrell-postgres/tests/external_body.rs) covers independent body storage. |
+| ARC-02 | core | done | The `alternate_host` and `support_decision` public library examples run in CI. |
+| ARC-03 | core | done | The `alternate_host` example supplies host components. [`standard_file_tools_use_dispatch_no_vm_and_current_policy`](../../crates/runtrell-testkit/tests/data_tools.rs) covers dispatch through the common runtime. |
+| ARC-04 | core | done | CI locked workspace build, tests and public examples use public sources and local fixtures. |
+| ARC-05 | core | done | The `alternate_host` example uses public types. [`opaque_model_continuation_survives_response_run_and_restore`](../../crates/runtrell-protocol/tests/host_contract.rs) covers provider-state opacity. |
+| ARC-06 | core | done | [`business_key_is_independent_of_service_receipts_and_embedded_admission`](../../crates/runtrell-service/tests/conformance.rs) and [`external_workspace_and_derived_bodies_round_trip_through_postgres_metadata`](../../crates/runtrell-postgres/tests/external_body.rs) and the [backend contract suite](../../crates/runtrell/tests/backend_contract.rs). Deployment handoff and wake are tracked in ES-02 and ES-10. |
+| ARC-07 | core | done | [`hard_resource_requirements_are_rejected_before_acquisition`](../../crates/runtrell/tests/execution.rs) and [`changed_runtime_is_rejected_and_its_unused_environment_is_reclaimable`](../../crates/runtrell/tests/execution.rs). |
+| DATA-01 | core | done | [`u05_context_budget_permission_and_tenant_are_separate`](../../crates/runtrell-testkit/tests/runtime.rs) and [`local_two_instances_cas_and_namespace_concurrency`](../../crates/runtrell/tests/data.rs). |
+| DATA-02 | core | done | [`standard_file_tools_use_dispatch_no_vm_and_current_policy`](../../crates/runtrell-testkit/tests/data_tools.rs) and [`external_workspace_body_is_verified_and_not_serialized`](../../crates/runtrell/tests/external_workspace.rs). |
+| DATA-03 | core | done | [`successful_finalization_is_staged_fenced_and_validated`](../../crates/runtrell-postgres/tests/transaction.rs) and [`sql_failure_at_start_checkpoint_cancel_and_finalize_is_not_success`](../../crates/runtrell-postgres/tests/postgres.rs). |
+| DATA-04 | core | done | [`artifact_basis_config_version_and_validator_are_bound`](../../crates/runtrell/tests/data.rs) and [`save_conflict_preserves_newer_workspace_and_artifact`](../../crates/runtrell-testkit/tests/standard_tools.rs). |
+| DATA-05 | core | done | [`external_output_is_bounded_stable_and_artifact_is_immutable`](../../crates/runtrell/tests/data.rs), [`pagination_search_limits_and_retention`](../../crates/runtrell/tests/data.rs), and [`pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifact_versions`](../../crates/runtrell-providers/tests/support/documents.rs). Commit `063b71c` covers external bodies in search. |
+| DATA-07 | core | done | [`random_artifact_stage_preserves_explicit_write_sharing_contract`](../../crates/runtrell/tests/backend_contract.rs) and [`spawn_child_refences_after_policy_and_requires_current_authorization`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| DATA-08 | core | done | [`workspace_copy_is_fixed_and_collected_files_merge_with_same_base`](../../crates/runtrell-testkit/tests/execution.rs), [`a22_stale_workspace_copy_and_other_run_are_rejected`](../../crates/runtrell-testkit/tests/execution.rs), and [`execution_rejects_undeclared_outputs_without_overwriting_workspace`](../../crates/runtrell-testkit/tests/standard_tools.rs). |
+| ES-01 | service | done | [`atomic_claim_rollback_and_generation_handoff`](../../crates/runtrell-postgres/tests/service_queue.rs) and [`one_worker_reaches_two_fake_model_calls_before_either_returns`](../../crates/runtrell-postgres/tests/service_queue.rs). |
+| ES-03 | service | done | [`durable_dual_transport_conformance`](../../crates/runtrell-service/tests/conformance.rs) and [`business_key_is_independent_of_service_receipts_and_embedded_admission`](../../crates/runtrell-service/tests/conformance.rs). |
+| ES-05 | service | done | [`durable_dual_transport_conformance`](../../crates/runtrell-service/tests/conformance.rs) covers full-queue rejection and recovery across HTTP and gRPC. |
+| ES-08 | service | done | [`durable_dual_transport_conformance`](../../crates/runtrell-service/tests/conformance.rs) and [`admitted_run_is_executed_and_visible_over_both_transports`](../../crates/runtrell-service/tests/conformance.rs) and [`storage_failure_status_and_retry_hint_follow_error_class`](../../crates/runtrell-service/src/transport.rs). |
+| F01 | core | done | The [snapshot inventory](../../docs/adoption/snapshot-files.json), [test map](../../docs/adoption/test-map.md) and CI `xtask hashes` step trace source paths and provenance. |
+| F02 | core | done | CI locked workspace build and test resolve the adopted components from workspace paths. |
+| F04 | core | done | CI builds and runs the `alternate_host` and `support_decision` examples with public fixtures. |
+| F05 | core | done | The `alternate_host` example demonstrates host composition. [`validator_tool_and_output_wrapper_use_common_dispatch`](../../crates/runtrell-testkit/tests/data_tools.rs) covers shared dispatch. |
+| FORK-01 | core | done | The [adoption manifest](../../docs/adoption/adoption-manifest.md) and [test map](../../docs/adoption/test-map.md) record the source and fixtures checked through CI `xtask hashes`. |
+| FORK-02 | core | done | The upstream independence policy is recorded in [Origin and licenses](../../README.md#origin-and-licenses). CI `xtask hashes` binds verification to the pinned snapshot. |
+| FORK-03 | core | done | Commit `063b71c` changes local Workspace and phase contracts. [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs) checks schema compatibility at the local boundary. |
+| FORK-04 | core | done | CI locked workspace build and test cover local dependency resolution. See the [workspace manifest](../../Cargo.toml). |
+| FORK-05 | core | done | CI pins the toolchain and OCI base separately from workspace packages. The [dependency inventory](../../docs/adoption/dependency-licenses.md) records separate dependencies. |
+| FORK-06 | core | done | CI `xtask hashes` checks source headers, pinned paths and license text against the [snapshot inventory](../../docs/adoption/snapshot-files.json). |
+| FORK-07 | core | done | CI runs workspace unit, integration and doctests. The [test map](../../docs/adoption/test-map.md) records inherited and adapted coverage. |
+| FORK-08 | core | done | Commit `baf49c9` pins the release and [compatibility manifest](../../docs/adoption/consumer-compatibility.json). CI checks package inventory and consumer pins. |
+| FORK-09 | core | done | The [upstream independence policy](../../README.md#origin-and-licenses) assigns maintenance to the project. Commit `8e84498` records an independent runtime fix. |
+| PAR-01 | core | done | [`one_worker_reaches_two_fake_model_calls_before_either_returns`](../../crates/runtrell-postgres/tests/service_queue.rs) and [`model_tool_compaction_and_recovery_on_small_stack`](../../crates/runtrell-testkit/tests/driver_stack.rs). |
+| PAR-02 | core | done | [`model_and_tool_capacity_above_eight_is_enforced`](../../crates/runtrell-postgres/tests/capacity_settings.rs) and [`capacity_wait_is_eligible_only_when_matching_permits_are_free`](../../crates/runtrell-postgres/tests/service_queue.rs). |
+| PAR-03 | core | done | [`queue_backpressure_timeout_round_robin_and_priority_are_bounded`](../../crates/runtrell-testkit/tests/runtime.rs) and [`existing_queue_scopes_apply_lower_limits_and_drain_entries`](../../crates/runtrell-postgres/tests/capacity_settings.rs). |
+| PAR-04 | core | done | [`unrelated_budget_and_capacity_progress_while_other_rows_are_locked`](../../crates/runtrell-postgres/tests/postgres.rs) and [`concurrent_queue_workers_take_each_entry_once_and_skip_locked_entry`](../../crates/runtrell-postgres/tests/postgres.rs). |
+| PAR-06 | core | done | [`repeated_overload_http_stops_after_three_attempts_with_all_unknowns_held`](../../crates/runtrell-providers/tests/http.rs), [`retry_after_beyond_total_elapsed_never_sends_again`](../../crates/runtrell-testkit/tests/retry.rs), and [`late_retry_is_bounded_by_original_total_elapsed_deadline`](../../crates/runtrell-testkit/tests/retry.rs). |
+| REC-01 | core | done | [`repair_checkpoint_reopens_with_independent_pool_and_runtime`](../../crates/runtrell-postgres/tests/postgres.rs) and [`deadline_retry_worker_move_does_not_reset_original_contract`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| REC-02 | core | done | [`killed_owner_is_replaced_in_another_container`](../../crates/runtrell-postgres/tests/service_oci.rs) and [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs). |
+| REC-03 | core | done | [`atomic_claim_rollback_and_generation_handoff`](../../crates/runtrell-postgres/tests/service_queue.rs), [`stale_result_and_checkpoint_are_fenced_after_lease_renew_and_handoff`](../../crates/runtrell-testkit/tests/fences.rs), and [`stale_response_is_durable_observation_without_settlement`](../../crates/runtrell-postgres/tests/postgres.rs). |
+| REC-04 | core | done | [`u03_lost_tool_reply_recovers_original_operation_without_resend`](../../crates/runtrell-testkit/tests/runtime.rs) and [`outcome_retry_is_fenced_once_and_preserves_both_reservations`](../../crates/runtrell-postgres/tests/suite/retry.rs). |
+| REC-07 | core | done | [`storage_retry_class_distinguishes_postgres_failures`](../../crates/runtrell-postgres/tests/storage_observation.rs), [`host_receipt_classifies_repairs_and_keeps_infrastructure_errors_separate`](../../crates/runtrell-testkit/tests/driver_loop.rs), and [`outcome_matrix_postgres`](../../crates/runtrell-providers/tests/support/outcomes.rs). |
+| REC-08 | core | done | [`sql_failure_at_start_checkpoint_cancel_and_finalize_is_not_success`](../../crates/runtrell-postgres/tests/postgres.rs), [`atomic_claim_rollback_and_generation_handoff`](../../crates/runtrell-postgres/tests/service_queue.rs), and [`worker_stop_at_body_gate_preserves_the_same_intent`](../../crates/runtrell-testkit/tests/driver_loop.rs). |
+| RES-01 | core | done | [`model_and_tool_capacity_above_eight_is_enforced`](../../crates/runtrell-postgres/tests/capacity_settings.rs) and [`default_policy_either_axis_exact_limit_refuses_finalization`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| RES-02 | core | done | [`managed_allowance_settles_atomically_across_pools`](../../crates/runtrell-postgres/tests/settlement.rs) and [`completed_sends_release_shared_capacity_before_budget_settlement`](../../crates/runtrell-postgres/tests/settlement.rs). |
+| RES-03 | core | done | [`deadline_retry_worker_move_does_not_reset_original_contract`](../../crates/runtrell-testkit/tests/runtime.rs) and [`retryable_failed_unknown_usage_keeps_reservation_then_recovers_original_attempt`](../../crates/runtrell-testkit/tests/retry.rs). |
+| RES-05 | core | done | [`selectable_account_policies`](../../crates/runtrell-testkit/tests/budget.rs), [`default_policy_unsafe_next_model_reservation_exhausts_shared_request_account`](../../crates/runtrell-testkit/tests/fences.rs), and [`execution_budget_deadline_and_cancel_prevent_acquisition`](../../crates/runtrell-testkit/tests/standard_tools.rs). |
+| RUN-01 | core | done | [`admitted_run_is_executed_and_visible_over_both_transports`](../../crates/runtrell-service/tests/conformance.rs) and [`durable_dual_transport_conformance`](../../crates/runtrell-service/tests/conformance.rs). |
+| RUN-02 | core | done | [`repair_can_use_tools_without_reusing_previous_operation_keys`](../../crates/runtrell-testkit/tests/repair.rs) and [`tool_and_final_validation_share_observed_repair_progress`](../../crates/runtrell-providers/tests/support/completion.rs). |
+| RUN-03 | core | done | [`u02_search_business_query_then_validated_answer`](../../crates/runtrell-testkit/tests/runtime.rs) and [`u01_structured_judgment_no_workspace_or_runner_and_insufficient_is_non_success`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| RUN-04 | core | done | [`host_limits_budget_and_deadline_stop_without_extra_calls`](../../crates/runtrell-testkit/tests/repair.rs), [`partial_stream_failure_keeps_content_and_cannot_be_a_successful_turn`](../../crates/runtrell-protocol/tests/host_contract.rs), and [`child_join_preserves_failed_outcome_instead_of_promoting_admission_to_success`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| RUN-06 | core | done | [`truncated_http_body_after_compaction_holds_usage_without_dispatching_a_write`](../../crates/runtrell-providers/tests/http.rs) and [`compaction_preserves_new_read_ranges_and_stops_before_another_stalled_summary`](../../crates/runtrell-providers/tests/support/completion.rs). |
+| RUN-07 | core | done | [`json_syntax_candidate_survives_worker_loss_and_revalidation`](../../crates/runtrell-testkit/tests/repair.rs), [`tool_schema_diagnostics_obey_tool_input_correction_limit`](../../crates/runtrell-testkit/tests/driver_loop.rs), and [`truncated_http_body_after_compaction_holds_usage_without_dispatching_a_write`](../../crates/runtrell-providers/tests/http.rs). |
+| RUN-08 | optional | done | [`session_order_waits_before_any_business_io`](../../crates/runtrell-testkit/tests/fences.rs) and [`u07_triggers_new_runs_input_order_and_session_cas`](../../crates/runtrell-testkit/tests/runtime.rs). Consumer trigger integration is tracked in U07. |
+| SBX-01 | core | done | [`standard_file_tools_use_dispatch_no_vm_and_current_policy`](../../crates/runtrell-testkit/tests/data_tools.rs) and [`execution_budget_deadline_and_cancel_prevent_acquisition`](../../crates/runtrell-testkit/tests/standard_tools.rs). |
+| SBX-03 | core | done | [`cancellation_during_acquisition_never_starts_payload`](../../crates/runtrell-testkit/tests/standard_tools.rs), [`lost_acquisition_response_is_found_and_cancelled_without_second_execution`](../../crates/runtrell-testkit/tests/execution.rs), and [`execution_model_call_copies_only_selected_inputs_saves_and_reclaims`](../../crates/runtrell-testkit/tests/standard_tools.rs). |
+| SBX-05 | core | done | [`execution_model_call_copies_only_selected_inputs_saves_and_reclaims`](../../crates/runtrell-testkit/tests/standard_tools.rs) and [`killed_owner_is_replaced_in_another_container`](../../crates/runtrell-postgres/tests/service_oci.rs). |
+| SBX-08 | core | done | [`hard_resource_requirements_are_rejected_before_acquisition`](../../crates/runtrell/tests/execution.rs) and [`selected_execution_reports_capability_diagnostics_but_disabled_does_not`](../../crates/runtrell-testkit/tests/standard_tools.rs). |
+| TOOL-01 | core | done | [`selected_catalog_is_filtered_by_run_policy`](../../crates/runtrell-testkit/tests/standard_tools.rs) and the `alternate_host` example. |
+| TOOL-02 | core | done | [`argument_policy_is_pinned_in_definition_and_enforced_per_call`](../../crates/runtrell-testkit/tests/standard_tools.rs), [`invalid_tool_input_returns_schema_pointers_without_invocation`](../../crates/runtrell-testkit/tests/repair.rs), and [`attempt_identity_retry_fencing_and_constraints`](../../crates/runtrell-postgres/tests/storage_contracts.rs). |
+| TOOL-03 | core | done | [`attempt_identity_retry_fencing_and_constraints`](../../crates/runtrell-postgres/tests/storage_contracts.rs), [`u03_lost_tool_reply_recovers_original_operation_without_resend`](../../crates/runtrell-testkit/tests/runtime.rs), and [`tool_failures_preserve_stop_and_reconciliation_boundaries`](../../crates/runtrell-postgres/tests/postgres.rs). |
+| TOOL-05 | core | done | [`standard_file_tools_use_dispatch_no_vm_and_current_policy`](../../crates/runtrell-testkit/tests/data_tools.rs), [`all_paid_paths_use_dispatch_and_cannot_reset_parent_budget_or_deadline`](../../crates/runtrell-testkit/tests/runtime.rs), and [`mcp_tool_is_never_sent_without_an_approval_route`](../../crates/runtrell-testkit/tests/standard_protocols.rs). |
+| TOOL-06 | core | done | The `alternate_host` example covers Rust extension registration. [`official_mcp_peer_dispatches_one_approved_stdio_call`](../../crates/runtrell-testkit/tests/standard_protocols.rs) and [`loopback_host_tool_confirms_stop_before_collecting_and_settling_once`](../../crates/runtrell-providers/tests/http.rs) cover adapters. |
+| TOOL-07 | core | done | [`selected_catalog_is_filtered_by_run_policy`](../../crates/runtrell-testkit/tests/standard_tools.rs) and [`mcp_list_change_invalidates_existing_catalog_binding`](../../crates/runtrell-testkit/tests/standard_protocols.rs). |
+| VAL-01 | core | done | [`validator_tool_and_output_wrapper_use_common_dispatch`](../../crates/runtrell-testkit/tests/data_tools.rs) and [`diagnostic_locations_and_workspace_validator_cannot_self_certify`](../../crates/runtrell/tests/data.rs). |
+| VAL-02 | core | done | [`diagnostic_locations_and_workspace_validator_cannot_self_certify`](../../crates/runtrell/tests/data.rs) and [`invalid_tool_input_returns_schema_pointers_without_invocation`](../../crates/runtrell-testkit/tests/repair.rs). |
+| VAL-04 | core | done | [`artifact_basis_config_version_and_validator_are_bound`](../../crates/runtrell/tests/data.rs) and [`validation_rejects_old_evidence_and_forged_receipt`](../../crates/runtrell/tests/data.rs). |
+| VAL-05 | core | done | [`diagnostic_locations_and_workspace_validator_cannot_self_certify`](../../crates/runtrell/tests/data.rs) and [`same_validator_finalizer_contract_for_artifact_and_structured_judgment`](../../crates/runtrell-testkit/tests/data_tools.rs). |
+| VAL-06 | core | done | [`json_syntax_host_limits_stop_without_extra_calls`](../../crates/runtrell-testkit/tests/repair.rs) and [`candidate_and_diagnostics_survive_worker_loss_and_revalidation`](../../crates/runtrell-testkit/tests/repair.rs). |
 
-## Implemented, Linux execution pending
+## Environment-bound
 
-| ID | Scope | Evidence at rc.6 and remaining acceptance |
-|---|---|---|
-| REC-05 | core | `linux_cancel_descendants_and_recover_without_registry` in [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and `linux_acquisition_crash_after_cgroup`, `linux_acquisition_crash_after_mount`, `linux_acquisition_crash_before_identity_record` in [linux.rs](../../crates/runtrell/src/execution/linux.rs) passed at rc.2. Privileged execution at rc.6 remains unconfirmed. REC-05 also needs combined stop, collection and settlement. |
-| REC-06 | core | `linux_cancel_descendants_and_recover_without_registry` in [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and `linux_acquisition_crash_after_cgroup`, `linux_acquisition_crash_after_mount`, `linux_acquisition_crash_before_identity_record` in [linux.rs](../../crates/runtrell/src/execution/linux.rs) passed at rc.2. Privileged execution at rc.6 remains unconfirmed. REC-05 also needs combined stop, collection and settlement. |
-| SBX-07 | optional | `linux_cancel_descendants_and_recover_without_registry` in [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and `linux_acquisition_crash_after_cgroup`, `linux_acquisition_crash_after_mount`, `linux_acquisition_crash_before_identity_record` in [linux.rs](../../crates/runtrell/src/execution/linux.rs) passed at rc.2. Privileged execution at rc.6 remains unconfirmed. REC-05 also needs combined stop, collection and settlement. |
+| ID | Scope | Status | rc.17 evidence or remaining acceptance |
+| --- | --- | --- | --- |
+| A03 | optional | environment-bound | Privileged Linux Python suite must confirm reservation, selected script execution, saved output and reclamation. [`linux_python_workspace_output_is_saved_before_cleanup`](../../crates/runtrell/tests/linux_execution.rs). |
+| A07 | optional | environment-bound | Privileged Linux must validate runtime limits, descendants, output and independent reclamation under concurrent load. [`linux_concurrent_runs_reclaim_independently`](../../crates/runtrell/tests/linux_execution.rs). |
+| A13 | core | environment-bound | Privileged Linux and macOS must confirm filesystem and process boundaries. Target deployment must exercise network policy and credential isolation alongside cross-Run authorization. |
+| A14 | optional | environment-bound | Privileged Linux acquisition crash suite and [`linux_backend_process_crash`](../../crates/runtrell/tests/linux_execution.rs) must confirm repeatable reclamation after interruption. |
+| A27 | optional | environment-bound | Target deployment must show that reused execution environments share only authorized read-only resources and carry no private state or credentials between Runs. |
+| ES-02 | service | environment-bound | Target deployment must verify shutdown grace, no new claim after stop and prompt handoff or recovery after lease expiry. [`one_worker_advances_two_runs_and_drains_without_claiming_a_third`](../../crates/runtrell-postgres/tests/service_queue.rs) and [`killed_owner_is_replaced_in_another_container`](../../crates/runtrell-postgres/tests/service_oci.rs). |
+| ES-10 | service | environment-bound | Target deployment must demonstrate zero-to-active wake, dropped and duplicate wake, interrupted storage, rescan without duplicate work, and measured scale-out. [`periodic_rescan_recovers_a_missing_capacity_notification`](../../crates/runtrell-postgres/tests/service_queue.rs) and [`two_workers_finish_the_same_batch_faster_when_run_slots_limit`](../../crates/runtrell-postgres/tests/service_queue.rs) cover fixture paths. |
+| F03 | core | environment-bound | Target deployment must exercise schema 11 startup, incompatible Runtime rejection and old Run disposition during rollout. [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs). |
+| OPS-01 | core | environment-bound | Need deployed telemetry showing one correlation chain through Run, model, tool, attempt, external job, execution, Artifact and usage. |
+| OPS-02 | core | environment-bound | Need deployment telemetry for queueing, utilization, retry, terminal reason and outstanding cleanup. The ES-10 scenario supplies the workload. |
+| OPS-03 | core | environment-bound | Need deployment evidence of bounded telemetry volume under load and enforcement of viewing and retention policy. |
+| OPS-04 | core | environment-bound | Need deployed Run records tying together SDK, tool, profile, model, execution runtime, validator and schema versions. [`frozen_request_is_bound_to_runtime_snapshot_and_offline_policy`](../../crates/runtrell/tests/python.rs) covers the request pin. |
+| OPS-06 | core | environment-bound | Need target rollout and drain evidence, including reasoned closure or compatible resumption of old Runs. [`one_worker_advances_two_runs_and_drains_without_claiming_a_third`](../../crates/runtrell-postgres/tests/service_queue.rs). |
+| OPS-07 | core | environment-bound | CI defines recovery and isolation fixtures. Need rc.17 privileged Linux and macOS results and deployment fault-injection evidence for update compatibility. |
+| OPS-08 | core | environment-bound | Need a deployed image and artifact inventory tied to source, toolchain, dependency versions and licenses, plus rebuild and rollout evidence. |
+| REC-05 | core | environment-bound | Privileged Linux must confirm descendant stop and reclamation. [`child_cancel_keeps_unknown_paid_work_and_lifetime_slot_until_recovered`](../../crates/runtrell-testkit/tests/runtime.rs) covers child accounting. Live provider stop and settlement need acceptance where supported. |
+| REC-06 | core | environment-bound | Privileged Linux must pass the `linux-acquisition` crash suite and [`linux_cancel_descendants_and_recover_without_registry`](../../crates/runtrell/tests/linux_execution.rs). |
+| RES-04 | core | environment-bound | Privileged Linux must verify actual limit enforcement with [`linux_limits_and_boundaries`](../../crates/runtrell/tests/linux_execution.rs). macOS must run the Seatbelt boundary suite for its advertised limits. |
+| RUN-05 | core | environment-bound | Live providers must confirm supported capability, usage, limits and failure semantics. [`managed_background_resumes_on_an_independent_postgres_pool`](../../crates/runtrell-providers/tests/http.rs) is loopback evidence. Generic attachments use the synchronous route. |
+| SBX-02 | optional | environment-bound | Privileged Linux and macOS must confirm supported isolation boundaries with the required CI suites. |
+| SBX-04 | optional | environment-bound | Privileged Linux Python must confirm selected inputs, runtime pin, saved output and network policy. [`python_tool_uses_selected_script_and_pinned_runtime_only_when_configured`](../../crates/runtrell-testkit/tests/standard_tools.rs) covers selection. |
+| SBX-07 | optional | environment-bound | Privileged Linux must confirm descendant stop and independent recovery. macOS must confirm Seatbelt boundaries and save/reclaim for its supported profile. Reconciliation must retain unsettled expenses. |
+| SEC-03 | core | environment-bound | Target deployment must demonstrate scoped credential injection and exclusion of privileged credentials from arbitrary code execution. |
+| SEC-04 | core | environment-bound | Privileged Linux and macOS must confirm filesystem boundaries. Target deployment must validate permitted network egress and control-plane isolation. |
+| SEC-06 | core | environment-bound | Target execution backends must verify that untrusted code stays outside the runtime process. Privileged Linux and macOS supply isolation evidence for supported profiles. |
+| U08 | optional | environment-bound | Privileged Linux must exercise the pinned optional scenario end to end, including lazy acquisition, boundary enforcement, forced cleanup and unresolved-cost retention. |
 
-## Designed
+## Open
 
-| ID | Scope | Evidence at rc.6 and remaining acceptance |
-|---|---|---|
-| A02 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| A03 | optional | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| A05 | core | `rotation_skips_saturated_lanes_and_preserves_equal_priority_fifo` and `child_progresses_when_parent_yields_the_only_run_slot` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs). Cross-operation quota and pool contracts exist. Sustained mixed load and combined resource measurements remain. |
-| A06 | core | [Shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs) and [PostgreSQL capacity tests](../../crates/runtrell-postgres/tests/postgres.rs). Host pricing, quota and cross-operation settlement acceptance remains. |
-| A07 | optional | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| A08 | optional | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| A09 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| A10 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| A11 | core | `json_syntax_candidate_survives_worker_loss_and_revalidation` in [repair](../../crates/runtrell-testkit/tests/repair.rs) and `recovered_partial_model_reply_is_charged_once_without_dispatch_or_completion` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs). Actual stream truncation combined with compaction remains. |
-| A13 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| A14 | optional | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| A16 | core | [Backend contract suite](../../crates/runtrell/tests/backend_contract.rs) and public `alternate_host` example. Full capability substitution and composed service evidence remain open. |
-| A17 | optional | `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [data](../../crates/runtrell/tests/data.rs). Loss during a save, all-class retention and operational revocation remain. |
-| A18 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| A20 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| A23 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| A24 | core | `a2a_v1_python_sdk_reads_text_results_over_jsonrpc_and_sse` in [a2a_sdk](../../crates/runtrell-testkit/tests/a2a_sdk.rs) and [runtime tests](../../crates/runtrell-testkit/tests/runtime.rs). The broader late-result and effect boundary remains. |
-| A25 | optional | `u07_triggers_new_runs_input_order_and_session_cas` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs). Application trigger and session contention acceptance remains. |
-| A26 | core | `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [data](../../crates/runtrell/tests/data.rs). Loss during a save, all-class retention and operational revocation remain. |
-| A27 | optional | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| A28 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| ARC-01 | core | [Backend contract suite](../../crates/runtrell/tests/backend_contract.rs) and public `alternate_host` example. Full capability substitution and composed service evidence remain open. |
-| ARC-06 | core | `one_worker_advances_two_runs_and_drains_without_claiming_a_third` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs) and `killed_owner_is_replaced_in_another_container` in [service_oci](../../crates/runtrell-postgres/tests/service_oci.rs). At rc.6 OCI restores the checkpoint. Shared workspace and artifact bodies, and deployed shutdown timing, remain. |
-| ARC-07 | core | [Backend contract suite](../../crates/runtrell/tests/backend_contract.rs) and public `alternate_host` example. Full capability substitution and composed service evidence remain open. |
-| DATA-06 | core | `reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace` in [data](../../crates/runtrell/tests/data.rs). Loss during a save, all-class retention and operational revocation remain. |
-| ES-02 | service | `one_worker_advances_two_runs_and_drains_without_claiming_a_third` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs) and `killed_owner_is_replaced_in_another_container` in [service_oci](../../crates/runtrell-postgres/tests/service_oci.rs). At rc.6 OCI restores the checkpoint. Shared workspace and artifact bodies, and deployed shutdown timing, remain. |
-| ES-04 | service | `rotation_skips_saturated_lanes_and_preserves_equal_priority_fifo` and `child_progresses_when_parent_yields_the_only_run_slot` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs). Cross-operation quota and pool contracts exist. Sustained mixed load and combined resource measurements remain. |
-| ES-06 | service | `killed_owner_is_replaced_in_another_container` in [service_oci](../../crates/runtrell-postgres/tests/service_oci.rs) and [transaction tests](../../crates/runtrell-postgres/tests/transaction.rs). Combined data restoration, external effects, publication and settlement remain. |
-| ES-07 | service | `cancellation_racing_claim_closes_new_work` and `cancellation_racing_dispatch_preserves_the_operation_for_settlement` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs). Combined physical stop, collection and settlement remain. |
-| ES-09 | service | `durable_dual_transport_conformance` in [conformance](../../crates/runtrell-service/tests/conformance.rs) and [runtime fixtures](../../crates/runtrell-testkit/tests/runtime.rs). Shared data, credentials, cache, retention and revocation need composed host acceptance. |
-| ES-10 | service | `two_workers_finish_the_same_batch_faster_when_run_slots_limit` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs) and [service metrics](../../crates/runtrell-postgres/src/service.rs#L311). Deployment zero-to-active wake, lost wake, interrupted storage and scaling remain. |
-| F03 | core | `incompatible_runtime_startup_preserves_the_queued_run` in [connect](../../crates/runtrell-postgres/tests/connect.rs). Deployment rollout, drain and reasoned closure of old Runs remain. |
-| OPS-01 | core | `cancellation_racing_dispatch_preserves_the_operation_for_settlement` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs) and [adoption records](../adoption). Deployed monitoring, retention, updates and handoff remain. |
-| OPS-02 | core | `cancellation_racing_dispatch_preserves_the_operation_for_settlement` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs) and [adoption records](../adoption). Deployed monitoring, retention, updates and handoff remain. |
-| OPS-03 | core | `cancellation_racing_dispatch_preserves_the_operation_for_settlement` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs) and [adoption records](../adoption). Deployed monitoring, retention, updates and handoff remain. |
-| OPS-04 | core | `cancellation_racing_dispatch_preserves_the_operation_for_settlement` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs) and [adoption records](../adoption). Deployed monitoring, retention, updates and handoff remain. |
-| OPS-06 | core | `incompatible_runtime_startup_preserves_the_queued_run` in [connect](../../crates/runtrell-postgres/tests/connect.rs). Deployment rollout, drain and reasoned closure of old Runs remain. |
-| OPS-07 | core | `cancellation_racing_dispatch_preserves_the_operation_for_settlement` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs) and [adoption records](../adoption). Deployed monitoring, retention, updates and handoff remain. |
-| OPS-08 | core | `cancellation_racing_dispatch_preserves_the_operation_for_settlement` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs) and [adoption records](../adoption). Deployed monitoring, retention, updates and handoff remain. |
-| PAR-01 | core | `rotation_skips_saturated_lanes_and_preserves_equal_priority_fifo` and `child_progresses_when_parent_yields_the_only_run_slot` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs). Cross-operation quota and pool contracts exist. Sustained mixed load and combined resource measurements remain. |
-| PAR-02 | core | `rotation_skips_saturated_lanes_and_preserves_equal_priority_fifo` and `child_progresses_when_parent_yields_the_only_run_slot` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs). Cross-operation quota and pool contracts exist. Sustained mixed load and combined resource measurements remain. |
-| PAR-03 | core | [Shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs) and [PostgreSQL capacity tests](../../crates/runtrell-postgres/tests/postgres.rs). Host pricing, quota and cross-operation settlement acceptance remains. |
-| PAR-04 | core | `rotation_skips_saturated_lanes_and_preserves_equal_priority_fifo` and `child_progresses_when_parent_yields_the_only_run_slot` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs). Cross-operation quota and pool contracts exist. Sustained mixed load and combined resource measurements remain. |
-| PAR-05 | core | [Shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs) and [PostgreSQL capacity tests](../../crates/runtrell-postgres/tests/postgres.rs). Host pricing, quota and cross-operation settlement acceptance remains. |
-| PAR-06 | core | `rotation_skips_saturated_lanes_and_preserves_equal_priority_fifo` and `child_progresses_when_parent_yields_the_only_run_slot` in [service_queue](../../crates/runtrell-postgres/tests/service_queue.rs). Cross-operation quota and pool contracts exist. Sustained mixed load and combined resource measurements remain. |
-| REC-01 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| REC-02 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| REC-03 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| REC-04 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| REC-07 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| REC-08 | core | [Transaction and child_restart suites](../../crates/runtrell-postgres/tests) cover transaction rollback, commit, and process restart. Storage failover and the deployed publication boundary remain. |
-| RES-01 | core | [Shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs) and [PostgreSQL capacity tests](../../crates/runtrell-postgres/tests/postgres.rs). Host pricing, quota and cross-operation settlement acceptance remains. |
-| RES-02 | core | [Shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs) and [PostgreSQL capacity tests](../../crates/runtrell-postgres/tests/postgres.rs). Host pricing, quota and cross-operation settlement acceptance remains. |
-| RES-03 | core | [Shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs) and [PostgreSQL capacity tests](../../crates/runtrell-postgres/tests/postgres.rs). Host pricing, quota and cross-operation settlement acceptance remains. |
-| RES-04 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| RES-05 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| RES-06 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| RES-07 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| RUN-02 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| RUN-05 | core | `managed_background_resumes_on_an_independent_postgres_pool` and [HTTP suite](../../crates/runtrell-providers/tests/http.rs) cover wire behavior and recovery. Provider-side semantics, remaining mask behavior and background attachment handling remain. |
-| RUN-06 | core | `json_syntax_candidate_survives_worker_loss_and_revalidation` in [repair](../../crates/runtrell-testkit/tests/repair.rs) and `recovered_partial_model_reply_is_charged_once_without_dispatch_or_completion` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs). Actual stream truncation combined with compaction remains. |
-| RUN-07 | core | `json_syntax_candidate_survives_worker_loss_and_revalidation` in [repair](../../crates/runtrell-testkit/tests/repair.rs) and `recovered_partial_model_reply_is_charged_once_without_dispatch_or_completion` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs). Actual stream truncation combined with compaction remains. |
-| RUN-08 | optional | `u07_triggers_new_runs_input_order_and_session_cas` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs). Application trigger and session contention acceptance remains. |
-| SBX-02 | optional | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| SBX-03 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| SBX-04 | optional | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| SBX-05 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| SBX-06 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| SEC-01 | core | `durable_dual_transport_conformance` in [conformance](../../crates/runtrell-service/tests/conformance.rs) and [runtime fixtures](../../crates/runtrell-testkit/tests/runtime.rs). Shared data, credentials, cache, retention and revocation need composed host acceptance. |
-| SEC-02 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| SEC-03 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| SEC-04 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| SEC-05 | core | `durable_dual_transport_conformance` in [conformance](../../crates/runtrell-service/tests/conformance.rs) and [runtime fixtures](../../crates/runtrell-testkit/tests/runtime.rs). Shared data, credentials, cache, retention and revocation need composed host acceptance. |
-| SEC-06 | core | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| SEC-07 | core | `durable_dual_transport_conformance` in [conformance](../../crates/runtrell-service/tests/conformance.rs) and [runtime fixtures](../../crates/runtrell-testkit/tests/runtime.rs). Shared data, credentials, cache, retention and revocation need composed host acceptance. |
-| TOOL-02 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| TOOL-04 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| TOOL-05 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-| U08 | optional | [Execution contracts](../../crates/runtrell-testkit/src/execution_contracts.rs), [linux_execution](../../crates/runtrell/tests/linux_execution.rs) and [standard tools suite](../../crates/runtrell-testkit/tests/standard_tools.rs). Combined resource, credential, cancellation and backend-loss acceptance remains. |
-| VAL-03 | core | `u03_lost_tool_reply_recovers_original_operation_without_resend` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs), [retry and recovery suites](../../crates/runtrell-testkit/tests), plus `outcome_matrix_postgres` in [provider outcome fixtures](../../crates/runtrell-providers/tests/support/outcomes.rs). Full external-effect ownership, capability differences and combined machine/quality validation remain. |
-
-## Not started
-
-| ID | Scope | Evidence at rc.6 and remaining acceptance |
-|---|---|---|
+| ID | Scope | Status | rc.17 evidence or remaining acceptance |
+| --- | --- | --- | --- |
+| A05 | core | open | Need sustained mixed-load evidence for bounded wait and fairness under both principal and global limits. [`queue_backpressure_timeout_round_robin_and_priority_are_bounded`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| A10 | core | open | Need a combined check that stale results and recycled execution or external job identities cannot affect the current entity. [`stale_result_and_checkpoint_are_fenced_after_lease_renew_and_handoff`](../../crates/runtrell-testkit/tests/fences.rs) covers stale writes. |
+| A17 | optional | open | Need a save interrupted by sandbox loss that distinguishes the last committed Workspace revision and Artifact body from uncommitted changes. [`killed_owner_is_replaced_in_another_container`](../../crates/runtrell-postgres/tests/service_oci.rs) covers committed-body recovery. |
+| A18 | core | open | Need a combined blocked-save, external response and cancellation deadline test. [`a18_reclaimed_resources_and_unknown_cost_have_distinct_run_states`](../../crates/runtrell-testkit/tests/execution.rs) and [`loopback_host_tool_confirms_stop_before_collecting_and_settling_once`](../../crates/runtrell-providers/tests/http.rs) cover separate boundaries. |
+| A24 | core | open | Need one end-to-end assertion across slow stream consumption, reconnect and completion redelivery that verifies a single business publication. [`durable_dual_transport_conformance`](../../crates/runtrell-service/tests/conformance.rs) covers transport replay. |
+| A26 | core | open | Need a revocation test spanning a retained process and changed catalog or account. [`catalog_change_cannot_route_saved_call_to_different_account`](../../crates/runtrell-testkit/tests/fences.rs) and [`lookup_then_revocation_prevents_resend_and_cached_results_require_policy`](../../crates/runtrell-testkit/tests/fences.rs). |
+| A28 | core | open | Need bounded unattended termination or fallback across credential refresh, interactive protocol prompts and installer input. [`mcp_tool_is_never_sent_without_an_approval_route`](../../crates/runtrell-testkit/tests/standard_protocols.rs) covers MCP dispatch. |
+| DATA-06 | core | open | Need a single capacity, expiry and deletion check across temporary Workspace, intermediate and final Artifacts, checkpoints and logs. [`reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace`](../../crates/runtrell/tests/data.rs) covers local expiry. |
+| ES-04 | service | open | Need a sustained mixed workload combining principal and provider limits, FIFO, parent/child progress and measured database and memory bounds. [`rotation_skips_saturated_lanes_and_preserves_equal_priority_fifo`](../../crates/runtrell-postgres/tests/service_queue.rs) and [`child_progresses_when_parent_yields_the_only_run_slot`](../../crates/runtrell-postgres/tests/service_queue.rs). |
+| ES-06 | service | open | Need one takeover fixture combining stale-generation rejection, shared body restore, lost external response and single publication and settlement, followed by target deployment confirmation. [`killed_owner_is_replaced_in_another_container`](../../crates/runtrell-postgres/tests/service_oci.rs) covers shared restore. [`stale_result_and_checkpoint_are_fenced_after_lease_renew_and_handoff`](../../crates/runtrell-testkit/tests/fences.rs) covers stale writes. |
+| ES-07 | service | open | Need the combined claim, dispatch and finalization race with repeat cancel, stop, collection and outstanding settlement. [`cancellation_racing_dispatch_preserves_the_operation_for_settlement`](../../crates/runtrell-postgres/tests/service_queue.rs) and [`loopback_host_tool_confirms_stop_before_collecting_and_settling_once`](../../crates/runtrell-providers/tests/http.rs) cover fixture boundaries. Physical stop also needs target environment acceptance. |
+| ES-09 | service | open | Need one composed host fixture for different tenants, principals and sources spanning shared inputs, bodies, budgets, credentials, caches and revocation. Arbitrary code also requires target isolation acceptance. |
+| PAR-05 | core | open | Need sustained asymmetric load evidence for tenant and Run fairness and shared-principal queue capacity. [`rotation_skips_saturated_lanes_and_preserves_equal_priority_fifo`](../../crates/runtrell-postgres/tests/service_queue.rs). |
+| RES-06 | core | open | Need combined accounting for acquisition, stopping, prewarmed capacity if configured and management headroom. [`a18_reclaimed_resources_and_unknown_cost_have_distinct_run_states`](../../crates/runtrell-testkit/tests/execution.rs) covers separate release conditions. |
+| RES-07 | core | open | Need an inventory and reservation check for every enabled paid route, including any provider-internal retries and reviewer calls. [`compaction_is_charged_and_preserves_contract`](../../crates/runtrell-testkit/tests/data_tools.rs) and [`all_paid_paths_use_dispatch_and_cannot_reset_parent_budget_or_deadline`](../../crates/runtrell-testkit/tests/runtime.rs) cover runtime-controlled paths. |
+| SBX-06 | core | open | Need a contract check comparing startup failure, disconnect, environment loss and timeout and asserting no unisolated fallback for each. [`hard_resource_requirements_are_rejected_before_acquisition`](../../crates/runtrell/tests/execution.rs) covers unsupported limits. |
+| SEC-01 | core | open | Need an integrated actor, Run and target authorization matrix across shared service data and operations. [`argument_policy_is_pinned_in_definition_and_enforced_per_call`](../../crates/runtrell-testkit/tests/standard_tools.rs) and [`durable_dual_transport_conformance`](../../crates/runtrell-service/tests/conformance.rs). |
+| SEC-02 | core | open | Need a check that generated code and tool calls cannot alter control settings or budget records. [`diagnostic_locations_and_workspace_validator_cannot_self_certify`](../../crates/runtrell/tests/data.rs) and DAP read-only tests cover narrower boundaries. |
+| SEC-05 | core | open | Need end-to-end redaction and authorized retention/access checks across prompts, logs, diagnostics, Artifacts and traces. [`openai_image_diagnostics_omit_echoed_credentials_and_unsafe_ids`](../../crates/runtrell-providers/tests/support/openai_images.rs) covers provider diagnostics. |
+| SEC-07 | core | open | Need a combined resume test for permission and credential revocation across cached data and held operations. [`revoked_input_blocks_replay_of_settled_repair_failure`](../../crates/runtrell-testkit/tests/data_tools.rs) covers replay. |
+| TOOL-04 | core | open | Need a combined long-running Tool test proving other Runs progress while the job is reattached, polled and reconciled after cancel or timeout. [`bounded_tool_timeout_keeps_unknown_cost_and_records_separate_stop`](../../crates/runtrell-testkit/tests/runtime.rs) covers the timeout boundary. |
+| TOOL-08 | core | open | Need a combined ordering and conflicting-effect test for competing custom tools, including undeclared parallel safety. [`save_conflict_preserves_newer_workspace_and_artifact`](../../crates/runtrell-testkit/tests/standard_tools.rs) covers Workspace CAS. |
+| VAL-03 | core | open | Need a combined deterministic machine validator and model quality review using a host-owned rubric, with acceptance bound to the same candidate. |
 
 ## Consumer-side
 
-| ID | Scope | Evidence at rc.6 and remaining acceptance |
-|---|---|---|
-| A15 | host | `incompatible_runtime_startup_preserves_the_queued_run` in [connect](../../crates/runtrell-postgres/tests/connect.rs). Rebuild and exercise upgrade, drain and rejection in the consumer. |
-| F06 | host | `cargo package --workspace --list --locked` and [adoption records](../adoption). At rc.6 consumer release tracking, pin compatibility and duplicate-runtime removal lack a combined check. |
-| FORK-10 | host | `cargo package --workspace --list --locked` and [adoption records](../adoption). At rc.6 consumer release tracking, pin compatibility and duplicate-runtime removal lack a combined check. |
-| OPS-05 | host | `cargo package --workspace --list --locked` and [adoption records](../adoption). At rc.6 consumer release tracking, pin compatibility and duplicate-runtime removal lack a combined check. |
-| U01 | host | `u01_*` through `u07_*` and `u09_*` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs) and [shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs). Consumer authorization, durable effect confirmation, formal publication and accounting require end-to-end evidence. |
-| U02 | host | `u01_*` through `u07_*` and `u09_*` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs) and [shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs). Consumer authorization, durable effect confirmation, formal publication and accounting require end-to-end evidence. |
-| U03 | host | `u01_*` through `u07_*` and `u09_*` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs) and [shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs). Consumer authorization, durable effect confirmation, formal publication and accounting require end-to-end evidence. |
-| U04 | host | `u01_*` through `u07_*` and `u09_*` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs) and [shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs). Consumer authorization, durable effect confirmation, formal publication and accounting require end-to-end evidence. |
-| U05 | host | `u01_*` through `u07_*` and `u09_*` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs) and [shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs). Consumer authorization, durable effect confirmation, formal publication and accounting require end-to-end evidence. |
-| U06 | host | `u01_*` through `u07_*` and `u09_*` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs) and [shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs). Consumer authorization, durable effect confirmation, formal publication and accounting require end-to-end evidence. |
-| U07 | host | `u01_*` through `u07_*` and `u09_*` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs) and [shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs). Consumer authorization, durable effect confirmation, formal publication and accounting require end-to-end evidence. |
-| U09 | host | `u01_*` through `u07_*` and `u09_*` in [runtime](../../crates/runtrell-testkit/tests/runtime.rs) and [shared budget contracts](../../crates/runtrell-testkit/src/budget_contracts.rs). Consumer authorization, durable effect confirmation, formal publication and accounting require end-to-end evidence. |
+| ID | Scope | Status | rc.17 evidence or remaining acceptance |
+| --- | --- | --- | --- |
+| A15 | host | environment-bound | Consumer deployment must record a pinned rebuild, schema initialization, treatment of old Runs and drain. [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs) covers startup rejection. |
+| F06 | host | open | Need each consumer's pin-check result, locked build and application compatibility suite. `test_manifest_matches_workspace_release` validates the manifest. |
+| FORK-10 | host | open | Need a consumer dependency and source inventory showing that public extension contracts replaced duplicate runtime code. The pin checker covers dependency resolution. |
+| OPS-05 | host | environment-bound | Need deployment rollout inventory matching each consumer's running artifact with the checked source pin and package set. |
+| U01 | host | open | Need consumer acceptance for structured judgment, stale evidence and publication without execution startup. [`u01_structured_judgment_no_workspace_or_runner_and_insufficient_is_non_success`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| U02 | host | open | Need consumer acceptance for authorized search and lookup, verified citations, saving and deduplicated delivery. [`u02_search_business_query_then_validated_answer`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| U03 | host | open | Need consumer proof that an applied business effect with a lost reply reconciles by its original ID and records authoritative acknowledgment. [`u03_lost_tool_reply_recovers_original_operation_without_resend`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| U04 | host | open | Need consumer proof of one effect across duplicate events, different Runs and replacement workers, including rejection of a changed payload under the same business key. |
+| U05 | host | open | Need consumer isolation evidence covering private data, shared account policy and revoked access between successive Runs. [`u05_context_budget_permission_and_tenant_are_separate`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| U06 | host | open | Need consumer evidence that changed source revisions or corrected inputs invalidate the old decision before publication. [`validation_rejects_old_evidence_and_forged_receipt`](../../crates/runtrell/tests/data.rs) covers local receipts. |
+| U07 | host | open | Need consumer acceptance across API, event, schedule and appended input, preserving order and terminal history. [`u07_triggers_new_runs_input_order_and_session_cas`](../../crates/runtrell-testkit/tests/runtime.rs). |
+| U09 | host | open | Need consumer evidence for account allocation, cumulative limits, pricing and measured versus unknown usage across Runs. [`all_paid_paths_use_dispatch_and_cannot_reset_parent_budget_or_deadline`](../../crates/runtrell-testkit/tests/runtime.rs) covers runtime limits. |
 
 
 <!-- supplemental-evidence -->
 
 ## Execution service acceptance
 
-The catalog's `execution_service` clauses extend existing IDs at the service boundary.
-The catalog rows above cover the base requirements. The ES rows cover the service boundary. The
-[execution service acceptance tests](execution-service.md#acceptance-tests) span admission, workers and deployment.
-The [admission conformance suite](../../crates/runtrell-service/tests/conformance.rs)
-exercises ES-03, ES-05 and ES-08 with disposable PostgreSQL, plus the admission
-side of ES-07. The same suite drives an admitted Run through the worker and a
-scripted model, then compares status, result and ordered notifications across
-both transports. The suite covers the fixed body and media type, digest validation, and replay conflicts. A scoped admission test checks that each transport supplies the
-validated wire idempotency key to host policy and preserves the runtime request
-key across claims and retries, while keeping service roots outside the A2A task boundary. The [worker queue suite](../../crates/runtrell-postgres/tests/service_queue.rs)
-covers claims, fairness, concurrency, resource limits, cancellation, shutdown and recovery.
-The worker model fixture and the [PostgreSQL slot tests](../../crates/runtrell-postgres/tests/postgres.rs)
-check shared provider saturation across operation kinds and independent stores.
-The [embedded runtime fixture](../../crates/runtrell-testkit/tests/runtime.rs) verifies
-model and image-tool dispatch wait and recovery using the same quota group. The
-[OCI recovery test](../../crates/runtrell-postgres/tests/service_oci.rs)
-covers checkpoint takeover after a process dies. Deployment wake, scaling
-and host-specific isolation require deployment and host acceptance.
+The service clauses extend the catalog at the admission, worker and deployment
+boundaries. The ES rows above report their acceptance status. The
+[CI workflow](../../.github/workflows/ci.yml) defines the PostgreSQL workspace
+suite and the separate OCI process-loss case.
 
 | Catalog ID | Service acceptance |
 | --- | --- |
@@ -215,156 +205,23 @@ and host-specific isolation require deployment and host acceptance.
 | OPS-02 | ES-04, ES-10 |
 | ARC-06 | ES-02, ES-10 |
 
-
-## 2e追加証拠（2026-10-25）
-
-RegisterBackend / Program::Registers / Instruction / evaluate / fuelを意図した仕様変更として撤去。信頼済み計算は通常Rust Toolの共通dispatchを使用する。testkit lifecycle 12件の条件をFakeExecutionBackendへ移し、capability試験1件を含む13件が成功。VM fuel/独自整数出力の2試験は仕様とともに廃止し、processの制限試験を維持した。
-
-PgStoreのExecutionLedgerをschema 2の同じ0001へ追加。Memory/Pg共通6件ずつで固定Workspace入力、CAS/取消、独立receipt、新ledger/backend clientによるpending再発見・重複回収、registry全喪失Unknown、dispatch再生成後の二重精算防止を検証。Pg固有SQL rollback/2client CASも成功。A14・REC-06の台帳部分の証拠であり、backend実体再識別・実OS process/DB killの達成とはしない。削除未確認scratchの非採用/非削除と別Runからの開始拒否もprocess試験で確認。
-
-当時の全workspaceは631 passed / 0 failed / 1 ignored。指定7検証コマンドは全て成功。ignored実隔離はClaudeによるsandbox外成功のユーザー報告を記録し、本Codex実行では再実行していない。rootディレクトリ一覧が読めるSeatbeltの制約はexecution.mdへ明記。当時の状態別件数は50検証済み/82設計済み/2未着手。現在の分類・受入範囲による集計は上表を参照する。
-
-## 2c-fix追記：schema 2で確認した範囲（2026-10-25）
-
-上表は`cargo run -p xtask -- trace`による要件全体の状態を維持する。以下は実PostgreSQL adapterで追加確認した範囲であり、各要件全体の達成や2dの受入を宣言しない。正本は[PostgreSQL設計](postgres.md)。
-
-| ID | schema 2の実装・実DB証拠 | 全体として残る確認 |
-|---|---|---|
-| PAR-01 | Run単位の行と限定読込み。独立Runのlock保持中にも別Runが更新可能 | 大規模・長期負荷、実Worker fleetの運用 |
-| PAR-02 | 全7kindのglobal/tenant/Run permit、既存Pgの各上限試験 | 2dの実資源強制・実接続先の受入は別job |
-| PAR-03 | 有限queue/permit、Backpressure、QueueTimeout、取消時除去。共通suiteとPg試験 | 本番の待機・負荷方針 |
-| PAR-04 | 口座ID昇順lock。48 Runの共有祖先予約20成功/28拒否、重複確保・deadlockなし。独立口座と占有permitのlock中にも別tenantが進行 | 実process/DB kill、failover、持続的な大量負荷 |
-| PAR-05 | 保存済みtenant巡回と優先連続数、tenant別容量。16 Worker/64 entryの重複なし | queue順序決定は専用policy行のSKIP LOCKEDで一つずつ。競合時Noneは再pollが必要。巨大tenant集合での公平性測定 |
-| PAR-06 | 共通retry 2件×2 backend、元attempt/価格/期限/保証scopeを保持 | 実providerのrate limit・障害集中時の測定 |
-| RES-01 | 瞬間permitと累積Amountを別表化。既存の各階層上限試験 | CPU/RAM等の厳密な実効上限は2d側 |
-| RES-02 | 全祖先の予約/精算とattempt/slotを同一transactionで確定。同値二重精算no-op/異値拒否 | 広域failover等の運用耐久性 |
-| RES-03 | budget entries/unknown/警告閾値を耐久保存。別pool/Runtime・再open・結果照合試験 | DB kill/disk喪失は未検証 |
-| REC-03 | Run行lock、generation/lease fence、旧owner拒否、late_resultsの独立保存。共通fences/recoveryとPg固有試験 | 実Worker kill下の回復、接続先側のfence |
-| REC-08 | 受付/claim/intent/送信/結果/checkpoint/finalizeのCOMMIT barrier。SQL失敗rollback、保存future中断時の非受付 | COMMIT応答喪失/電源断/replica failoverの実障害試験 |
-
-schema 2追加当時のworkspace実行は609 passed / 0 failed / 1 ignored。Memory/Pg共通51件ずつ（102件）とPg固有24件は全件成功、ignoreなし。ignore 1件は2d側の実隔離ホストを要する`real_isolation_loop_output_fork_env_and_workspace_boundaries`。adapterの成功へ読み替えない。小規模な並行試験の時間記録はpostgres.md参照（性能検証ではない）。追記は再生成時にも保持する。
-
-<!-- rt-3b-evidence -->
-### rt-3b: 主力 Linux と任意 Python（Linux 実行未検証）
-
-SBX-01/02/03/04/06/07/08、RES-04、REC-05/06、SEC-02/03/04、U08: `execution/linux.rs` の cgroup v2＋bubblewrap＋bounded tmpfs、耐久管理記録・inode/mount ID・operation lock・inventory/pending request 照合、`execution/python.rs` の既定無効 feature を追加。共通の原子予約・重複精算防止・不明予約保持・owner fence・保存 CAS は維持。具体値は host が供給する。
-
-新規 `runtrell/tests/linux_execution.rs` は Linux cfg＋ignore。CPU/RAM/PID/disk・隔離・子孫停止・process 再起動・Python 保存の実試験は本 macOS sandbox では未実行。Linux target 未導入により cross-check も未完了。通常 OS と feature 試験を Linux 実証済みの証拠にしない。累積 CPU は監視閾値で厳密な無超過を保証しない。現在の実証先は標準GitHub-hosted Linux VM。Dockerでの実行は必須条件ではない。詳細と受入境界は [execution](execution.md)。
-
-### rt-3a2 共通料金と出力枠
-
-RES-01/02/03/05/07、RUN-05、U09: `api.rs`のUsage.total、Price.cost/estimate、ModelLimits.estimate/capと`budget.rs`のcap_for_policyが、内数/画像交差、整数料金の一度の切上げ、overflow拒否、入力上界+出力枠の予約を共通提供する。技術指定下限min_max_output_tokensとhost品質枠下限min_output_budget_tokensを区別し、実生成量の下限としない。`runtrell/tests/pricing.rs`とMemory/Pg共通`budget_contracts::driver_policies`で検証する。原子予約・精算/不明予約保持/owner fence/保存完了は既存契約を維持。具体的な価格と品質値はhost責任。provider形式変換は任意の公開[provider adapter](providers.md)が提供する。
-
-### rt-3e: 受入前の契約と未完了項目（2026-10-25）
-
-要件全体の状態は本変更で昇格させない。以下の部分証拠は、2026-10-25に使い捨てPostgreSQLを指定したローカル`cargo test --workspace`と個別試験で確認した範囲。Hosted CI・Linux本番条件の実証とは分ける。assertionと意図した能力変更は[test-map](../adoption/test-map.md)参照。
-
-| 対象 | 試験名とローカル証拠 | 残る受入境界 |
-|---|---|---|
-| RES-02/03、PAR-04、A06 | Memory/Pg共通`model_quote_race`。修正前は送信要求21相当に対し予約10で両backendとも失敗。修正後は未送信で待機し、再開時の要求と予約が同じquoteで一致 | 実providerや長時間の競合負荷は未検証 |
-| REC-03/08、RES-02/03 | Memory/Pg共通`preparation_and_physical_evidence`と`external_job_preparation`が成功。初回準備失敗時は予約/送信なし、既存Unknownは元proof/予約保持。adapter世代不一致、期限切れ送信拒否、元期限を延長しない新attempt、外部jobの同proof再送、成功/失敗の物理送信証拠保存を確認 | 実接続先の世代・owner・lease照合はadapter責任。実サービス統合は別受入 |
-| PAR-01/04、DATA-01、VAL-01/05 | `heterogeneous_runs_yield_during_async_storage_and_sync_evidence_io`が成功。6 Run、異種Tool、実際にawaitするfake WorkspaceStore、worker 1本、同期検証/確定中のheartbeat進行 | 大量・長時間の性能やblocking poolの本番容量は未実証 |
-| VAL-06、RUN-07 | Pg固有`repair_checkpoint_reopens_with_independent_pool_and_runtime`が成功。最初のpool/Runtimeを終了して別pool/Runtimeから候補・未解決diagnosticを読み、修正→再検証→確定。追加のモデル操作も予約/精算する | rt-4aでJSON_SYNTAXの位置付きdiagnostic・生候補の保存・自律修正を追加。`json_syntax_repair_reopens_with_independent_pool_and_runtime`で別pool/Runtimeから再開、一度だけ精算。成果物bytesは共通構文診断器とhost保存adapterを利用 |
-| SBX-07、REC-05/06、RES-04 | Linux fixtureのnative Unix `--no-run`は成功。停止直後のMemory未解放とunmount/cgroup削除後の解放をassert。`linux_concurrent_runs_reclaim_independently`を追加し必須CI名へ登録 | rt-4bで事前ResourcePlanと取得途中の再照合・回収、3つの子process crash試験を追加。実装済み・Linux未実行。Unknown隔離と予約保持を維持。Linux実行証拠を得るまで無人本番運用を有効化しない |
-| SBX-07（macOS能力） | `real_isolation_loop_output_fork_env_and_workspace_boundaries`の必須契約を明示拒否へ変更。requires_descendantsは取得前Unsupported、Seatbeltのfork禁止を維持 | 本改訂のSeatbelt実行は未確認。macOSの子孫一括回収は提供せず、成功を主張しない |
-
-Linux targetのcross-checkはtarget未導入（E0463: core/std不在）で失敗し、インストールは行っていない。Unixでfixtureを型検査できてもLinux固有実装のtarget build成功ではない。Linux必須一覧はintegration default 8件／python 9件に加え、rt-4bのtest-only取得crash unit 3件（両feature）。macOS必須一覧は上記Seatbelt 1件。新しいHosted結果・privileged実行結果を得るまでLinux試験を検証済みにしない。最小権限の本番管理サービスは[execution](execution.md)の条件で別途受入する。
-
-
-ローカルDB環境の追加記録: 通常条件のworkspace試験は成功したが、その後の再実行ではPostgres契約試験32件がStorageで失敗した。単独再実行でも、PostgreSQLの`could not resize shared memory segment ... to 33554432 bytes: No space left on device`を確認した。Docker操作・DB初期化・schema削除は行わず、接続ごとの`PGOPTIONS='-c max_parallel_workers_per_gather=0 -c max_parallel_maintenance_workers=0'`でDB内部の並列workerを無効化した単独再検証は成功。これは同じ使い捨てDBへの接続設定であり、アプリ側の複数Run/clientの並行試験やtransactionのassertionは変更していない。通常環境での失敗を成功扱いにしない。
-
-
-最終再検証ではPGOPTIONSだけでも全件成功にはならなかった。`track_counts=off`も加え、libtestを4並列にした実行はPostgres契約108成功/3失敗（接続時のSQLSTATE 53100・同じ共有メモリ不足）、1並列にした実行も109成功/2 Storage失敗で終了した。後者で今回追加したmodel quote・モデル/外部job準備・物理証拠の試験は成功したが、最終workspace全件成功を確認したとは扱わない。先行のworkspace全件成功（683成功・6 ignored）と、この最終DB環境制約を区別する。DataStore検証APIの最終整理後はdata 21件/backend_contract 3件が別途成功。DB環境回復後とHosted CIでの再検証が残る。環境調査用の一時診断出力コードは撤去済み。
-
-### rt-3f：安定IDのraw-byte Artifact保存
-
-DATA-01/02/03/04、REC-08、A17/A23の部分証拠として、`ArtifactStore::stage_named/staged/save`と`ArtifactSpec`を公開。所有namespace内の同ID・同bytes・同metadataは元のArtifactRefへ収束し、差異はConflict。data schema 3にmedia typeを保存し、WorkspaceStoreとの標準ツール構成を維持する。
-
-`backend_contract`の`stable_raw_bytes_memory_local_external_contract`、`stable_raw_bytes_recovers_lost_stage_and_save_responses_without_republication`、`stable_raw_bytes_checks_tokens_and_metadata_before_publication`で再取得、異bytes/metadata拒否、stage/save後の再open、別tenant/Run/Agent拒否、範囲取得、応答喪失と部分uploadからの同ID回復、再commitなしのno-op、偽造token拒否を検証する。既存assertionを弱めず、全要件の状態は昇格させない。PostgreSQLの制御台帳は変更なし。追加の`local_stable_raw_bytes_survive_process_exit_at_stage_and_save`は子process終了（デストラクタなし）から別processで復元する。SIGKILL・電源断・実外部保存adapterの耐久性/性能は残る。
-
-
-## rt-4b：取得途中の孤立実体回収
-
-REC-05/06・SBX-07は**実装済み・Linux未実行**。backendはExecutionLedger intent保存後、実体作成前に所有Run・operation・予定資源とpath・管理directory inode・boot/mount namespaceを永続保存する。取得途中のcgroupは専用subtreeと事前intent、scratchは加えてtmpfs sourceを照合し、既保存inode/mount IDの不一致は隔離する。reconcileはledgerの固定requestと所有Runを照合する。owner fenceと原子予約・重複精算防止は変更しない。
-
-実行証拠：`cargo test -p runtrell --lib execution::linux::tests`は8 passed / 0 failed / 3 ignored。`cargo check --tests --workspace --features runtrell/python`はmacOS nativeで成功。`cargo test -p xtask`は5 passed。macOS単体`precreation_intent_is_discoverable_without_resource_identities`、`precreation_recovery_confirms_absence_and_reclaims_idempotently`、`mount_provenance_rejects_foreign_source_type_and_stacked_mounts`が成功。事前intentの再発見、実体未作成の停止確認、Memory/Disk/Volumeの段階的解放、冪等性、所有不明cgroupの保持、mount由来の照合を確認した。
-
-Linux必須試験は`execution::linux::tests::linux_acquisition_crash_after_cgroup`、`linux_acquisition_crash_after_mount`、`linux_acquisition_crash_before_identity_record`。子processのexit 73と実際の作成/mountをassertし、新backendのinventory・ledger照合・停止・unmount/cgroup削除・全資源receipt・重複回収・所有不明のcgroup/mountの非採用/非削除を検査する。macOSではcompileのみ。Linux実行・Hosted実行・受入完了は未確認。このbackendの無人本番運用はこの受入完了まで無効、コード実行を使わない処理とは分離する。CIは両featureの`linux-acquisition`必須一覧と名前ごとのok/非skipを照合する。
-
-### rt-4a：JSON構文エラーの自律修正（2026-10-26）
-
-基準HEADは`d43cb384ce99e35df50ab75cd1095f29c995d007`、証拠は今回の未commit作業ツリーに対するローカル実行。RUN-07のJSON構文エラーを修正経路から除外していた記載を置換した。VAL-06は下記のhost方針とMemory/Pg契約試験の範囲で検証済み。RUN-07全体と本番接続・全配備構成の受入は区別する。
-
-- `json_syntax_positions_cover_multibyte_eof_and_trailing_input`、`checkpoint_json_hash_ignores_object_key_order`：2件とも成功。行/byte列/offset、UTF-8・EOF・後続文字と、JSONB再読取りに耐える再帰object整列hash（array順を保持）。
-- `json_syntax_candidate_survives_worker_loss_and_revalidation`、`json_syntax_host_limits_stop_without_extra_calls`、`repeated_json_syntax_failure_stops_at_host_repair_count`、Memoryの`json_artifact_syntax_repairs_with_new_runtime`：4件とも成功。候補・位置・原因をcheckpointへ保存して修正・再検証、修正不能/回数/時間/予算/期限で理由付き終了。
-- Pg固有`json_syntax_repair_reopens_with_independent_pool_and_runtime`：成功。最初のpool/Tokio Runtimeを終了し、別pool・PgStore・Runtimeで候補と診断・使用量4 tokenを再読取り。通常予約を伴う追加モデル操作後は2操作とも精算済み・合計8 token、再開側モデル呼出し1回。終端Runの再driveでも同じ結果・使用量を維持。
-- Pgの`json_artifact_syntax_repairs_with_new_runtime`：成功。複数キーのArtifactRef候補、Artifact ID付き診断、新Runtimeで修正された成果物の再検証、2回の通常予約と一度ずつの精算。成果物bytesはMemory DataStoreへ実保存し、Pgは制御checkpoint/台帳を保存する。外部Artifact保存adapterや本番Providerの実証とはしない。
-
-位置はparserの1起算行/byte列（空入力の列は0）と0起算byte offset。instance treeが存在しない不正JSONに項目pointerを推測せずroot pointerを使う。構文エラーの候補は生文字列Valueとしてreceiptに結び付ける。保存失敗・権限・hash/bytes不一致は修正可能な構文エラーへ変換しない。既存の予約原子性、結果不明予約の保持、owner fence、精算・保存完了のassertionは変更しない。
-
-最終検証：指定の使い捨てPostgres接続で`cargo test --workspace`がdoctest込み703成功・0失敗・10 ignored（Linux/実隔離環境試験）。rt-4a追加8ケースは全て成功。`cargo build --workspace --locked`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`cargo run -p xtask -- trace`、`cargo run -p xtask -- hashes`、`cargo run -p xtask -- api-doc`、`git diff --check`も成功。hashesは74件の帰属/headerとMIT licenseを確認、RIG_SNAPSHOT未指定のため元snapshot source hash照合は0件。Hosted・本番Provider・外部保存adapterとLinux実隔離の受入を主張しない。旧版hash/checkpointの互換層・データ移行は追加していない。
-
-## rt-5：任意公開ツールの組立てとモデル向け実行
-
-TOOL-01/02/07/08、ARC-03/07、SEC-01/02/07はstandard_tools::ToolSetとConfigDiagnostic、pin_catalog/dispatch、ExecutionToolの開始/保存時再認可で接続する。DATA-04/05/08、SBX-01/03/07/08、A03/04/08/18/22/26はExecutionTool、既存controller、ExecutionLedger、全Workspace CASとArtifact保持を使う。fake受入はtestkit/tests/standard_tools.rs、実backend受入はtest-mapのrt-5を参照。実隔離の変更後Hosted成功は未確認であり、要件全体の検証済み数を増やさない。
-
-## Earlier runtime acceptance evidence
-
-These results precede the rc.7 additions below. Each result covers the boundary exercised by its fixture. The catalog's overall
-statuses still apply to the full requirements.
-
-| Requirement | Implementation | Test | Result and remaining acceptance |
-| --- | --- | --- | --- |
-| RUN-07 | Embedded driver and operation reconciliation | [`recovered_partial_model_reply_is_charged_once_without_dispatch_or_completion`](../../crates/runtrell-testkit/tests/runtime.rs) | Linux passed. The replacement owner reconciled an incomplete fake model reply once. The tool stayed unsent and the Run ended without a completion. Provider wire truncation and context compaction remain separate. |
-| REC-03 | Embedded driver and operation reconciliation | [`recovered_partial_model_reply_is_charged_once_without_dispatch_or_completion`](../../crates/runtrell-testkit/tests/runtime.rs) | Linux passed for MemoryStore ownership and lookup. Durable takeover with external publication remains open. |
-| VAL-04 | Local namespace backend and evidence binding | [`reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace`](../../crates/runtrell/tests/data.rs) | Linux passed. After reopening, a workspace edit invalidated the old evidence and current evidence was accepted. |
-| DATA-06 | Local namespace backend and class retention | [`reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace`](../../crates/runtrell/tests/data.rs) | Linux passed for log and checkpoint retention through two reopens. Retention, capacity and deletion across all classes in a deployed store remain open. |
-| A17 | Local namespace backend reopen | [`reopened_local_store_enforces_class_expiry_and_revalidates_changed_workspace`](../../crates/runtrell/tests/data.rs) | Linux passed for reopening a saved workspace and checkpoint. Sandbox loss during a save remains open. |
-| REC-05 (ES-07) | PostgreSQL dispatch and settlement | [`cancellation_racing_dispatch_preserves_the_operation_for_settlement`](../../crates/runtrell-postgres/tests/service_queue.rs) | PostgreSQL 18 passed. The extended fixture observes settlement independently of cancellation. Stop and reclamation have their own fixtures. |
-| OPS-02 | PostgreSQL `service_metrics` | [`cancellation_racing_dispatch_preserves_the_operation_for_settlement`](../../crates/runtrell-postgres/tests/service_queue.rs) | PostgreSQL 18 passed. The fixture covers the uncertain operation count during cancellation and its clearance after settlement. Deployment metric export and sustained-load observation remain open. |
-| OPS-06 | PostgreSQL startup schema checks | [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs) | The fixture covers refusing schema 10 and reclaiming the original queued Run after restoring the schema 11 marker. Rollout and reasoned closure of incompatible Runs remain open. |
-| A15 | PostgreSQL startup schema checks | [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs) | PostgreSQL 18 passed. The fixture covers startup refusal with queued work. It uses a version-marker fixture. Consumer rollout and old Run closure remain open. |
-| F03 | PostgreSQL startup schema checks | [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs) | PostgreSQL 18 passed. This exercises the schema boundary without a consumer upgrade. |
-| RUN-01 (ES-08) | Shared execution-service notification contract | [`admitted_run_is_executed_and_visible_over_both_transports` and `durable_dual_transport_conformance`](../../crates/runtrell-service/tests/conformance.rs) | PostgreSQL 18 passed for gRPC streaming and HTTP/SSE with a scripted host. |
-| ARC-06 (ES-02) | PostgreSQL service queue and checkpoint recovery | [`killed_owner_is_replaced_in_another_container`](../../crates/runtrell-postgres/tests/service_oci.rs) | Linux with Docker and PostgreSQL 18 passed. After the original container was killed, a replacement restored the checkpoint under a new lease and the old ownership was rejected. Shared Workspace and Artifact bodies remain open. |
-
-The Linux contracts job runs the ignored OCI process-loss test explicitly.
-The macOS Seatbelt job also runs the local storage and embedded reply fixtures.
-
 ### Model outcome recovery acceptance
 
-These cases trace the
-[model recovery contract](execution-boundary.md#recovering-an-unknown-model-outcome)
-and the [OpenAI Responses execution modes](providers.md#openai-responses-execution-mode).
-The [Memory](../../crates/runtrell-testkit/tests/model_outcome.rs) and
-[PostgreSQL](../../crates/runtrell-postgres/tests/model_outcome.rs) entry
-points share the `model_outcome_recovery` contract. The
-[provider fixtures](../../crates/runtrell-providers/tests/http.rs) exercise the
-OpenAI wire behavior over loopback HTTP. `outcome_matrix_memory` and
-`outcome_matrix_postgres` cover classification.
-`managed_background_reserves_before_submit_and_settles_only_once` and
-`managed_background_resumes_on_an_independent_postgres_pool` cover retrieval.
-
-| Requirement | Scenario | Evidence to verify |
-| --- | --- | --- |
-| A09, A20, REC-03/04, OPS-07 | Worker loss after dispatch is recorded and before the model result is saved | The new worker observes `RecoveryUnconfirmed` on failed lookup. Prior tool operations remain applied and the original reservation remains held. |
-| REC-07, RES-03, OPS-02 | Transport and usage classification | Pre-send failure, possible write, lost or malformed response, and missing usage produce their respective outcomes. Only known usage can settle an attempt. |
-| REC-03/04, PAR-06, OPS-01 | Managed background retrieval across ownership change | One POST, durable response ID, interval polling, verified response identity, and one application and settlement of the final result. |
-| A06, REC-04/07, RES-02/03, OPS-02 | Retrieval unavailable | With host permission, distinct attempt IDs and reservations allow one additional send across concurrent resumes. Budget, deadline, cancellation, or another unknown outcome stops execution with a reason while the original reservation remains held. |
+The [HTTP provider suite](../../crates/runtrell-providers/tests/http.rs)
+covers loopback response truncation after compaction, background retrieval on
+an independent PostgreSQL pool and host-tool stop, collection and settlement.
+Live acceptance must verify the supported model and media routes, usage and
+pricing, cancellation or polling, and failure classification. See the
+[provider contract](providers.md) for route limits.
 
 ### Release candidate isolation results
 
-CI run
-47308072092 for commit `909118d` verified every named test in the Linux
-default (9 plus 3 acquisition), Linux Python (10 plus 3 acquisition), and
-macOS Seatbelt (2) suites. Those results cover the release candidate commit.
-The rc.6 baseline requires its own privileged execution evidence.
-
-| Requirement | Implementation | Named tests | Result |
-| --- | --- | --- | --- |
-| REC-05 | Linux execution backend and supervisor | `linux_cancel_descendants_and_recover_without_registry`, `linux_stop_unconfirmed_is_durable_and_recoverable` | Linux default and Python passed. |
-| REC-06 | Linux execution acquisition and recovery | `linux_acquisition_crash_after_cgroup`, `linux_acquisition_crash_after_mount`, `linux_acquisition_crash_before_identity_record` | Linux default and Python passed and all execution groups were reclaimed. |
-| SBX-07 | Linux execution backend, macOS Seatbelt and execution tool | `linux_cancel_descendants_and_recover_without_registry`, `linux_execution_tool_saves_and_reclaims`, `macos_execution_tool_saves_and_reclaims` | Linux default, Linux Python and macOS passed their respective cases. |
+The [CI workflow](../../.github/workflows/ci.yml) and
+[required suite inventory](../../crates/xtask/src/isolation.rs) define privileged
+Linux default and Python runs, the three Linux acquisition crash cases, and
+the two macOS Seatbelt cases. Acceptance requires the tagged runs to execute
+and pass every required test. Seatbelt must reject requests for descendant
+support before acquisition, consistent with its advertised capability.
 
 ## Standard protocol interoperability
 
@@ -375,41 +232,19 @@ that these tests exercise. The pinned peers are
 [a2a-sdk 1.0.3](../../tools/protocol-interop/a2a/requirements.txt), and
 [@vscode/debugadapter-testsupport 1.68.0](../../tools/protocol-interop/dap/vendor/SHA256SUMS).
 
-| Protocol | Requirement | Test | Result |
-| --- | --- | --- | --- |
-| ACP v1 agent | RUN-01, TOOL-05 | [`acp_v1_official_sdk_completes_approved_prompt`](../../crates/runtrell-testkit/tests/standard_protocols.rs) | Linux passed. The SDK client opened a session, authorized one tool call, and received the final text. |
-| MCP 2026-07-28 stdio client | TOOL-02, TOOL-05, TOOL-06 | [`official_mcp_peer_dispatches_one_approved_stdio_call`](../../crates/runtrell-testkit/tests/standard_protocols.rs) | Linux passed. The SDK server advertised the dated revision and supplied a tool that was discovered and called once after approval. |
-| A2A 1.0 text server | RUN-01, A24, SEC-01 | [`a2a_v1_python_sdk_reads_text_results_over_jsonrpc_and_sse`](../../crates/runtrell-testkit/tests/a2a_sdk.rs) | Linux passed. The SDK discovered the Agent Card, submitted a text task, received its outcome over SSE, and retrieved its result with GetTask. |
-| Read-only DAP launch | RUN-01, SEC-02 | [`dap_microsoft_debug_client_read_only_launch`](../../tools/protocol-interop/dap/launch.cjs) | Linux passed. The SDK drove stdio launch, observed configuration before launch acknowledgement, read stop-scoped data, and continued to termination. |
-
-## rc.7 acceptance additions
-
-| Requirement | Test or check | Boundary |
-| --- | --- | --- |
-| REC-03, ARC-06, ES-02, ES-06 | [`killed_owner_is_replaced_in_another_container`](../../crates/runtrell-postgres/tests/service_oci.rs) | The replacement OCI process uses the new claim generation and restores the persisted Workspace revision and Artifact body through the shared data backend. Deployment shutdown timing and external publication still need acceptance. |
-| RUN-06, RUN-07, A11 | [`truncated_http_body_after_compaction_holds_usage_without_dispatching_a_write`](../../crates/runtrell-providers/tests/http.rs) | Early EOF in a real loopback HTTP response after compaction preserves the committed summary and unresolved reservation. Subsequent reconciliation does not replay or apply the truncated tool call. |
-| REC-05, OPS-02, ES-07 | [`loopback_host_tool_confirms_stop_before_collecting_and_settling_once`](../../crates/runtrell-providers/tests/http.rs) | A host Tool uses real loopback HTTP to launch, confirm remote stop, collect and settle the observed usage once. This covers the host Tool path. Provider-managed remote stop requires its own contract. |
-| REC-03, ES-02 | [`renewal_reports_pool_timeout_and_can_retry_before_expiry`](../../crates/runtrell-postgres/tests/storage_observation.rs) | A PostgreSQL pool timeout reaches the host as `TransientStorage`. The same generation renews within the confirmed lease. A closed pool returns `Storage`. |
-| F06, FORK-10, OPS-05 | [`test_manifest_matches_workspace_release` and lockfile checker tests](../../tools/test-check-consumer-pin.py) | The [adoption check](../adoption/consumer-compatibility.md) covers crate versions and Git resolution. Each consumer verifies workflow acceptance, duplicate implementation removal and the deployed artifact. |
-
-## rc.8 acceptance additions
-
-| Requirement | Test or check | Boundary |
-| --- | --- | --- |
-| REC-03, ES-01, ES-02, ES-10 | [Worker queue tests](../../crates/runtrell-postgres/tests/service_queue.rs) | The worker retries transient claim failures and retries transient renewal failures within the confirmed lease. The handler stops at expiry and a replacement can claim the Run. Permanent claim and renewal failures reach the worker caller. |
-| REC-07, ES-08 | [Transport failure tests](../../crates/runtrell-service/src/transport.rs) | Pool timeout and closed-pool failures produce different statuses and retry metadata in HTTP and gRPC. |
-| REC-07 | [Image tool tests](../../crates/runtrell-testkit/tests/images.rs) | Preparation distinguishes transient and permanent storage failures before provider dispatch. |
+| Protocol | Requirement | Test | Status | rc.17 evidence or remaining acceptance |
+| --- | --- | --- | --- | --- |
+| ACP v1 agent | RUN-01, TOOL-05 | [`acp_v1_official_sdk_completes_approved_prompt`](../../crates/runtrell-testkit/tests/standard_protocols.rs) | open | Need a passing rc.17 run of the pinned SDK case covering session approval and final prompt outcome. |
+| MCP 2026-07-28 stdio client | TOOL-02, TOOL-05, TOOL-06 | [`official_mcp_peer_dispatches_one_approved_stdio_call`](../../crates/runtrell-testkit/tests/standard_protocols.rs) | open | Need a passing rc.17 run of the pinned SDK case covering dated revision discovery and one approved stdio dispatch. |
+| A2A 1.0 text server | RUN-01, A24, SEC-01 | [`a2a_v1_python_sdk_reads_text_results_over_jsonrpc_and_sse`](../../crates/runtrell-testkit/tests/a2a_sdk.rs) | open | Need a passing rc.17 run of the pinned SDK case covering Agent Card discovery, SSE text outcome and GetTask retrieval. |
+| Read-only DAP launch | RUN-01, SEC-02 | [`dap_microsoft_debug_client_read_only_launch`](../../tools/protocol-interop/dap/launch.cjs) | open | Need a passing rc.17 run of the pinned SDK case covering launch ordering, stop-scoped reads and continuation to termination. |
 
 ## Worker preparation memory
 
-- [Body read contracts](../../crates/runtrell/tests/external_workspace.rs)
-  exercise admission before source calls, first-read verification, cached
-  ranges, and cancellation while blocking I/O holds the reservation.
-- [Attachment contracts](../../crates/runtrell/tests/attachments.rs) exercise
-  PDF selection rebuilding with a reservation equal to the worker capacity
-  and transferring part of the reservation to a new owner.
-- [Document view contracts](../../crates/runtrell/tests/document_view_budget.rs)
-  cover source admission for local image and PDF preparation.
-- [Image contracts](../../crates/runtrell-testkit/tests/images.rs) exercise
-  aggregate admission for model inputs and image edits and retention until the
-  prepared payload is dropped.
+The external Workspace and document fixtures exercise verified body reads,
+cached ranges and fixed-version document inputs. Image fixtures cover
+admission limits and settlement after paid failures.
+
+- [`external_workspace_body_is_verified_and_not_serialized`](../../crates/runtrell/tests/external_workspace.rs)
+- [`pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifact_versions`](../../crates/runtrell-providers/tests/support/documents.rs)
+- [`image_count_byte_and_transport_limits_preserve_paid_usage_or_prevent_send`](../../crates/runtrell-providers/tests/support/images.rs)

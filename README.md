@@ -197,14 +197,13 @@ no interpreter or dependency is installed. See [API](docs/design/api.md),
 ## Requirement acceptance
 
 <!-- requirement-summary -->
-The [requirements trace](docs/design/requirements-trace.md) records the rc.6 baseline.
+The [requirements trace](docs/design/requirements-trace.md) records the rc.17 baseline.
 
 | Status | Catalog | Execution service |
 |---|---:|---:|
-| Verified | 45 | 4 |
-| Implemented, Linux execution pending | 3 | 0 |
-| Designed | 74 | 6 |
-| Not started | 0 | 0 |
+| Done | 79 | 4 |
+| Environment-bound | 24 | 2 |
+| Open | 19 | 4 |
 | Consumer-side | 12 | 0 |
 <!-- /requirement-summary -->
 

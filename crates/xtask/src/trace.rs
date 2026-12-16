@@ -2,7 +2,7 @@
 use super::Requirement;
 use std::collections::BTreeMap;
 
-const EVIDENCE: &str = include_str!("trace-rc6.txt");
+const EVIDENCE: &str = include_str!("trace-rc17.txt");
 
 pub(super) fn render(
     catalog: &BTreeMap<String, Requirement>,
@@ -25,8 +25,10 @@ pub(super) fn render(
             let class = expected
                 .remove(id)
                 .ok_or_else(|| format!("unknown or duplicate trace ID: {id}"))?;
-            if (class == "host") != (status == "Consumer-side") {
-                return Err(format!("trace responsibility mismatch: {id}").into());
+            if !matches!(status, "done" | "open" | "environment-bound")
+                || (class == "host" && status == "done")
+            {
+                return Err(format!("invalid trace status for {id}: {status}").into());
             }
             evidence.insert(id, (class, status, source));
         }
@@ -36,33 +38,47 @@ pub(super) fn render(
     }
 
     let mut out = String::from(
-        "# Requirements trace\n\n\
-         Baseline: Runtrell `v0.13.0-rc.6` (`ec20c3d`).\n\n\
-         Source criteria are in the [requirements catalog](../requirements/catalog.json) and\n\
-         [execution-service contract](execution-service.md#acceptance-tests). Verified refers\n\
-         to the named local contract or fixture boundary. Designed includes partial implementation\n\
-         and lists the remaining acceptance condition. Linux status refers to privileged test\n\
-         execution on this baseline. Consumer-side requires evidence from the adopting system.\n\n\
-         Regenerate with `cargo run -p xtask -- trace`.\n\n",
+        r#"# Requirements trace
+
+Baseline: Runtrell `v0.13.0-rc.17` (`baf49c9`).
+
+The [requirements catalog](../requirements/catalog.json) and
+[execution-service contract](execution-service.md#acceptance-tests) define the
+acceptance criteria. Evidence refers to source at the release tag.
+
+- **done** — A named test, CI check or commit covers the requirement at its stated boundary.
+- **open** — A specific acceptance test, combined scenario or result is missing.
+- **environment-bound** — Acceptance requires privileged Linux, macOS, a live provider or a target deployment.
+
+The table records source evidence. Execution results for this tag were not
+collected for this review. Consumer-side rows require evidence from the
+adopting system. The release also requires a complete result set for the 31
+agent evaluations, including failure classifications and zero inconclusive or
+incomplete evaluations. That result set is open and sits outside the catalog,
+execution-service and protocol row counts.
+
+Regenerate with `cargo run -p xtask -- trace`.
+
+"#,
     );
     let mut summary = String::from(
-        "The [requirements trace](docs/design/requirements-trace.md) records the rc.6 baseline.\n\n\
+        "The [requirements trace](docs/design/requirements-trace.md) records the rc.17 baseline.\n\n\
          | Status | Catalog | Execution service |\n|---|---:|---:|\n",
     );
-    for group in [
-        "Verified",
-        "Implemented, Linux execution pending",
-        "Designed",
-        "Not started",
-        "Consumer-side",
+    for (group, group_status) in [
+        ("Done", "done"),
+        ("Environment-bound", "environment-bound"),
+        ("Open", "open"),
+        ("Consumer-side", ""),
     ] {
         out.push_str(&format!(
-            "## {group}\n\n| ID | Scope | Evidence at rc.6 and remaining acceptance |\n|---|---|---|\n",
+            "## {group}\n\n| ID | Scope | Status | rc.17 evidence or remaining acceptance |\n| --- | --- | --- | --- |\n",
         ));
         let mut catalog_count = 0;
         let mut execution_count = 0;
         evidence.retain(|id, (class, status, source)| {
-            if *status != group {
+            let row_group = if *class == "host" { "" } else { *status };
+            if row_group != group_status {
                 return true;
             }
             if *class == "service" {
@@ -70,7 +86,7 @@ pub(super) fn render(
             } else {
                 catalog_count += 1;
             }
-            out.push_str(&format!("| {id} | {class} | {source} |\n"));
+            out.push_str(&format!("| {id} | {class} | {status} | {source} |\n"));
             false
         });
         out.push('\n');
