@@ -210,15 +210,37 @@ async fn rejects_recycled_execution(same_owner: bool) {
 async fn sandbox_capacity_is_held_during_acquisition_and_unconfirmed_cleanup() {
     let _outcomes = test_outcomes::guard();
     let mut limits = Capacity::default();
-    limits.global.insert(OperationKind::Sandbox, 1);
+    limits.global.insert(OperationKind::Sandbox, 2);
     let store = Arc::new(MemoryStore::new(limits));
     let (claim, account) = run(&store, "acquiring").await;
+    let (stopping, _) = run(&store, "stopping").await;
     let (other, _) = run(&store, "contender").await;
     let rt = runtime(store.clone(), FakeModel::default(), vec![]);
     let ledger = MemoryExecutionLedger::default();
     let backend = FakeExecutionBackend::default();
     backend.create_late.store(true, Ordering::SeqCst);
     let reserve = Amount::new(0, 100);
+    let stop_backend = FakeExecutionBackend::default();
+    stop_backend.fail_cleanup.store(true, Ordering::SeqCst);
+    let _ = rt
+        .execute_backend(
+            &stopping,
+            "code",
+            request(),
+            reserve,
+            &ledger,
+            &stop_backend,
+        )
+        .await;
+    let stop_op = store
+        .operation(&stopping.run, "code")
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = ledger.get(&stopping.run, &stop_op.id).await.unwrap();
+    assert!(pending.resources[&Resource::Cpu].released);
+    assert!(!pending.reclaimed());
+    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 1);
     let mut acquiring =
         pin!(rt.execute_backend(&claim, "code", request(), reserve, &ledger, &backend));
     assert!(
@@ -227,7 +249,7 @@ async fn sandbox_capacity_is_held_during_acquisition_and_unconfirmed_cleanup() {
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending()
     );
-    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 1);
+    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 2);
     assert_eq!(
         rt.execute_backend(&other, "code", request(), reserve, &ledger, &backend)
             .await,
@@ -238,7 +260,7 @@ async fn sandbox_capacity_is_held_during_acquisition_and_unconfirmed_cleanup() {
         .unwrap();
     assert_eq!(store.get(&claim.run).await.unwrap().stop, Progress::Unknown);
     assert_eq!(store.account(&account).await.unwrap().reserved, reserve);
-    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 1);
+    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 2);
 
     backend.fail_cleanup.store(true, Ordering::SeqCst);
     backend.create_late.store(false, Ordering::SeqCst);
@@ -247,12 +269,31 @@ async fn sandbox_capacity_is_held_during_acquisition_and_unconfirmed_cleanup() {
     let record = ledger.get(&claim.run, &op.id).await.unwrap();
     assert!(record.resources[&Resource::Cpu].released);
     assert!(!record.resources[&Resource::Disk].released);
-    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 1);
+    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 2);
     assert_eq!(
         rt.execute_backend(&other, "code", request(), reserve, &ledger, &backend)
             .await,
         Err(Error::Backpressure)
     );
+    // Control work still progresses while both Sandbox permits are held.
+    rt.cancel_backend(&stopping, "code", &ledger, &stop_backend)
+        .await
+        .unwrap();
+    assert!(
+        ledger
+            .get(&stopping.run, &stop_op.id)
+            .await
+            .unwrap()
+            .reclaimed()
+    );
+    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 1);
+    assert!(matches!(
+        rt.execute_backend(&other, "code", request(), reserve, &ledger, &backend)
+            .await
+            .unwrap(),
+        ExternalResult::Applied { .. }
+    ));
+    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 1);
     rt.cancel_backend(&claim, "code", &ledger, &backend)
         .await
         .unwrap();
@@ -262,10 +303,4 @@ async fn sandbox_capacity_is_held_during_acquisition_and_unconfirmed_cleanup() {
         Amount::default()
     );
     assert_eq!(store.slot_count(OperationKind::Sandbox).await, 0);
-    assert!(matches!(
-        rt.execute_backend(&other, "code", request(), reserve, &ledger, &backend)
-            .await
-            .unwrap(),
-        ExternalResult::Applied { .. }
-    ));
 }

@@ -342,8 +342,10 @@ async fn acp_v1_official_sdk_completes_approved_prompt() {
 
     let messages = Arc::new(Mutex::new(Vec::new()));
     let updates = messages.clone();
+    let permissions = Arc::new(Mutex::new(Vec::new()));
+    let received_permissions = permissions.clone();
     let (input, output) = tokio::io::split(client);
-    tokio::time::timeout(
+    let prompted_session = tokio::time::timeout(
         TIMEOUT,
         Client
             .v1()
@@ -357,12 +359,16 @@ async fn acp_v1_official_sdk_completes_approved_prompt() {
                 agent_client_protocol::on_receive_notification!(),
             )
             .on_receive_request(
-                async |request: RequestPermissionRequest, responder, _| {
+                async move |request: RequestPermissionRequest, responder, _| {
                     let allowed = request
                         .options
                         .iter()
                         .find(|option| option.kind == PermissionOptionKind::AllowOnce)
                         .expect("the agent must offer one-time approval");
+                    received_permissions
+                        .lock()
+                        .unwrap()
+                        .push((request.session_id, request.tool_call.tool_call_id));
                     responder.respond(RequestPermissionResponse::new(
                         RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
                             allowed.option_id.clone(),
@@ -385,13 +391,13 @@ async fn acp_v1_official_sdk_completes_approved_prompt() {
                         .await?;
                     let response = connection
                         .send_request(PromptRequest::new(
-                            session.session_id,
+                            session.session_id.clone(),
                             vec![ContentBlock::Text(TextContent::new("Check status"))],
                         ))
                         .block_task()
                         .await?;
                     assert_eq!(response.stop_reason, StopReason::EndTurn);
-                    Ok(())
+                    Ok(session.session_id)
                 },
             ),
     )
@@ -403,6 +409,21 @@ async fn acp_v1_official_sdk_completes_approved_prompt() {
         .unwrap()
         .unwrap()
         .unwrap();
+    let operations = operations(&host, 0).await;
+    let permissions = permissions.lock().unwrap();
+    let [(requested_session, tool_call)] = permissions.as_slice() else {
+        panic!("expected exactly one permission request, got {permissions:?}");
+    };
+    assert_eq!(requested_session, &prompted_session);
+    let operation = operations
+        .iter()
+        .find(|operation| operation.id == tool_call.0.as_ref())
+        .expect("the permission request must identify a stored operation");
+    let [approval] = operation.approvals.as_slice() else {
+        panic!("expected exactly one approval for the tool call");
+    };
+    assert_eq!(approval.decision, Some(ApprovalDecision::AllowOnce));
+    assert_eq!(operation.send_count, 1);
     let messages = messages.lock().unwrap();
     assert!(matches!(
         messages.as_slice(),

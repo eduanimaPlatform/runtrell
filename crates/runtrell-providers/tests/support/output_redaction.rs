@@ -63,6 +63,23 @@ async fn provider_echoes_are_excluded_from_image_receipts_and_artifacts() {
         .await
         .unwrap();
     assert_eq!(stored.bytes(), png().as_slice());
+    let outsider = Namespace {
+        owner: RunHandle {
+            tenant: artifact.owner.owner.tenant.clone(),
+            id: "other-run".into(),
+        },
+        agent: artifact.owner.agent.clone(),
+    };
+    assert_ne!(outsider.owner, artifact.owner.owner);
+    let cross_run = Access::for_actor(outsider, artifact.owner.clone());
+    assert_eq!(
+        tool.resolver
+            .store
+            .read_artifact(&cross_run, &artifact, 0, 4096)
+            .await
+            .unwrap_err(),
+        Error::PermissionDenied
+    );
     for marker in echoed.split_whitespace() {
         assert!(!serde_json::to_string(&output).unwrap().contains(marker));
     }
