@@ -434,15 +434,16 @@ async fn service_child_occupancy_counts_against_later_root_admission() {
 }
 
 #[tokio::test]
-async fn peer_principal_admitted_under_sustained_child_registration() {
+async fn runnable_children_share_a_run_slot_with_other_sources_and_tenants() {
     let pool = pool().await;
     let schema = format!("child_load_{}", uuid::Uuid::new_v4().simple());
     let mut capacity = Capacity {
-        tenant_queue: 4,
+        tenant_queue: 5,
         service_principal_queue: 3,
         service_principal_runs: 1,
         ..Capacity::default()
     };
+    capacity.global.insert(OperationKind::Run, 1);
     capacity.tenant.insert(OperationKind::ChildRun, 2);
     let store = Arc::new(
         PgStore::initialize(pool.clone(), &schema, capacity)
@@ -511,23 +512,59 @@ async fn peer_principal_admitted_under_sustained_child_registration() {
         )
         .await
         .unwrap();
-        let peer_claim = store.claim_next("peer", round, 100).await.unwrap().unwrap();
-        assert_eq!(peer_claim.run, peer);
-        finish(&store, &peer_claim, round).await;
+        let next_peer = start(
+            &store,
+            &pool,
+            ("shared", "peer"),
+            "interactive",
+            &format!("next-peer-{round}"),
+            round,
+            None,
+        )
+        .await
+        .unwrap();
+        let remote = start(
+            &store,
+            &pool,
+            ("remote", "batch"),
+            "batch",
+            &format!("remote-{round}"),
+            round,
+            None,
+        )
+        .await
+        .unwrap();
 
-        // The parent yields its principal's only active Run slot to the children.
+        // Release the parent so both children can compete for the global Run slot.
         store
             .handoff(&claim, "children", round + 1, round)
             .await
             .unwrap();
-        for (_, child) in &children {
-            let child_claim = store
-                .claim_next("child", round, 100)
+        let ready = store.service_metrics(round).await.unwrap();
+        assert_eq!(ready.eligible, 5);
+        assert_eq!(ready.run_slots, 0);
+        assert_eq!(ready.run_slot_limit, 1);
+        // Keep a peer ready while the first child runs, and a child ready while
+        // both peers in the other source get their turn.
+        let expected = [&remote, &peer, &children[0].1, &next_peer, &children[1].1];
+        for (waiting, expected) in (0..5).rev().zip(expected) {
+            let contender = store
+                .claim_next("scheduler", round, 100)
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(&child_claim.run, child);
-            finish(&store, &child_claim, round).await;
+            assert_eq!(&contender.run, expected);
+            let busy = store.service_metrics(round).await.unwrap();
+            assert_eq!(busy.eligible, waiting);
+            assert_eq!(busy.run_slots, 1);
+            assert!(
+                store
+                    .claim_next("contending-worker", round, 100)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            finish(&store, &contender, round).await;
         }
         claim = store
             .claim_next("parent", round + 1, 100)
