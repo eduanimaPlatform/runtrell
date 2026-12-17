@@ -773,13 +773,13 @@ impl LinuxBackend {
                 if !status.success() {
                     r.observation.failure = Some(format!("PROCESS_EXIT: {status}"));
                 }
-                process_output(
+                Some(process_output(
                     out,
                     err,
                     status.code(),
                     r.request.limits.output_bytes,
                     &mut r.observation.failure,
-                )
+                ))
             }
             Err(e) => {
                 r.observation.failure = Some(e.to_string());
@@ -1401,6 +1401,57 @@ mod tests {
         assert_eq!(
             observation.result.unwrap(),
             json!({"stdout":[7],"stderr":[],"exit":0,"files":{"result":[42]}})
+        );
+    }
+
+    #[test]
+    fn encoded_stderr_overflow_preserves_the_failed_exit_through_collection() {
+        let root = tempfile::tempdir().unwrap();
+        let groups = tempfile::tempdir().unwrap();
+        let backend = fixture(root.path(), groups.path());
+        let context = crash_context();
+        let id = LinuxBackend::id(&context);
+        let mut row = ready_record(&backend, &context);
+        row.observation.state = ExecutionState::Collecting;
+        row.request.limits.output_bytes = 150;
+        row.request.output_paths.push("result".into());
+        row.observation.failure = Some("PROCESS_EXIT: exit status: 7".into());
+        row.observation.result = Some(process_output(
+            vec![],
+            vec![0xff; 30],
+            Some(7),
+            row.request.limits.output_bytes,
+            &mut row.observation.failure,
+        ));
+        backend.save(&id, &row).unwrap();
+
+        let scratch = backend.dir(&id).join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        fs::write(scratch.join("result"), [42]).unwrap();
+        let files = backend.collect_output_files(&Entry {
+            request: row.request.clone(),
+            observation: row.observation.clone(),
+            scratch,
+            cancel: tokio::sync::watch::channel(false).0,
+        });
+        assert_eq!(files.as_ref().unwrap()["result"], Some(vec![42]));
+        backend
+            .record_collected_output(&id, &mut row, files)
+            .unwrap();
+
+        let observation = backend.load(&id).unwrap().observation;
+        let result = observation.result.unwrap();
+        assert_eq!(result["exit"], 7);
+        assert_eq!(result["stderr_truncated"], true);
+        let stderr = result["stderr"].as_array().unwrap();
+        assert!(!stderr.is_empty() && stderr.len() < 30);
+        assert!(stderr.iter().all(|byte| byte == 255));
+        assert!(serde_json::to_vec(&result).unwrap().len() <= 150);
+        assert!(
+            observation
+                .failure
+                .unwrap()
+                .starts_with("PROCESS_EXIT: exit status: 7")
         );
     }
 

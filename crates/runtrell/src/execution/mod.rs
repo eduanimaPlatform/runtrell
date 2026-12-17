@@ -37,6 +37,10 @@ pub struct ExecutionLimits {
     pub acquire_ms: u64,
     pub stop_ms: u64,
     pub cleanup_ms: u64,
+    /// Byte limit for the serialized process output and collected files.
+    /// If the process result exceeds it, stderr is shortened first and the
+    /// result marks the loss with `stderr_truncated`. The observed exit code
+    /// and reason are retained even if the limit is too small for metadata.
     pub output_bytes: usize,
     /// Empty means deny all network; initial backends reject nonempty allowlists.
     pub network_allow: Vec<String>,

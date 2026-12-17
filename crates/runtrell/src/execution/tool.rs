@@ -332,6 +332,9 @@ impl<
         let mut output = json!({"artifact":artifact, "exit":raw["exit"], "failure":failure,
             "stdout":preview(&raw["stdout"], self.config.summary_bytes),
             "stderr":preview(&raw["stderr"], self.config.summary_bytes)});
+        if raw["stderr_truncated"] == true {
+            output["stderr"]["truncated"] = json!(true);
+        }
         match saved {
             Ok(snapshot) => {
                 output["saved"] = json!(true);

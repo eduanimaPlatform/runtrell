@@ -100,6 +100,8 @@ copy・hash検査・出力file回収・物理directory削除はTokioのblocking 
 
 出力fileのpath/manifest費用もbyte枠へ含め、変更のない入力fileはstream比較して出力から省く。stdout/stderr/fileを合わせた最終JSON envelopeにもoutput_bytes上限を適用する。runtime hash不一致等の開始前拒否は未使用環境をStoppedとして記録し、後続cleanupで回収できる。
 
+The local backends measure the compact JSON result against `output_bytes`. If the process result exceeds the budget, they shorten stderr first and mark the loss with `stderr_truncated`. The observed exit code and reason are retained even if the budget is smaller than the minimum JSON result. In that case the failure reason also records any stderr truncation.
+
 ## rt-3b: Linux の主力構成（実装済み・Linux 実行未検証）
 
 公開の任意 backend `LinuxBackend` は既存の ExecutionBackend / ExecutionLedger / lazy dispatch を利用する。既存 `ProcessBackend` と macOS 経路は残す。上表の Linux process の非対応欄は従来の ProcessBackend の能力であり、LinuxBackend の制約は以下が正本となる。全 Run への起動や採用を強制しない。ホストは具体的な資源値と実行許可を供給する。

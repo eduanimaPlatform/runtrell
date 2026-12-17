@@ -552,7 +552,7 @@ async fn supervise(mut command: Command, job: &Entry) -> (Option<Value>, Option<
                 job.request.limits.output_bytes,
                 &mut failure,
             );
-            (value, failure)
+            (Some(value), failure)
         }
         Err(e) => (None, Some(e)),
     }
@@ -564,13 +564,48 @@ pub(super) fn process_output(
     exit: Option<i32>,
     limit: usize,
     failure: &mut Option<String>,
-) -> Option<Value> {
-    let value = json!({"stdout":stdout,"stderr":stderr,"exit":exit});
-    if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= limit) {
-        Some(value)
-    } else {
+) -> Value {
+    let mut output = json!({"stdout":stdout,"stderr":stderr,"exit":exit});
+    if serde_json::to_vec(&output)
+        .expect("process output serializes")
+        .len()
+        <= limit
+    {
+        return output;
+    }
+
+    if stderr.is_empty() {
         record_output_loss(failure, "OUTPUT_LIMIT");
-        None
+    } else {
+        output["stderr_truncated"] = json!(true);
+        record_output_loss(failure, "OUTPUT_LIMIT: STDERR_TRUNCATED");
+    }
+    let mut size = serde_json::to_vec(&output)
+        .expect("process output serializes")
+        .len();
+    trim_output_stream(&mut output["stderr"], &mut size, limit);
+    trim_output_stream(&mut output["stdout"], &mut size, limit);
+    if size > limit {
+        // Tiny budgets still retain the observed exit. The failure carries any truncation marker.
+        return json!({"exit":exit});
+    }
+    output
+}
+
+fn trim_output_stream(stream: &mut Value, size: &mut usize, limit: usize) {
+    let bytes = stream.as_array_mut().expect("process stream is an array");
+    while *size > limit {
+        let Some(byte) = bytes.pop() else {
+            break;
+        };
+        let byte = byte.as_u64().expect("process stream contains byte values");
+        // Compact JSON encodes each byte as a decimal number and separates items with commas.
+        let digits = match byte {
+            0..=9 => 1,
+            10..=99 => 2,
+            _ => 3,
+        };
+        *size -= digits + usize::from(!bytes.is_empty());
     }
 }
 
@@ -732,6 +767,34 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn process_output_keeps_exit_metadata_under_a_tiny_budget() {
+        let mut failure = Some("PROCESS_EXIT: exit status: 7".into());
+        let result = process_output(vec![1], vec![2], Some(7), 1, &mut failure);
+        assert_eq!(result, json!({"exit": 7}));
+        assert_eq!(
+            failure.as_deref(),
+            Some("PROCESS_EXIT: exit status: 7 | OUTPUT_LOST: OUTPUT_LIMIT: STDERR_TRUNCATED")
+        );
+    }
+
+    #[test]
+    fn process_output_trims_stderr_before_stdout() {
+        let stdout = vec![0xff; 25];
+        let stderr = (0..25).collect::<Vec<u8>>();
+        let expected = json!({
+            "exit": 7,
+            "stdout": stdout,
+            "stderr": &stderr[..12],
+            "stderr_truncated": true,
+        });
+        let limit = serde_json::to_vec(&expected).unwrap().len();
+        assert_eq!(
+            process_output(stdout, stderr, Some(7), limit, &mut None),
+            expected
+        );
+    }
+
     #[test]
     fn collection_bounds_data_and_refuses_links_and_special_files() {
         use std::os::unix::fs::symlink;
