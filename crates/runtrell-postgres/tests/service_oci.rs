@@ -3,8 +3,8 @@
 //! process-loss test explicitly on a Linux Docker host with ubuntu:24.04.
 #![cfg(target_os = "linux")]
 use runtrell::data::{
-    Access, ArtifactRef, ArtifactStore, DataClass, DataStore, Namespace, StoragePolicy,
-    WorkspaceStore,
+    Access, ArtifactRef, ArtifactSpec, ArtifactStore, DataClass, DataStore, Namespace,
+    StoragePolicy, WorkspaceStore,
 };
 use runtrell::*;
 use runtrell_postgres::PgStore;
@@ -137,33 +137,16 @@ async fn killed_owner_is_replaced_in_another_container() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    let mut ready_signal = listen_ready(&pool, &schema).await;
     let first = Container::start(&schema, "first", &shared.0);
-    let ready = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let saved = store.get(&run).await.unwrap();
-            if saved.checkpoint.is_some() {
-                return saved.owner.unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "first worker failed to checkpoint: {}",
-            docker(&["logs", &first.0])
-        )
-    });
+    wait_ready(&mut ready_signal).await;
+    drop(ready_signal);
+    let ready = store.get(&run).await.unwrap().owner.unwrap();
     docker(&["kill", "--signal", "KILL", &first.0]);
     assert!(store.claim_next("early", 10, 10).await.unwrap().is_none());
 
     let replacement = Container::start(&schema, "replacement", &shared.0);
-    assert_eq!(
-        docker(&["wait", &replacement.0]).trim(),
-        "0",
-        "{}",
-        docker(&["logs", &replacement.0]),
-    );
+    wait_for_replacement(&replacement).await;
     let saved = store.get(&run).await.unwrap();
     assert_eq!(saved.generation, ready.generation + 1);
     assert_eq!(saved.checkpoint.unwrap().payload["workspace_revision"], 1);
@@ -184,7 +167,8 @@ async fn oci_worker_child() {
         receipt::worker(&schema, &mode).await;
         return;
     }
-    let store = PgStore::connect(pool().await, &schema, Capacity::default())
+    let pool = pool().await;
+    let store = PgStore::connect(pool.clone(), &schema, Capacity::default())
         .await
         .unwrap();
     let data = DataStore::local(Path::new("/service-data"), StoragePolicy::default()).unwrap();
@@ -218,18 +202,34 @@ async fn oci_worker_child() {
             )
             .await
             .unwrap();
+        // The sandbox has a newer copy and its next Artifact body has been staged.
+        // The worker has yet to publish either change when the parent kills it.
+        let private_root = Path::new("/tmp/unpublished-workspace");
+        std::fs::create_dir(private_root).unwrap();
+        let private = DataStore::local(private_root, StoragePolicy::default()).unwrap();
+        private
+            .write(&access, "report", None, b"unpublished")
+            .await
+            .unwrap();
+        data.stage_named(
+            &access,
+            ArtifactSpec {
+                id: "interrupted-save".into(),
+                media_type: "application/octet-stream".into(),
+                class: DataClass::Intermediate,
+            },
+            b"unpublished",
+            1,
+        )
+        .unwrap();
+        signal_ready(&pool, &schema).await;
         std::future::pending::<()>().await;
     } else {
-        let claim = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(claim) = store.claim_next("replacement", 11, 10).await.unwrap() {
-                    break claim;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("expired ownership should become available");
+        let claim = store
+            .claim_next("replacement", 11, 10)
+            .await
+            .unwrap()
+            .unwrap();
         let checkpoint = store.get(&claim.run).await.unwrap().checkpoint.unwrap();
         let workspace_revision = checkpoint.payload["workspace_revision"].as_u64().unwrap();
         let access = access(&claim.run);
@@ -249,6 +249,50 @@ async fn oci_worker_child() {
                 .bytes(),
             ARTIFACT_BYTES,
         );
+        assert_eq!(
+            data.snapshot(&access).await.unwrap().revision,
+            workspace_revision
+        );
+        assert!(data.staged(&access, "interrupted-save").is_ok());
+        assert_eq!(
+            data.artifact(&access, "interrupted-save")
+                .await
+                .unwrap_err(),
+            Error::NotFound
+        );
         store.handoff(&claim, "paused", 100, 11).await.unwrap();
     }
+}
+
+async fn listen_ready(pool: &sqlx::PgPool, schema: &str) -> sqlx::postgres::PgListener {
+    let mut listener = sqlx::postgres::PgListener::connect_with(pool)
+        .await
+        .unwrap();
+    listener.listen(schema).await.unwrap();
+    listener
+}
+
+async fn signal_ready(pool: &sqlx::PgPool, schema: &str) {
+    sqlx::query("SELECT pg_notify($1, '')")
+        .bind(schema)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn wait_ready(listener: &mut sqlx::postgres::PgListener) {
+    tokio::time::timeout(Duration::from_secs(10), listener.recv())
+        .await
+        .expect("worker did not reach the interruption point")
+        .unwrap();
+}
+
+async fn wait_for_replacement(container: &Container) {
+    let id = container.0.clone();
+    let wait = tokio::task::spawn_blocking(move || docker(&["wait", &id]));
+    let status = tokio::time::timeout(Duration::from_secs(15), wait)
+        .await
+        .expect("replacement has not exited")
+        .unwrap();
+    assert_eq!(status.trim(), "0", "{}", docker(&["logs", &container.0]));
 }

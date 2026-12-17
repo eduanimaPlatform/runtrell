@@ -1150,6 +1150,7 @@ pub enum AmbiguityEvidence {
 /// Why the effect is unresolved. Usage has its own classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AmbiguityReason {
+    InteractiveInputRequired,
     TransportAfterPossibleWrite,
     ResponseLost,
     ResponseDecode,
@@ -1811,8 +1812,17 @@ pub struct ToolContext {
     pub attempt: u32,
     /// Absolute operation/Run deadline in Unix milliseconds (Clock epoch).
     pub deadline: Option<u64>,
+    /// Primary permission required by the caller.
     pub permission: String,
+    /// Other grants required by the same call, including across recovery lookups.
+    pub additional_permissions: Vec<String>,
     pub account_binding: String,
+}
+impl ToolContext {
+    pub(crate) fn required_permissions(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.permission.as_str())
+            .chain(self.additional_permissions.iter().map(String::as_str))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelRequest {
@@ -2155,6 +2165,14 @@ pub trait Tool: Send + Sync {
         &self,
         _context: &ToolContext,
         _input: &Value,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Request a stop for a previously sent operation after its execution grant is revoked.
+    fn stop_revoked(
+        &self,
+        _context: &ToolContext,
     ) -> impl std::future::Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
@@ -2637,6 +2655,8 @@ pub struct Capacity {
     /// Per-tenant queue capacity (default 16). Execution-service admission
     /// counts all unfinished service Runs for the tenant against this bound.
     pub tenant_queue: usize,
+    /// Unfinished service Runs per tenant and authenticated principal (default 8).
+    pub service_principal_queue: usize,
     /// Concurrent execution-service Runs per tenant and authenticated source (default 8).
     pub service_source_runs: usize,
     /// Concurrent execution-service Runs per tenant and authenticated principal (default 8).
@@ -2660,6 +2680,7 @@ impl Default for Capacity {
             run: limits,
             queue: 64,
             tenant_queue: 16,
+            service_principal_queue: 8,
             service_source_runs: 8,
             service_principal_runs: 8,
         }

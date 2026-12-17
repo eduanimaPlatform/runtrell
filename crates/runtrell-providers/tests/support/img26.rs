@@ -544,7 +544,7 @@ async fn managed_img26_estimates_and_settles_bounded_raster_requests() {
         let clock = TestClock::default();
         clock.set(now);
         let mut provider = Images::connect(id, if edit { models::OperationKind::RasterEdit } else { models::OperationKind::RasterGenerate }, None, Connection {
-            run: run.clone(), session: None, credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+            run: run.clone(), session: None, credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
             attachment_resolver: None, retry_policy: RetryPolicy::default(), timeout_ms: 10000,
             context_cap: None, input_token_cap: None, max_output_tokens: None, reasoning: None,
             prompt_cache_key: None,

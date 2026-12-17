@@ -179,6 +179,7 @@ fn a22_stale_workspace_copy_and_other_run_are_rejected() {
             attempt: 1,
             deadline: None,
             permission: "execute".into(),
+            additional_permissions: vec![],
             account_binding: "host".into(),
         };
         let b = FakeExecutionBackend::default();
@@ -268,6 +269,7 @@ fn a18_cancel_is_observed_while_execution_is_running() {
             attempt: 1,
             deadline: None,
             permission: "execute".into(),
+            additional_permissions: vec![],
             account_binding: "host".into(),
         };
         let b = FakeExecutionBackend::default();
@@ -419,6 +421,7 @@ fn workspace_copy_is_fixed_and_collected_files_merge_with_same_base() {
             attempt: 1,
             deadline: None,
             permission: "execute".into(),
+            additional_permissions: vec![],
             account_binding: "host".into(),
         };
         let mut record = ExecutionRecord::intent(&ctx, req);

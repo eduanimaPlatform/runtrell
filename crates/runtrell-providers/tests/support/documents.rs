@@ -1080,6 +1080,7 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
             attempt: op.request.attempt,
             deadline: None,
             permission: "document.view".into(),
+            additional_permissions: vec![],
             account_binding: "documents".into(),
             recovery_proof: None,
         };

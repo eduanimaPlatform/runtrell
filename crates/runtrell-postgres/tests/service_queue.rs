@@ -1492,6 +1492,7 @@ async fn capacity_worker_fixture(
     capacity.global.insert(OperationKind::Run, count);
     capacity.tenant.insert(OperationKind::Run, count);
     capacity.tenant_queue = count;
+    capacity.service_principal_queue = count;
     capacity.service_source_runs = count;
     capacity.service_principal_runs = count;
     let store = PgStore::initialize(pool.clone(), &schema, capacity.clone())

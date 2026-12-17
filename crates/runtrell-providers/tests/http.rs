@@ -36,6 +36,7 @@ mod openai_image_contracts {
     }
     include!("support/images.rs");
     include!("support/openai_images.rs");
+    include!("support/output_redaction.rs");
     include!("support/img26.rs");
 }
 #[cfg(feature = "gemini")]
@@ -370,6 +371,7 @@ fn context() -> ToolContext {
         attempt: 1,
         deadline: None,
         permission: "model".into(),
+        additional_permissions: vec![],
         account_binding: "host".into(),
     }
 }
@@ -657,7 +659,31 @@ async fn invalid_success_body_settles_before_bounded_model_retry() {
 #[cfg(feature = "openai")]
 async fn response_failure_retry(measured: bool) {
     let _outcomes = runtrell::test_outcomes::guard();
-    use runtrell::memory::MemoryStore;
+    use std::sync::Arc;
+    let store = Arc::new(runtrell::memory::MemoryStore::default());
+    let account = store
+        .create_account_with_policy(
+            "tenant",
+            Amount::new(10_000, 10_000),
+            None,
+            AccountPolicy {
+                continue_with_unknown: !measured,
+                ..AccountPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    response_failure_retry_on_account(store, account, measured, "http-overload", "answer").await;
+}
+
+#[cfg(feature = "openai")]
+async fn response_failure_retry_on_account(
+    store: std::sync::Arc<runtrell::memory::MemoryStore>,
+    account: String,
+    measured: bool,
+    key: &str,
+    prompt: &str,
+) {
     use runtrell::test_outcomes::{OutcomeException, expect_operations};
     use runtrell_testkit::{
         BusinessTool, DecisionFinalizer, DecisionValidator, FakePolicy, TestClock,
@@ -672,26 +698,10 @@ async fn response_failure_retry(measured: bool) {
         (503, "Retry-After: 6\r\n", overload)
     };
     let (url, server) = sequence_server(vec![first, (200, "", success)]).await;
-    let store = Arc::new(MemoryStore::default());
-    let account = store
-        .create_account_with_policy(
-            "tenant",
-            Amount::new(10_000, 10_000),
-            None,
-            AccountPolicy {
-                continue_with_unknown: !measured,
-                ..AccountPolicy::default()
-            },
-        )
-        .await
-        .unwrap();
+    let before = store.account(&account).await.unwrap().used;
+    let expected_usage = |delta| Amount::new(before.tokens + delta, before.micro_usd + delta);
     let run = store
-        .start(RunSpec::new(
-            "tenant",
-            "http-overload",
-            account.clone(),
-            "answer",
-        ))
+        .start(RunSpec::new("tenant", key, account.clone(), prompt))
         .await
         .unwrap();
     let base = std::time::SystemTime::now()
@@ -744,7 +754,7 @@ async fn response_failure_retry(measured: bool) {
     );
     if measured {
         let saved = store.account(&account).await.unwrap();
-        assert_eq!(saved.used, Amount::new(4, 4));
+        assert_eq!(saved.used, expected_usage(4));
         assert_eq!(saved.reserved, Amount::default());
         assert!(matches!(
             old.result,
@@ -767,9 +777,15 @@ async fn response_failure_retry(measured: bool) {
     assert_eq!(attempts[1].request.attempt, 2);
     let saved = store.account(&account).await.unwrap();
     assert_eq!(saved.unknown, u64::from(!measured));
-    assert_eq!(server.await.unwrap().len(), 2);
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for (attempt, request) in attempts.iter().zip(&requests) {
+        assert!(attempt.request.reserve.micro_usd > 0);
+        assert_eq!(attempt.send_count, 1);
+        assert!(request.split_once("\r\n\r\n").unwrap().1.contains(prompt));
+    }
     if measured {
-        assert_eq!(saved.used, Amount::new(8, 8));
+        assert_eq!(saved.used, expected_usage(8));
         assert!(
             attempts
                 .iter()
@@ -2139,7 +2155,7 @@ async fn bundled_model_requires_reservation_and_settles_once() {
             let calls = calls.clone();
             move |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(ApiKey::new("FIXTURE-KEY"))
+                Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })
             }
         }),
         context_cap: None,
@@ -2306,7 +2322,7 @@ async fn managed_input_count_failure_preserves_safe_diagnostic() {
             Connection {
                 run,
                 session: None,
-                credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+                credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
                 attachment_resolver: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: 10_000,
@@ -2416,7 +2432,7 @@ async fn managed_context_cap_counts_final_input_and_blocks_long_context() {
             Connection {
                 run,
                 session: None,
-                credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+                credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
                 attachment_resolver: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: 10_000,
@@ -2584,7 +2600,9 @@ async fn managed_openrouter_requires_the_bound_payer_and_checks_the_charge() {
             Connection {
                 run: run.clone(),
                 session: None,
-                credentials: Arc::new(move |_| Ok(ApiKey::openrouter("FIXTURE-KEY", payer))),
+                credentials: Arc::new(move |_| {
+                    Box::pin(async move { Ok(ApiKey::openrouter("FIXTURE-KEY", payer)) })
+                }),
                 attachment_resolver: None,
                 retry_policy: RetryPolicy::default(),
                 timeout_ms: 10_000,
@@ -2677,6 +2695,9 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
     struct RemoteJob {
         client: reqwest::Client,
         url: String,
+        poll_entered: tokio::sync::Notify,
+        poll_release: tokio::sync::Notify,
+        gate_poll: std::sync::atomic::AtomicBool,
     }
     impl RemoteJob {
         async fn request(&self, method: reqwest::Method, suffix: &str) -> reqwest::Response {
@@ -2721,7 +2742,16 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
             })
         }
 
-        async fn lookup(&self, _: &ToolContext, _: Value) -> Result<Lookup> {
+        async fn lookup(&self, context: &ToolContext, _: Value) -> Result<Lookup> {
+            if context.claim.worker == "replacement"
+                && context.claim.generation > 1
+                && self
+                    .gate_poll
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.poll_entered.notify_one();
+                self.poll_release.notified().await;
+            }
             let response = self.request(reqwest::Method::GET, "/job-1").await;
             if !response.status().is_success() {
                 return Ok(Lookup::Unavailable(LookupFailure::Rejected(
@@ -2777,6 +2807,9 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
             .build()
             .unwrap(),
         url,
+        poll_entered: tokio::sync::Notify::new(),
+        poll_release: tokio::sync::Notify::new(),
+        gate_poll: std::sync::atomic::AtomicBool::new(true),
     };
     let descriptor = tool.descriptor();
     let mut request = DispatchRequest::new(
@@ -2790,7 +2823,7 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
     request.scope = Some(runtrell::file_tools::catalog_digest(&descriptor));
     let runtime = Runtime {
         store: store.clone(),
-        model: FakeModel::default(),
+        model: FakeModel::scripted(vec![FakeModel::decision(json!({"decision": "keep"}))]),
         tools: vec![tool],
         policy: FakePolicy::default(),
         clock: TestClock::default(),
@@ -2843,7 +2876,35 @@ async fn loopback_host_tool_confirms_stop_before_collecting_and_settling_once() 
         .await
         .unwrap();
     assert!(replacement.generation > claim.generation);
-    let stopped = runtime.cancel(&replacement, "operator stop").await.unwrap();
+    let mut stopping = std::pin::pin!(runtime.cancel(&replacement, "operator stop"));
+    tokio::select! {
+        () = tool.poll_entered.notified() => {}
+        _ = &mut stopping => panic!("replacement finished before polling the original job"),
+    }
+    let other_account = store
+        .create_account("tenant", Amount::new(1000, 1000), None)
+        .await
+        .unwrap();
+    let other = store
+        .start(RunSpec::new(
+            "tenant",
+            "interactive",
+            other_account,
+            "input",
+        ))
+        .await
+        .unwrap();
+    let other_claim = store
+        .claim(&other, "replacement", runtime.clock.now(), 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.drive(&other_claim).await.unwrap().state,
+        RunState::Terminal(Terminal::Succeeded)
+    );
+    assert!(!store.operation(&run, "job").await.unwrap().unwrap().settled);
+    tool.poll_release.notify_one();
+    let stopped = stopping.await.unwrap();
     assert_eq!(
         stopped.cancellation_status(),
         Some(CancellationStatus::StopConfirmed)
@@ -3079,7 +3140,7 @@ async fn managed_background_contract<S: ControlStore>(
         Connection {
             run: run.clone(),
             session: None,
-            credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+            credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
             attachment_resolver: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: 10_000,
@@ -3404,7 +3465,7 @@ async fn managed_gemini_wire_binds_the_thinking_budget_and_verifies_the_sku() {
         Connection {
             run: run.clone(),
             session: None,
-            credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+            credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
             attachment_resolver: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: 10_000,
@@ -3619,7 +3680,7 @@ async fn responses_worker_stop(stop_after_body: bool) {
         Connection {
             run: run.clone(),
             session: None,
-            credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+            credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
             attachment_resolver: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: 10_000,
@@ -3818,7 +3879,7 @@ async fn responses_compaction_with_file_history(reply: CompactedReply) {
         Connection {
             run: run.clone(),
             session: None,
-            credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+            credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
             attachment_resolver: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: 10_000,

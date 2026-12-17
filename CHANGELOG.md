@@ -18,6 +18,19 @@
 
 ### Fixed
 
+- Root service admission counts unfinished registered child Runs toward the
+  shared tenant and principal queue limits. Child registration uses child permits.
+- Request a stop under the cancel grant if execution authorization is revoked
+  during acquisition or detected after a worker takes over a bound environment.
+  This also applies to registered execution tools.
+- Require the full execution identity before recording an observation or
+  accepting resource release and cost evidence.
+- Defer Linux scratch reclamation when recovery cannot collect output because
+  another worker holds the operation lock.
+- **Breaking Rust API:** Managed provider credential resolvers return async
+  futures. A refresh that waits past the send deadline is dropped before sending.
+- An MCP server that asks for input ends the Run and keeps the unresolved
+  effect recorded instead of waiting.
 - Classify all PostgreSQL I/O failures, including temporary name resolution
   failures, as transient storage errors so workers can retry after an outage.
 

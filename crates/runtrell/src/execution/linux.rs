@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! cgroup v2 + bubblewrap + host-mounted bounded tmpfs. No process registry is needed.
 //! Control files are outside the sandbox. A durable Running record is never restarted.
-use super::process::{Entry, bounded, collect_files};
+use super::process::{
+    Entry, add_output_files, bounded, collect_files, process_output, record_output_loss,
+};
 use super::*;
 use std::{
     fs::{self, File, OpenOptions},
@@ -54,6 +56,9 @@ pub struct LinuxBackend {
     version: String,
     helper_hash: String,
     launcher_hash: String,
+    // Simulate an owned scratch mount and inject collection errors without mount privileges.
+    #[cfg(test)]
+    collection_failures: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LinuxUsage {
@@ -79,6 +84,15 @@ struct Record {
     usage: Option<LinuxUsage>,
     group_inode: Option<u64>,
     scratch_mount_id: Option<u64>,
+}
+impl Record {
+    fn into_observation(mut self) -> Observation {
+        if self.observation.state == ExecutionState::Collecting {
+            // The partial exit result is retained only to resume collection.
+            self.observation.result = None;
+        }
+        self.observation
+    }
 }
 /// Persisted before any kernel resource is created. The delegated subtree is
 /// exclusively managed by this backend; payloads cannot write either namespace.
@@ -114,7 +128,10 @@ fn acquisition_boundary(name: &str) {
     }
 }
 fn io(e: std::io::Error) -> Error {
-    Error::Invalid(format!("LINUX_IO: {e}"))
+    match rustix::io::Errno::from_io_error(&e) {
+        Some(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE) => Error::TransientStorage,
+        _ => Error::Invalid(format!("LINUX_IO: {e}")),
+    }
 }
 fn start_request(
     request: &ExecutionRequest,
@@ -204,6 +221,8 @@ impl LinuxBackend {
             version,
             helper_hash,
             launcher_hash,
+            #[cfg(test)]
+            collection_failures: None,
         })
     }
     fn id(c: &ToolContext) -> String {
@@ -243,6 +262,10 @@ impl LinuxBackend {
         }
         if !fs::symlink_metadata(&path).map_err(io)?.is_dir() {
             return Err(Error::Conflict);
+        }
+        #[cfg(test)]
+        if self.collection_failures.is_some() {
+            return Ok(Some(1));
         }
         owned_mount_identity(&path, &format!("rt-{id}"))
     }
@@ -360,7 +383,7 @@ impl LinuxBackend {
         {
             return Err(Error::Conflict);
         }
-        Ok(r.observation)
+        Ok(r.into_observation())
     }
     pub fn usage(&self, c: &ToolContext) -> Result<LinuxUsage> {
         let id = Self::id(c);
@@ -577,7 +600,10 @@ impl LinuxBackend {
     fn recover_stop(&self, id: &str, r: &mut Record) -> Result<Progress> {
         if matches!(
             r.observation.state,
-            ExecutionState::Stopped | ExecutionState::Destroyed | ExecutionState::Reclaiming
+            ExecutionState::Collecting
+                | ExecutionState::Stopped
+                | ExecutionState::Destroyed
+                | ExecutionState::Reclaiming
         ) {
             return Ok(Progress::Confirmed);
         }
@@ -599,32 +625,72 @@ impl LinuxBackend {
             // Seal late joins even when acquisition stopped before mkdir.
             let _barrier = self.seal_join(id)?;
         }
-        r.observation.state = ExecutionState::Stopped;
+        r.observation.state = ExecutionState::Collecting;
         r.observation.failure = Some("RECOVERED_STOP_RESULT_UNKNOWN".into());
         r.observation
             .released_resources
             .extend([Resource::Cpu, Resource::Pid]);
-        if !r.preparing
-            && r.scratch_mount_id.is_some()
-            && self.scratch_identity(id)? == r.scratch_mount_id
-        {
+        self.save(id, r)?;
+        Ok(Progress::Confirmed)
+    }
+    fn collect_output_files(&self, job: &Entry) -> Result<BTreeMap<String, Option<Vec<u8>>>> {
+        #[cfg(test)]
+        if let Some(failures) = &self.collection_failures {
+            use std::sync::atomic::Ordering::Relaxed;
+            if failures
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(super::process::output_open_error(rustix::io::Errno::MFILE));
+            }
+        }
+        collect_files(job)
+    }
+    fn collect_output(&self, id: &str, r: &mut Record) -> Result<()> {
+        if r.observation.state != ExecutionState::Collecting {
+            return Ok(());
+        }
+        let mount = self.scratch_identity(id)?;
+        if mount != r.scratch_mount_id {
+            return Err(Error::Conflict);
+        }
+        let files = if mount.is_some() && !r.preparing {
             let job = Entry {
                 request: r.request.clone(),
                 observation: r.observation.clone(),
                 scratch: self.dir(id).join("scratch"),
                 cancel: tokio::sync::watch::channel(false).0,
             };
-            if let Ok(files) = collect_files(&job) {
-                let value = json!({"stdout":[],"stderr":[],"exit":null,"files":files});
-                if serde_json::to_vec(&value)
-                    .is_ok_and(|b| b.len() <= r.request.limits.output_bytes)
-                {
-                    r.observation.result = Some(value);
-                }
+            self.collect_output_files(&job)
+        } else {
+            Err(Error::Invalid("NO_RECOVERABLE_SCRATCH".into()))
+        };
+        self.record_collected_output(id, r, files)
+    }
+    fn record_collected_output(
+        &self,
+        id: &str,
+        r: &mut Record,
+        files: Result<BTreeMap<String, Option<Vec<u8>>>>,
+    ) -> Result<()> {
+        let mut completed = r.clone();
+        match files.and_then(|files| {
+            add_output_files(
+                &mut completed.observation.result,
+                files,
+                r.request.limits.output_bytes,
+            )
+        }) {
+            Ok(()) => {}
+            Err(error @ (Error::PermissionDenied | Error::Invalid(_))) => {
+                record_output_loss(&mut completed.observation.failure, error);
             }
+            Err(error) => return Err(error),
         }
-        self.save(id, r)?;
-        Ok(Progress::Confirmed)
+        completed.observation.state = ExecutionState::Stopped;
+        self.save(id, &completed)?;
+        *r = completed;
+        Ok(())
     }
     async fn run(
         self,
@@ -707,7 +773,13 @@ impl LinuxBackend {
                 if !status.success() {
                     r.observation.failure = Some(format!("PROCESS_EXIT: {status}"));
                 }
-                Some(json!({"stdout":out,"stderr":err,"exit":status.code()}))
+                Some(process_output(
+                    out,
+                    err,
+                    status.code(),
+                    r.request.limits.output_bytes,
+                    &mut r.observation.failure,
+                ))
             }
             Err(e) => {
                 r.observation.failure = Some(e.to_string());
@@ -745,14 +817,20 @@ impl LinuxBackend {
             // The writer, rather than its awaiting Future, owns the OS lock.
             // Runtime shutdown/drop must not allow another record writer in.
             let _lock = lock;
-            let result = b.finish_blocking(&id, &mut row, value, deadline, clock);
-            if let Err(e) = &result {
+            let stopped = b.finish_blocking(&id, &mut row, value, deadline, clock);
+            let result = if let Err(e) = stopped {
                 row.observation.state = ExecutionState::Unknown;
                 row.observation.failure = Some(format!("STOP_UNCONFIRMED: {e}"));
                 // Never silently leave Running when stop confirmation fails.
                 // A failed durable write is still an error, never a receipt.
                 b.save(&id, &row)?;
-            }
+                Err(e)
+            } else {
+                match b.collect_output(&id, &mut row) {
+                    Err(Error::Storage | Error::TransientStorage) => Ok(()),
+                    result => result,
+                }
+            };
             Ok::<_, Error>((row, result))
         })
         .await
@@ -782,35 +860,10 @@ impl LinuxBackend {
         }
         r.usage = Some(read_usage(&self.group(id))?);
         r.observation.state = ExecutionState::Collecting;
+        r.observation.result = value;
         r.observation
             .released_resources
             .extend([Resource::Cpu, Resource::Pid]);
-        self.save(id, r)?;
-        let mut value = value;
-        if r.observation.failure.is_none() {
-            let job = Entry {
-                request: r.request.clone(),
-                observation: r.observation.clone(),
-                scratch: self.dir(id).join("scratch"),
-                cancel: tokio::sync::watch::channel(false).0,
-            };
-            match collect_files(&job) {
-                Ok(files) => {
-                    if let Some(v) = &mut value {
-                        v["files"] = json!(files);
-                    }
-                }
-                Err(e) => r.observation.failure = Some(e.to_string()),
-            }
-        }
-        if value.as_ref().is_some_and(|v| {
-            serde_json::to_vec(v).map_or(true, |b| b.len() > r.request.limits.output_bytes)
-        }) {
-            value = None;
-            r.observation.failure = Some("OUTPUT_LIMIT".into());
-        }
-        r.observation.result = value;
-        r.observation.state = ExecutionState::Stopped;
         self.save(id, r)
     }
 }
@@ -1006,7 +1059,15 @@ impl ExecutionBackend for LinuxBackend {
                 return Ok(None);
             }
             // Malformed/mismatched evidence is an error, never a missing-resource receipt.
-            Ok(Some(backend.load(&id)?.observation))
+            let lock = backend.lock(&id)?;
+            let mut record = backend.load(&id)?;
+            if let Some(_lock) = lock {
+                match backend.collect_output(&id, &mut record) {
+                    Err(Error::Storage | Error::TransientStorage) => {}
+                    result => result?,
+                }
+            }
+            Ok(Some(record.into_observation()))
         })
         .await
         .map_err(|_| Error::Storage)?
@@ -1083,13 +1144,17 @@ impl ExecutionBackend for LinuxBackend {
             }
             if !matches!(
                 r.observation.state,
-                ExecutionState::Stopped | ExecutionState::Reclaiming
+                ExecutionState::Collecting | ExecutionState::Stopped | ExecutionState::Reclaiming
             ) {
                 return Ok(Progress::Unknown);
             }
             let (group, mounted) = backend.identities(&id, &r)?;
             if group.is_some() && !backend.empty(&id, &r)? {
                 return Ok(Progress::Unknown);
+            }
+            match backend.collect_output(&id, &mut r) {
+                Err(Error::Storage | Error::TransientStorage) => return Ok(Progress::Pending),
+                result => result?,
             }
             if r.observation.state == ExecutionState::Stopped {
                 r.observation.state = ExecutionState::Reclaiming;
@@ -1250,6 +1315,7 @@ mod tests {
             version: "test-version".into(),
             helper_hash: String::new(),
             launcher_hash: String::new(),
+            collection_failures: None,
         }
     }
     fn ready_record(b: &LinuxBackend, c: &ToolContext) -> Record {
@@ -1278,6 +1344,213 @@ mod tests {
         b.save(&id, &row).unwrap();
         row
     }
+    #[tokio::test]
+    async fn normal_exit_retries_collection_after_emfile() {
+        use std::{
+            os::unix::fs::MetadataExt,
+            sync::{Arc, atomic::AtomicUsize},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let groups = tempfile::tempdir().unwrap();
+        let mut b = fixture(root.path(), groups.path());
+        b.collection_failures = Some(Arc::new(AtomicUsize::new(2)));
+        let c = crash_context();
+        let id = LinuxBackend::id(&c);
+        let mut row = ready_record(&b, &c);
+        row.observation.state = ExecutionState::Running;
+        row.request.output_paths.push("result".into());
+        let scratch = b.dir(&id).join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        fs::write(scratch.join("result"), [42]).unwrap();
+        row.scratch_mount_id = b.scratch_identity(&id).unwrap();
+        let group = b.group(&id);
+        fs::create_dir(&group).unwrap();
+        row.group_inode = Some(fs::metadata(&group).unwrap().ino());
+        for (name, value) in [
+            ("cgroup.events", "populated 0\n"),
+            ("cpu.stat", "usage_usec 123\n"),
+            ("memory.peak", "4096"),
+            ("memory.events", "oom_kill 0\n"),
+            ("pids.events", "max 0\n"),
+        ] {
+            fs::write(group.join(name), value).unwrap();
+        }
+        b.save(&id, &row).unwrap();
+        let lock = b.lock(&id).unwrap().unwrap();
+        b.finish(
+            &id,
+            &mut row,
+            Some(json!({"stdout":[7],"stderr":[],"exit":0})),
+            lock,
+            SystemStopClock,
+        )
+        .await
+        .unwrap();
+
+        let mut recovered = fixture(root.path(), groups.path());
+        recovered.collection_failures = b.collection_failures.clone();
+        assert_eq!(
+            recovered.load(&id).unwrap().observation.state,
+            ExecutionState::Collecting
+        );
+        assert_eq!(recovered.destroy(&c).await.unwrap(), Progress::Pending);
+        assert!(scratch.join("result").exists());
+        let observation = recovered.lookup(&c).await.unwrap().unwrap();
+        assert_eq!(observation.state, ExecutionState::Stopped);
+        assert_eq!(observation.failure, None);
+        assert_eq!(
+            observation.result.unwrap(),
+            json!({"stdout":[7],"stderr":[],"exit":0,"files":{"result":[42]}})
+        );
+    }
+
+    #[test]
+    fn encoded_stderr_overflow_preserves_the_failed_exit_through_collection() {
+        let root = tempfile::tempdir().unwrap();
+        let groups = tempfile::tempdir().unwrap();
+        let backend = fixture(root.path(), groups.path());
+        let context = crash_context();
+        let id = LinuxBackend::id(&context);
+        let mut row = ready_record(&backend, &context);
+        row.observation.state = ExecutionState::Collecting;
+        row.request.limits.output_bytes = 150;
+        row.request.output_paths.push("result".into());
+        row.observation.failure = Some("PROCESS_EXIT: exit status: 7".into());
+        row.observation.result = Some(process_output(
+            vec![],
+            vec![0xff; 30],
+            Some(7),
+            row.request.limits.output_bytes,
+            &mut row.observation.failure,
+        ));
+        backend.save(&id, &row).unwrap();
+
+        let scratch = backend.dir(&id).join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        fs::write(scratch.join("result"), [42]).unwrap();
+        let files = backend.collect_output_files(&Entry {
+            request: row.request.clone(),
+            observation: row.observation.clone(),
+            scratch,
+            cancel: tokio::sync::watch::channel(false).0,
+        });
+        assert_eq!(files.as_ref().unwrap()["result"], Some(vec![42]));
+        backend
+            .record_collected_output(&id, &mut row, files)
+            .unwrap();
+
+        let observation = backend.load(&id).unwrap().observation;
+        let result = observation.result.unwrap();
+        assert_eq!(result["exit"], 7);
+        assert_eq!(result["stderr_truncated"], true);
+        let stderr = result["stderr"].as_array().unwrap();
+        assert!(!stderr.is_empty() && stderr.len() < 30);
+        assert!(stderr.iter().all(|byte| byte == 255));
+        assert!(serde_json::to_vec(&result).unwrap().len() <= 150);
+        assert!(
+            observation
+                .failure
+                .unwrap()
+                .starts_with("PROCESS_EXIT: exit status: 7")
+        );
+    }
+
+    #[test]
+    fn output_collection_preserves_failed_exit_when_files_are_lost() {
+        let result = json!({"stdout":[],"stderr":[101,114,114],"exit":7});
+        for (file_size, loss) in [(27, "OUTPUT_LIMIT"), (30, "OUTPUT_FILE_LIMIT")] {
+            let root = tempfile::tempdir().unwrap();
+            let groups = tempfile::tempdir().unwrap();
+            let b = fixture(root.path(), groups.path());
+            let c = crash_context();
+            let id = LinuxBackend::id(&c);
+            let mut row = ready_record(&b, &c);
+            row.observation.state = ExecutionState::Collecting;
+            row.observation.result = Some(result.clone());
+            row.observation.failure = Some("PROCESS_EXIT: exit status: 7".into());
+            row.request.output_paths.push("result".into());
+            row.request.limits.output_bytes = 150;
+            let scratch = b.dir(&id).join("scratch");
+            fs::create_dir(&scratch).unwrap();
+            fs::write(scratch.join("result"), vec![255; file_size]).unwrap();
+            let files = b.collect_output_files(&Entry {
+                request: row.request.clone(),
+                observation: row.observation.clone(),
+                scratch,
+                cancel: tokio::sync::watch::channel(false).0,
+            });
+            b.save(&id, &row).unwrap();
+
+            b.record_collected_output(&id, &mut row, files).unwrap();
+
+            let observation = b.load(&id).unwrap().observation;
+            assert_eq!(observation.state, ExecutionState::Stopped);
+            assert_eq!(observation.result, Some(result.clone()));
+            let failure = observation.failure.unwrap();
+            assert!(
+                failure.starts_with("PROCESS_EXIT: exit status: 7"),
+                "{failure}"
+            );
+            assert!(
+                failure.contains("OUTPUT_LOST") && failure.contains(loss),
+                "{failure}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovered_output_storage_failure_blocks_reclamation_and_allows_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let groups = tempfile::tempdir().unwrap();
+        let b = fixture(root.path(), groups.path());
+        let c = crash_context();
+        let id = LinuxBackend::id(&c);
+        let mut row = ready_record(&b, &c);
+        row.observation.state = ExecutionState::Collecting;
+        row.observation.failure = Some("RECOVERED_STOP_RESULT_UNKNOWN".into());
+        b.save(&id, &row).unwrap();
+
+        // The shared collector reports a failed dup (including EMFILE) as Storage.
+        assert_eq!(
+            b.record_collected_output(&id, &mut row, Err(Error::Storage)),
+            Err(Error::Storage)
+        );
+        assert_eq!(b.load(&id).unwrap().observation, row.observation);
+        assert_eq!(row.observation.state, ExecutionState::Collecting);
+
+        let files = BTreeMap::from([("result".into(), Some(vec![42]))]);
+        b.record_collected_output(&id, &mut row, Ok(files)).unwrap();
+        let output = b.load(&id).unwrap().observation.result.unwrap();
+        assert_eq!(output["files"]["result"], json!([42]));
+    }
+
+    #[tokio::test]
+    async fn destroy_records_permanently_unavailable_recovered_output() {
+        let root = tempfile::tempdir().unwrap();
+        let groups = tempfile::tempdir().unwrap();
+        let b = fixture(root.path(), groups.path());
+        let c = crash_context();
+        let id = LinuxBackend::id(&c);
+        let mut row = ready_record(&b, &c);
+        row.preparing = true;
+        row.observation.state = ExecutionState::Collecting;
+        row.observation.failure = Some("RECOVERED_STOP_RESULT_UNKNOWN".into());
+        b.save(&id, &row).unwrap();
+        let scratch = b.dir(&id).join("scratch");
+        fs::create_dir(&scratch).unwrap();
+
+        assert_eq!(b.destroy(&c).await.unwrap(), Progress::Confirmed);
+        assert!(!scratch.exists());
+        let observation = b.load(&id).unwrap().observation;
+        assert_eq!(observation.state, ExecutionState::Destroyed);
+        assert_eq!(
+            observation.failure.as_deref(),
+            Some(
+                "RECOVERED_STOP_RESULT_UNKNOWN | OUTPUT_LOST: invalid input: NO_RECOVERABLE_SCRATCH"
+            )
+        );
+    }
+
     #[tokio::test]
     async fn destroy_receipt_survives_inherited_operation_lock() {
         let root = tempfile::tempdir().unwrap();
@@ -1322,6 +1595,37 @@ mod tests {
         drop(inherited_lock);
         assert_eq!(b.destroy(&c).await.unwrap(), Progress::Confirmed);
     }
+    #[tokio::test]
+    async fn contended_lookup_defers_destruction_until_output_collection() {
+        let root = tempfile::tempdir().unwrap();
+        let groups = tempfile::tempdir().unwrap();
+        let b = fixture(root.path(), groups.path());
+        let c = crash_context();
+        let id = LinuxBackend::id(&c);
+        let mut row = ready_record(&b, &c);
+        row.preparing = true;
+        row.observation.state = ExecutionState::Collecting;
+        row.observation.failure = Some("RECOVERED_STOP_RESULT_UNKNOWN".into());
+        row.observation.released_resources = [Resource::Cpu, Resource::Pid].into();
+        b.save(&id, &row).unwrap();
+        let writer = b.lock(&id).unwrap().unwrap();
+        let observation = b.lookup(&c).await.unwrap().unwrap();
+        drop(writer);
+        if observation.state == ExecutionState::Stopped {
+            b.destroy(&c).await.unwrap();
+        }
+        assert_eq!(
+            b.load(&id).unwrap().observation,
+            row.observation,
+            "contended lookup allowed premature destruction"
+        );
+        assert_eq!(observation.state, ExecutionState::Collecting);
+        assert_eq!(
+            b.lookup(&c).await.unwrap().unwrap().state,
+            ExecutionState::Stopped
+        );
+    }
+
     #[tokio::test]
     async fn destroy_contention_requires_valid_terminal_receipt() {
         let root = tempfile::tempdir().unwrap();
@@ -1739,6 +2043,7 @@ mod tests {
             attempt: 1,
             deadline: None,
             permission: "execute".into(),
+            additional_permissions: vec![],
             account_binding: "test".into(),
         }
     }
@@ -2018,7 +2323,7 @@ mod tests {
             Progress::Confirmed
         );
         let saved = b.load(&id).unwrap();
-        assert_eq!(saved.observation.state, ExecutionState::Stopped);
+        assert_eq!(saved.observation.state, ExecutionState::Collecting);
         assert_eq!(
             saved.observation.released_resources,
             [Resource::Cpu, Resource::Pid].into()
@@ -2051,6 +2356,7 @@ mod tests {
             attempt: 1,
             deadline: None,
             permission: "execute".into(),
+            additional_permissions: vec![],
             account_binding: "host".into(),
         };
         let id = LinuxBackend::id(&c);

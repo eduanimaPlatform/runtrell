@@ -97,6 +97,31 @@ fn response(choice: Vec<AssistantContent>) -> CompletionResponse {
     )
 }
 
+#[test]
+fn excluded_stream_payload_is_absent_from_trace_events() {
+    let markers = ["trace-credential-canary", "trace-private@example.invalid"];
+    let items = items([vec![json!({
+        "item": "unknown",
+        "value": {"type": "text", "text": markers.join(" ")}
+    })]]);
+    let capture = crate::test_utils::TraceCapture::default();
+    tracing::subscriber::with_default(capture.subscriber(), || {
+        // Other tests may have registered this callsite without a subscriber.
+        tracing::callsite::rebuild_interest_cache();
+        let mut asm = assembler();
+        ingest_all(&mut asm, &items);
+        assert_eq!(asm.excluded_assistant_content(), 1);
+        drop(asm);
+    });
+    let events = capture.events();
+    assert!(events.iter().any(|event| {
+        event.level == tracing::Level::DEBUG && event.fields.get("excluded") == Some(&json!(1))
+    }));
+    for marker in markers {
+        assert!(!format!("{events:?}").contains(marker));
+    }
+}
+
 /// A mid-stream assembler survives a serde round trip: feeding the rest
 /// of the stream to the restored assembler produces the same turn as an
 /// uninterrupted run — a saved world can resume a streamed turn.

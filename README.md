@@ -201,9 +201,9 @@ The [requirements trace](docs/design/requirements-trace.md) records the rc.17 ba
 
 | Status | Catalog | Execution service |
 |---|---:|---:|
-| Done | 79 | 4 |
+| Done | 92 | 4 |
 | Environment-bound | 24 | 2 |
-| Open | 19 | 4 |
+| Open | 6 | 4 |
 | Consumer-side | 12 | 0 |
 <!-- /requirement-summary -->
 

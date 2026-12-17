@@ -353,6 +353,7 @@ pub fn runtime(
         finalizer: std::sync::Arc::new(DecisionFinalizer),
     }
 }
+pub mod acceptance_boundary_unattended;
 pub mod execution;
 pub mod execution_contracts;
 pub use execution::{FakeExecutionBackend, FakeExecutionRegistry};

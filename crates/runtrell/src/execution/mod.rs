@@ -37,6 +37,10 @@ pub struct ExecutionLimits {
     pub acquire_ms: u64,
     pub stop_ms: u64,
     pub cleanup_ms: u64,
+    /// Byte limit for the serialized process output and collected files.
+    /// If the process result exceeds it, stderr is shortened first and the
+    /// result marks the loss with `stderr_truncated`. The observed exit code
+    /// and reason are retained even if the limit is too small for metadata.
     pub output_bytes: usize,
     /// Empty means deny all network; initial backends reject nonempty allowlists.
     pub network_allow: Vec<String>,
@@ -270,6 +274,7 @@ pub trait ExecutionBackend: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Option<Observation>>> + Send;
     fn cancel(&self, context: &ToolContext)
     -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Request physical stop and report its progress without collecting outputs.
     fn stop(
         &self,
         context: &ToolContext,
@@ -350,7 +355,12 @@ impl ExecutionRecord {
                     .is_none_or(|n| n.condition != v.condition || (v.released && !n.released))
             })
             || next.observation.as_ref().is_some_and(|o| {
-                o.execution.owner != next.owner || o.execution.id != next.context_operation
+                o.execution.owner != next.owner
+                    || o.execution.id != next.context_operation
+                    || self
+                        .observation
+                        .as_ref()
+                        .is_some_and(|old| old.execution != o.execution)
             })
         {
             return Err(Error::Conflict);

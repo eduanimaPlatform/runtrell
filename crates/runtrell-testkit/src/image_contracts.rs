@@ -710,6 +710,7 @@ pub async fn workflow_reopened<S: ControlStore + 'static>(
         attempt: 1,
         deadline: None,
         permission: "model".into(),
+        additional_permissions: vec![],
         account_binding: "host".into(),
     };
     assert_eq!(

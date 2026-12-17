@@ -391,21 +391,12 @@ impl ExecutionBackend for ProcessBackend {
             }
             tokio::task::spawn_blocking(move || {
                 if failure.is_none() {
-                    match collect_files(&job) {
-                        Ok(files) => {
-                            if let Some(v) = &mut result {
-                                v["files"] = json!(files);
-                            }
-                        }
-                        Err(err) => failure = Some(err.to_string()),
+                    let collected = collect_files(&job).and_then(|files| {
+                        add_output_files(&mut result, files, job.request.limits.output_bytes)
+                    });
+                    if let Err(error) = collected {
+                        record_output_loss(&mut failure, error);
                     }
-                }
-                if result.as_ref().is_some_and(|v| {
-                    serde_json::to_vec(v)
-                        .map_or(true, |bytes| bytes.len() > job.request.limits.output_bytes)
-                }) {
-                    result = None;
-                    failure = Some("OUTPUT_LIMIT".into());
                 }
                 if let Ok(mut rows) = entries.lock()
                     && let Some(e) = rows.get_mut(&id)
@@ -449,22 +440,22 @@ impl ExecutionBackend for ProcessBackend {
     }
     async fn stop(&self, c: &ToolContext) -> Result<Progress> {
         self.cancel(c).await?;
-        Ok(match self.lookup(c).await? {
-            Some(o)
-                if matches!(
-                    o.state,
-                    ExecutionState::Collecting
-                        | ExecutionState::Stopped
-                        | ExecutionState::Reclaiming
-                        | ExecutionState::Destroyed
-                ) =>
+        let entries = self.entries.lock().map_err(|_| Error::Storage)?;
+        Ok(
+            match entries
+                .get(&Self::entry_key(c))
+                .map(|e| e.observation.state)
             {
-                Progress::Confirmed
-            }
-            Some(o) if o.state == ExecutionState::Unknown => Progress::Unknown,
-            Some(_) => Progress::Pending,
-            None => Progress::Unknown,
-        })
+                Some(
+                    ExecutionState::Collecting
+                    | ExecutionState::Stopped
+                    | ExecutionState::Reclaiming
+                    | ExecutionState::Destroyed,
+                ) => Progress::Confirmed,
+                Some(ExecutionState::Unknown) | None => Progress::Unknown,
+                Some(_) => Progress::Pending,
+            },
+        )
     }
     async fn destroy(&self, c: &ToolContext) -> Result<Progress> {
         let scratch = {
@@ -553,14 +544,110 @@ async fn supervise(mut command: Command, job: &Entry) -> (Option<Value>, Option<
     }
     match result {
         Ok((out, err, status)) => {
-            let value = json!({"stdout":out,"stderr":err,"exit":status.code()});
-            if status.success() {
-                (Some(value), None)
-            } else {
-                (Some(value), Some(format!("PROCESS_EXIT: {status}")))
-            }
+            let mut failure = (!status.success()).then(|| format!("PROCESS_EXIT: {status}"));
+            let value = process_output(
+                out,
+                err,
+                status.code(),
+                job.request.limits.output_bytes,
+                &mut failure,
+            );
+            (Some(value), failure)
         }
         Err(e) => (None, Some(e)),
+    }
+}
+
+pub(super) fn process_output(
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit: Option<i32>,
+    limit: usize,
+    failure: &mut Option<String>,
+) -> Value {
+    let mut output = json!({"stdout":stdout,"stderr":stderr,"exit":exit});
+    if serde_json::to_vec(&output)
+        .expect("process output serializes")
+        .len()
+        <= limit
+    {
+        return output;
+    }
+
+    if stderr.is_empty() {
+        record_output_loss(failure, "OUTPUT_LIMIT");
+    } else {
+        output["stderr_truncated"] = json!(true);
+        record_output_loss(failure, "OUTPUT_LIMIT: STDERR_TRUNCATED");
+    }
+    let mut size = serde_json::to_vec(&output)
+        .expect("process output serializes")
+        .len();
+    trim_output_stream(&mut output["stderr"], &mut size, limit);
+    trim_output_stream(&mut output["stdout"], &mut size, limit);
+    if size > limit {
+        // Tiny budgets still retain the observed exit. The failure carries any truncation marker.
+        return json!({"exit":exit});
+    }
+    output
+}
+
+fn trim_output_stream(stream: &mut Value, size: &mut usize, limit: usize) {
+    let bytes = stream.as_array_mut().expect("process stream is an array");
+    while *size > limit {
+        let Some(byte) = bytes.pop() else {
+            break;
+        };
+        let byte = byte.as_u64().expect("process stream contains byte values");
+        // Compact JSON encodes each byte as a decimal number and separates items with commas.
+        let digits = match byte {
+            0..=9 => 1,
+            10..=99 => 2,
+            _ => 3,
+        };
+        *size -= digits + usize::from(!bytes.is_empty());
+    }
+}
+
+pub(super) fn add_output_files(
+    result: &mut Option<Value>,
+    files: BTreeMap<String, Option<Vec<u8>>>,
+    limit: usize,
+) -> Result<()> {
+    let mut output = result
+        .clone()
+        .unwrap_or_else(|| json!({"stdout":[],"stderr":[],"exit":null}));
+    output["files"] = json!(files);
+    if serde_json::to_vec(&output)
+        .map_err(|_| Error::Storage)?
+        .len()
+        > limit
+    {
+        return Err(Error::Invalid("OUTPUT_LIMIT".into()));
+    }
+    *result = Some(output);
+    Ok(())
+}
+
+pub(super) fn record_output_loss(failure: &mut Option<String>, error: impl std::fmt::Display) {
+    let loss = format!("OUTPUT_LOST: {error}");
+    if let Some(reason) = failure {
+        reason.push_str(" | ");
+        reason.push_str(&loss);
+    } else {
+        *failure = Some(loss);
+    }
+}
+
+pub(super) fn output_open_error(error: rustix::io::Errno) -> Error {
+    match error {
+        rustix::io::Errno::LOOP
+        | rustix::io::Errno::NOTDIR
+        | rustix::io::Errno::ACCESS
+        | rustix::io::Errno::PERM
+        | rustix::io::Errno::NXIO
+        | rustix::io::Errno::NODEV => Error::PermissionDenied,
+        _ => Error::Storage,
     }
 }
 
@@ -575,7 +662,7 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|_| Error::PermissionDenied)?;
+    .map_err(output_open_error)?;
     let mut result = BTreeMap::new();
     let mut remaining = job.request.limits.output_bytes / 3;
     let paths: BTreeSet<_> = job
@@ -601,7 +688,7 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
                     absent = true;
                     break;
                 }
-                Err(_) => return Err(Error::PermissionDenied),
+                Err(error) => return Err(output_open_error(error)),
             }
         }
         let file = if absent {
@@ -615,11 +702,11 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
             ) {
                 Ok(fd) => Some(std::fs::File::from(fd)),
                 Err(rustix::io::Errno::NOENT) => None,
-                Err(_) => return Err(Error::PermissionDenied),
+                Err(error) => return Err(output_open_error(error)),
             }
         };
         if let Some(mut file) = file {
-            let metadata = file.metadata().map_err(io)?;
+            let metadata = file.metadata().map_err(|_| Error::Storage)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -638,7 +725,7 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
                 let mut unchanged = true;
                 let mut buffer = [0u8; 4096];
                 loop {
-                    let n = file.read(&mut buffer).map_err(io)?;
+                    let n = file.read(&mut buffer).map_err(|_| Error::Storage)?;
                     if n == 0 {
                         break;
                     }
@@ -651,7 +738,7 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
                 if unchanged && offset == original.len() {
                     continue;
                 }
-                file.rewind().map_err(io)?;
+                file.rewind().map_err(|_| Error::Storage)?;
             }
             remaining = remaining
                 .checked_sub(path.len().saturating_add(16))
@@ -662,7 +749,7 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
             let mut bytes = Vec::new();
             file.take(remaining as u64 + 1)
                 .read_to_end(&mut bytes)
-                .map_err(io)?;
+                .map_err(|_| Error::Storage)?;
             if bytes.len() > remaining {
                 return Err(Error::Invalid("OUTPUT_FILE_LIMIT".into()));
             }
@@ -680,6 +767,34 @@ pub(super) fn collect_files(job: &Entry) -> Result<BTreeMap<String, Option<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn process_output_keeps_exit_metadata_under_a_tiny_budget() {
+        let mut failure = Some("PROCESS_EXIT: exit status: 7".into());
+        let result = process_output(vec![1], vec![2], Some(7), 1, &mut failure);
+        assert_eq!(result, json!({"exit": 7}));
+        assert_eq!(
+            failure.as_deref(),
+            Some("PROCESS_EXIT: exit status: 7 | OUTPUT_LOST: OUTPUT_LIMIT: STDERR_TRUNCATED")
+        );
+    }
+
+    #[test]
+    fn process_output_trims_stderr_before_stdout() {
+        let stdout = vec![0xff; 25];
+        let stderr = (0..25).collect::<Vec<u8>>();
+        let expected = json!({
+            "exit": 7,
+            "stdout": stdout,
+            "stderr": &stderr[..12],
+            "stderr_truncated": true,
+        });
+        let limit = serde_json::to_vec(&expected).unwrap().len();
+        assert_eq!(
+            process_output(stdout, stderr, Some(7), limit, &mut None),
+            expected
+        );
+    }
+
     #[test]
     fn collection_bounds_data_and_refuses_links_and_special_files() {
         use std::os::unix::fs::symlink;

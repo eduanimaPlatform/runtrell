@@ -215,6 +215,7 @@ fn validation_context(claim: &Claim, permission: &str) -> ToolContext {
         attempt: 1,
         deadline: None,
         permission: permission.into(),
+        additional_permissions: vec![],
         account_binding: "local-validation".into(),
     }
 }

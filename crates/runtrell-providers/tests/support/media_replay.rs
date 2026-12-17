@@ -217,7 +217,7 @@ async fn run(scenario: Scenario, outputs: Vec<Vec<Value>>) -> RunResult {
         Connection {
             run: handle.clone(),
             session: None,
-            credentials: Arc::new(|_| Ok(ApiKey::new("FIXTURE-KEY"))),
+            credentials: Arc::new(|_| Box::pin(async { Ok(ApiKey::new("FIXTURE-KEY")) })),
             attachment_resolver: Some(resolver.clone()),
             retry_policy: RetryPolicy::default(),
             timeout_ms: 10_000,

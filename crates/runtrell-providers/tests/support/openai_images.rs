@@ -3,6 +3,124 @@
 use super::still_images::encoded_output;
 
 #[tokio::test]
+async fn pending_credential_refresh_is_dropped_at_the_send_deadline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RefreshGuard(Arc<AtomicBool>);
+    impl Drop for RefreshGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let _outcomes = runtrell::test_outcomes::guard();
+    let (mut tool, ctx) = fixture(
+        image_config("http://127.0.0.1:1/test".into()),
+        ImageAction::Generate,
+    )
+    .await;
+    let dropped = Arc::new(AtomicBool::new(false));
+    tool.provider = Images::connect(
+        "openai/gpt-image-2.6-sunburst",
+        models::OperationKind::RasterGenerate,
+        None,
+        Connection {
+            run: ctx.claim.run.clone(),
+            session: None,
+            credentials: Arc::new({
+                let dropped = dropped.clone();
+                move |_| {
+                    let dropped = dropped.clone();
+                    Box::pin(async move {
+                        let _guard = RefreshGuard(dropped);
+                        std::future::pending().await
+                    })
+                }
+            }),
+            attachment_resolver: None,
+            retry_policy: RetryPolicy::default(),
+            timeout_ms: 10_000,
+            context_cap: None,
+            input_token_cap: None,
+            max_output_tokens: None,
+            reasoning: None,
+            prompt_cache_key: None,
+        },
+    )
+    .unwrap();
+    tool.provider
+        .set_fixture_endpoint("http://127.0.0.1:1/v1/images/generations".into());
+    tool.config.reserve = Amount::default();
+    let runtime = Runtime {
+        store: tool.runs.clone(),
+        model: runtrell_testkit::FakeModel::default(),
+        policy: FakePolicy::default(),
+        clock: tool.clock.clone(),
+        tools: vec![tool],
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let tool = &runtime.tools[0];
+    let run = runtime.store.get(&ctx.claim.run).await.unwrap();
+    let descriptor = tool.descriptor();
+    let input = json!({
+        "prompt":"Draw a labeled diagram", "size":"1024x1024",
+        "output_format":"png", "complexity":"medium", "background":"opaque", "quality":"low"
+    });
+    let mut request = DispatchRequest::new(
+        "credential-refresh",
+        OperationKind::Tool,
+        &descriptor.name,
+        input.clone(),
+        tool.quote(&run, &input).await.unwrap(),
+    );
+    request.account_binding = descriptor.account;
+    request.pricing = tool.pricing_snapshot().map(Box::new);
+    request.scope = Some(runtrell::file_tools::catalog_digest(&tool.descriptor()));
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.dispatch(
+            &ctx.claim,
+            request,
+            &descriptor.permission,
+            |mut context| async move {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64;
+                // Give the adapter a shorter deadline than its own configured timeout,
+                // without an outer dispatch deadline that could mask an unbounded refresh.
+                context.deadline = Some(now + 250);
+                tool.invoke(&context, input).await
+            },
+            |_| async { panic!("an unsent request requires no lookup") },
+        ),
+    )
+    .await
+    .expect("credential refresh exceeded the send deadline")
+    .unwrap();
+
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "refresh was never polled and dropped"
+    );
+    assert!(
+        matches!(
+            &result,
+            ExternalResult::Failed {
+                code, provider_diagnostic: Some(diagnostic), ..
+            } if code == "CREDENTIAL_UNAVAILABLE"
+                && diagnostic.phase == ProviderFailurePhase::PreSend
+                && diagnostic.send_certainty == ProviderSendCertainty::DefinitelyNotSent
+        ),
+        "{result:?}"
+    );
+    let totals = runtime.store.account(&run.spec.account).await.unwrap();
+    assert_eq!(totals.reserved, Amount::default());
+    assert_eq!(totals.used, Amount::default());
+}
+
+#[tokio::test]
 async fn unsupported_image_options_name_the_field_and_offer_a_correction() {
     let _outcomes = runtrell::test_outcomes::guard();
     let (mut tool, ctx) = fixture(
@@ -235,18 +353,54 @@ async fn managed_openai_image_rejection_releases_reservation_and_returns_feedbac
 #[tokio::test]
 async fn managed_image_pre_send_failure_returns_retryable_feedback() {
     let _outcomes = runtrell::test_outcomes::guard();
-    managed_image_feedback(true).await;
+    let (store, account, clock) = managed_image_feedback(true).await;
+    runtrell_testkit::acceptance_boundary_unattended::unattended_interaction_refusals(
+        store, "tenant", account, clock,
+    )
+    .await;
 }
 
-async fn managed_image_feedback(pre_send: bool) {
+#[tokio::test]
+async fn openai_paid_routes_inventory_matches_reservations_and_wire_sends() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let (store, account, _) = managed_image_feedback(false).await;
+    response_failure_retry_on_account(
+        store,
+        account,
+        true,
+        "paid-quality-review",
+        "Review the decision against the host rubric and return a verdict.",
+    )
+    .await;
+}
+
+async fn managed_image_feedback(pre_send: bool) -> (Arc<MemoryStore>, String, TestClock) {
     use runtrell_testkit::FakeModel;
+
+    const PRIVATE_MARKERS: [&str; 2] = ["TEST-KEY", "private-example@example.invalid"];
+    fn assert_redacted(surface: &str) {
+        for marker in PRIVATE_MARKERS {
+            assert!(!surface.contains(marker));
+        }
+    }
+
+    struct ObservedPolicy(ObservationStream);
+    impl Policy for ObservedPolicy {
+        fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn observations(&self) -> Option<&ObservationStream> {
+            Some(&self.0)
+        }
+    }
 
     let (url, http) = server(
         400,
         "x-request-id: req_invalid_size\r\n",
         json!({"error":{
             "type":"invalid_request_error","code":"invalid_value","param":"size",
-            "message":"TEST-KEY-DO-NOT-PRINT"
+            "message":"TEST-KEY-DO-NOT-PRINT private-example@example.invalid"
         }}),
     )
     .await;
@@ -263,9 +417,9 @@ async fn managed_image_feedback(pre_send: bool) {
             credentials: Arc::new(move |_| {
                 if pre_send {
                     transport_clock.set(transport_clock.now() + 233);
-                    return Err(Error::Deadline);
+                    return Box::pin(std::future::ready(Err(Error::Deadline)));
                 }
-                Ok(ApiKey::new("TEST-KEY-DO-NOT-PRINT"))
+                Box::pin(std::future::ready(Ok(ApiKey::new("TEST-KEY-DO-NOT-PRINT"))))
             }),
             attachment_resolver: None,
             retry_policy: RetryPolicy::default(),
@@ -298,9 +452,19 @@ async fn managed_image_feedback(pre_send: bool) {
             if path == "/quality" && ["low", "medium", "high"].iter().all(|q| hint.contains(q))
     ));
     arguments["quality"] = json!("low");
+    let access = tool.output_access.clone();
+    let data = tool.resolver.store.clone();
+    let policy = ObservedPolicy(ObservationStream::new(64));
+    let mut events = policy.0.subscribe();
     let runtime = Runtime {
         store: runs.clone(),
         model: FakeModel::scripted(vec![
+            ModelReply {
+                text: "Retained task summary".into(),
+                calls: vec![],
+                complete: true,
+                metadata: Value::Null,
+            },
             FakeModel::calls(vec![ToolCall {
                 id: "draw".into(),
                 name: "image.generate".into(),
@@ -308,12 +472,16 @@ async fn managed_image_feedback(pre_send: bool) {
             }]),
             FakeModel::decision(json!({"decision":"answered"})),
         ]),
-        policy: FakePolicy::default(),
+        policy,
         clock: tool.clock.clone(),
         tools: vec![tool],
         validator: Arc::new(DecisionValidator::default()),
         finalizer: Arc::new(DecisionFinalizer),
     };
+    runtime
+        .compact_context(&claim, &data, &access, "acceptance-summary")
+        .await
+        .unwrap();
     let run = runtime.drive(&claim).await.unwrap();
     let operations = runs.list_operations(&handle).await.unwrap();
     let op = operations
@@ -347,13 +515,34 @@ async fn managed_image_feedback(pre_send: bool) {
     let totals = runs.account(&account).await.unwrap();
     assert_eq!(totals.reserved, Amount::default());
     assert_eq!(totals.unknown, 0);
-    assert_eq!(totals.used, Amount::new(8, 8));
+    assert_eq!(totals.used, Amount::new(12, 12));
+    assert_eq!(operations.len(), 4);
+    assert_eq!(
+        operations
+            .iter()
+            .filter(|op| op.request.kind == OperationKind::Compaction)
+            .count(),
+        1
+    );
+    assert_eq!(
+        operations
+            .iter()
+            .filter(|op| op.request.kind == OperationKind::Model)
+            .count(),
+        2
+    );
+    assert!(
+        operations
+            .iter()
+            .all(|op| op.request.reserve.micro_usd > 0 && op.send_count == 1 && op.settled)
+    );
     assert_eq!(run.state, RunState::Terminal(Terminal::Succeeded));
     {
         let requests = runtime.model.requests.lock().unwrap();
-        let feedback = requests[1]
-            .messages
+        assert_redacted(&serde_json::to_string(&*requests).unwrap());
+        let feedback = requests
             .iter()
+            .flat_map(|request| &request.messages)
             .find(|m| m.role == "tool")
             .unwrap();
         assert_eq!(feedback.data["repairable"], true);
@@ -363,17 +552,79 @@ async fn managed_image_feedback(pre_send: bool) {
         } else {
             assert!(feedback.data["hint"].as_str().unwrap().contains("size"));
         }
-        assert!(!feedback.data.to_string().contains("TEST-KEY"));
+        assert_redacted(&feedback.data.to_string());
         assert!(!feedback.data.to_string().contains("req_invalid_size"));
     }
+    let mut observed = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        assert_eq!(event.run, handle);
+        observed.push(event);
+    }
+    assert!(
+        observed
+            .iter()
+            .any(|event| event.kind == EventKind::RunFinished(TerminalStatus::Completed))
+    );
+    assert_redacted(&format!("{observed:?}"));
+
+    let diagnostic_bytes = serde_json::to_vec(diagnostic).unwrap();
+    assert_redacted(&String::from_utf8_lossy(&diagnostic_bytes));
+    assert_redacted(&serde_json::to_string(&operations).unwrap());
+    let outsider = Access::for_actor(
+        Namespace {
+            owner: RunHandle {
+                tenant: "other".into(),
+                id: handle.id.clone(),
+            },
+            agent: "main".into(),
+        },
+        access.namespace().clone(),
+    );
+    for class in [DataClass::Intermediate, DataClass::Log] {
+        let retained = data
+            .put(&access, &diagnostic_bytes, class, now)
+            .await
+            .unwrap();
+        let until = data.retain(&access, class, now).await.unwrap();
+        let revision = data.snapshot(&access).await.unwrap().revision;
+        assert_eq!(
+            data.read_artifact(&outsider, &retained, 0, diagnostic_bytes.len())
+                .await,
+            Err(Error::PermissionDenied)
+        );
+        assert_eq!(
+            data.read_artifact(&access, &retained, 0, diagnostic_bytes.len())
+                .await
+                .unwrap()
+                .bytes(),
+            diagnostic_bytes.as_slice()
+        );
+        assert_eq!(
+            data.cleanup_class(&access, class, revision, until - 1)
+                .await,
+            Err(Error::PermissionDenied)
+        );
+        assert_eq!(
+            data.cleanup_class(&access, class, revision, until).await,
+            Ok(Progress::Confirmed)
+        );
+        assert_eq!(
+            data.artifact(&access, &retained.id).await,
+            Err(Error::NotFound)
+        );
+    }
+
     let requests = http.await.unwrap();
     assert_eq!(requests.len(), usize::from(!pre_send));
     if let Some(request) = requests.first() {
         assert!(request.starts_with("POST /v1/images/generations "));
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        assert_redacted(body);
     }
     runtrell_testkit::outcome_contracts::assert_no_unexpected_ambiguity(
         runs.as_ref(), &handle, &[], false,
     ).await;
+    (runs, account, runtime.clock)
 }
 
 #[tokio::test]

@@ -5,10 +5,16 @@ use crate::{
 };
 use runtrell::models::{OperationKind, ResolveError, ResolvedModel, resolve_binding};
 use runtrell::{Error, Result};
+use std::{future::Future, pin::Pin};
 
 /// Return the credential for a resolved public model ID. The resolver runs
-/// only after request validation and reservation of a physical send.
-pub type CredentialResolver = Arc<dyn Fn(&str) -> Result<ApiKey> + Send + Sync>;
+/// after request validation and authorization. Credential refresh must yield
+/// while waiting so the adapter can drop it at the request deadline.
+pub type CredentialResolver = Arc<
+    dyn for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<ApiKey>> + Send + 'a>>
+        + Send
+        + Sync,
+>;
 
 /// Business limits on a catalog binding.
 #[derive(Clone)]

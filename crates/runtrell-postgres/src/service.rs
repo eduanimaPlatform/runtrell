@@ -60,18 +60,24 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| storage("service admission lock", e))?;
+        let principal = spec.principal.clone();
         let run = self.start_service_root_in(&mut tx, spec).await?;
-        let (total, tenant): (i64, i64) = sqlx::query_as(&format!(
-            "SELECT count(*), count(*) FILTER (WHERE s.tenant=$1)
+        let (total, tenant, principal_occupancy): (i64, i64, i64) = sqlx::query_as(&format!(
+            "SELECT count(*), count(*) FILTER (WHERE s.tenant=$1),
+                    count(*) FILTER (WHERE s.tenant=$1 AND r.principal=$2)
              FROM {0}.service_runs s JOIN {0}.runs r ON (r.tenant,r.id)=(s.tenant,s.run_id)
              WHERE {UNFINISHED}",
             self.schema,
         ))
         .bind(&run.tenant)
+        .bind(principal)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| storage("service occupancy", e))?;
-        if total as usize >= self.capacity.queue || tenant as usize >= self.capacity.tenant_queue {
+        if total as usize >= self.capacity.queue
+            || tenant as usize >= self.capacity.tenant_queue
+            || principal_occupancy as usize >= self.capacity.service_principal_queue
+        {
             return Err(Error::Backpressure);
         }
         sqlx::query(&format!(

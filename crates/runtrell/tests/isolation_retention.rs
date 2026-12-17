@@ -9,23 +9,10 @@ fn access(owner: RunHandle, agent: &str) -> Access {
     })
 }
 
-fn retention_policy(class: DataClass, duration: u64) -> StoragePolicy {
-    let mut policy = StoragePolicy::default();
-    policy.classes.insert(
-        class,
-        ClassPolicy {
-            max_bytes: 4,
-            retention: duration,
-            deletable: true,
-        },
-    );
-    policy
-}
-
 #[tokio::test]
-async fn reopened_isolation_store_enforces_capacity_and_retention_for_every_class() {
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path().canonicalize().unwrap();
+async fn reopened_store_tracks_independent_class_capacity_expiry_and_deletion() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
     let owner = access(
         RunHandle {
             tenant: "tenant".into(),
@@ -33,69 +20,112 @@ async fn reopened_isolation_store_enforces_capacity_and_retention_for_every_clas
         },
         "owner",
     );
-    for (index, class) in [
+    let classes = [
         DataClass::Workspace,
         DataClass::Intermediate,
         DataClass::Final,
         DataClass::Checkpoint,
         DataClass::Log,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let duration = 10 + index as u64;
-        let policy = retention_policy(class, duration);
-        let store = DataStore::local(&root, policy.clone()).unwrap();
-        if class == DataClass::Workspace {
-            assert!(matches!(
-                store.write(&owner, "large", None, b"12345").await,
-                Err(Error::Invalid(_))
-            ));
-            store.write(&owner, "input", None, b"1234").await.unwrap();
-        }
-        assert!(matches!(
-            store.put(&owner, b"12345", class, 100).await,
-            Err(Error::Invalid(_))
-        ));
-        let saved = store.put(&owner, b"1234", class, 100).await.unwrap();
-        assert_eq!(saved.retention_until, 100 + duration);
-        let rejected = store.stage(&owner, b"5", class, 100).unwrap();
-        assert!(matches!(
-            store.save(&owner, rejected, 100).await,
-            Err(Error::Invalid(_))
-        ));
-        let until = store.retain(&owner, class, 100).await.unwrap();
-        assert_eq!(until, 100 + duration);
-        let revision = store.snapshot(&owner).await.unwrap().revision;
-        drop(store);
+    ];
+    let mut policy = StoragePolicy::default();
+    for (index, class) in classes.into_iter().enumerate() {
+        policy.classes.insert(
+            class,
+            ClassPolicy {
+                max_bytes: if class == DataClass::Checkpoint {
+                    512
+                } else {
+                    4 + index
+                },
+                retention: 10 + index as u64,
+                deletable: class != DataClass::Log,
+            },
+        );
+    }
+    let store = DataStore::local(&root, policy.clone()).unwrap();
+    assert!(matches!(
+        store.write(&owner, "large", None, b"12345").await,
+        Err(Error::Invalid(_))
+    ));
+    store.write(&owner, "input", None, b"1234").await.unwrap();
 
-        let reopened = DataStore::local(&root, policy).unwrap();
+    let checkpoint = store
+        .append_context(
+            &owner,
+            ContextItem {
+                source: Source::Document,
+                value: serde_json::json!("retained input"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .append_context(
+                &owner,
+                ContextItem {
+                    source: Source::Document,
+                    value: serde_json::json!("x".repeat(512)),
+                }
+            )
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    let mut artifacts = Vec::new();
+    for (index, class) in classes.into_iter().enumerate() {
+        let bytes = vec![b'x'; policy.classes[&class].max_bytes];
+        let saved = store.put(&owner, &bytes, class, 100).await.unwrap();
+        let until = store.retain(&owner, class, 100).await.unwrap();
+        assert_eq!(until, 110 + index as u64);
+        assert_eq!(saved.retention_until, until);
+        let staged = store.stage(&owner, b"x", class, 100).unwrap();
+        assert!(matches!(
+            store.save(&owner, staged, 100).await,
+            Err(Error::Invalid(_))
+        ));
+        artifacts.push((saved, bytes));
+    }
+    drop(store);
+
+    let store = DataStore::local(&root, policy).unwrap();
+    assert_eq!(store.context(&owner).await.unwrap(), checkpoint);
+    for (index, (saved, bytes)) in artifacts.iter().enumerate() {
+        let revision = store.snapshot(&owner).await.unwrap().revision;
+        let until = saved.retention_until;
         assert_eq!(
-            reopened
-                .cleanup_class(&owner, class, revision, until - 1)
+            store
+                .cleanup_class(&owner, saved.class, revision, until - 1)
                 .await,
             Err(Error::PermissionDenied)
         );
         assert_eq!(
-            reopened
-                .read_artifact(&owner, &saved, 0, 4)
+            store
+                .read_artifact(&owner, saved, 0, bytes.len())
                 .await
                 .unwrap()
                 .bytes(),
-            b"1234"
+            bytes.as_slice()
         );
-        assert_eq!(
-            reopened
-                .cleanup_class(&owner, class, revision, until)
-                .await
-                .unwrap(),
-            Progress::Confirmed
-        );
-        assert_eq!(
-            reopened.artifact(&owner, &saved.id).await,
-            Err(Error::NotFound)
-        );
-        assert!(reopened.snapshot(&owner).await.unwrap().files.is_empty());
+        let outcome = store
+            .cleanup_class(&owner, saved.class, revision, until)
+            .await;
+        if saved.class == DataClass::Log {
+            assert_eq!(outcome, Err(Error::PermissionDenied));
+            assert_eq!(store.artifact(&owner, &saved.id).await.unwrap(), *saved);
+        } else {
+            assert_eq!(outcome, Ok(Progress::Confirmed));
+            assert_eq!(
+                store.artifact(&owner, &saved.id).await,
+                Err(Error::NotFound)
+            );
+        }
+        assert!(store.snapshot(&owner).await.unwrap().files.is_empty());
+        if saved.class == DataClass::Checkpoint {
+            assert!(store.context(&owner).await.unwrap().history.is_empty());
+        }
+        for (other, _) in &artifacts[index + 1..] {
+            assert_eq!(store.artifact(&owner, &other.id).await.unwrap(), *other);
+        }
     }
 }
 

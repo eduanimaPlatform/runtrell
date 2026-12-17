@@ -41,17 +41,11 @@ async fn lost_owner_receipt_is_recovered_from_another_container() {
     let run = store.start_service_in(&mut tx, spec, "s", 1).await.unwrap();
     tx.commit().await.unwrap();
 
+    let mut ready_signal = listen_ready(&pool, &schema).await;
     let first = Container::start(&schema, "receipt-first", &shared.0);
-    let committed = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(receipt) = owner.receipt().await {
-                break receipt;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{}", docker(&["logs", &first.0])));
+    wait_ready(&mut ready_signal).await;
+    drop(ready_signal);
+    let committed = owner.receipt().await.unwrap();
     let pending = store.get(&run).await.unwrap();
     let stale = pending.owner.clone().unwrap();
     assert_eq!(pending.active_phase().unwrap().id, "collect");
@@ -67,18 +61,6 @@ async fn lost_owner_receipt_is_recovered_from_another_container() {
     assert!(store.claim_next("early", 10, 10).await.unwrap().is_none());
 
     let replacement = Container::start(&schema, "receipt-replacement", &shared.0);
-    let end = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if docker(&["inspect", "--format", "{{.State.Running}}", &replacement.0]).trim()
-                == "false"
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await;
-    assert!(end.is_ok(), "{}", docker(&["logs", &replacement.0]));
     assert_eq!(
         docker(&["wait", &replacement.0]).trim(),
         "0",
@@ -275,6 +257,7 @@ struct Receipt {
     candidate_digest: String,
     validation: ValidationReceipt,
     workspace: runtrell::data::WorkspaceSnapshot,
+    artifact: ArtifactRef,
 }
 
 impl Owner {
@@ -497,10 +480,22 @@ impl Finalizer for PhaseOwner {
                 candidate_digest: receipt.hash.clone(),
                 validation: receipt.clone(),
                 workspace: snapshot,
+                artifact: self.data.artifact(&self.access, "phase-artifact").await?,
             };
+            assert_eq!(
+                self.data
+                    .read_artifact(&self.access, &evidence.artifact, 0, 100)
+                    .await?
+                    .bytes(),
+                ARTIFACT_BYTES
+            );
             self.owner
                 .note_phase(claim, self.now, evidence, self.first)
-                .await
+                .await?;
+            if self.first {
+                signal_ready(&self.owner.pool, &self.owner.schema).await;
+            }
+            Ok::<(), Error>(())
         })?;
         if self.first {
             // The parent observes the committed effect and kills this container
@@ -567,6 +562,27 @@ pub(super) async fn worker(schema: &str, mode: &str) {
             Err(Error::OwnershipLost)
         );
         let mut saved = owner.receipt().await.unwrap();
+        let checkpoint = prior.checkpoint.unwrap();
+        assert_eq!(
+            store
+                .checkpoint(&stale, prior.revision, checkpoint, now)
+                .await,
+            Err(Error::OwnershipLost)
+        );
+        assert_eq!(
+            store
+                .finalize(
+                    &stale,
+                    Completion {
+                        id: "stale-publication".into(),
+                        output: candidate(),
+                        receipt: saved.validation.clone(),
+                    },
+                    now
+                )
+                .await,
+            Err(Error::OwnershipLost)
+        );
         saved.operation_id.push_str("-mismatch");
         assert_eq!(
             owner.note_phase(&claim, now, saved, false).await,
@@ -600,6 +616,19 @@ pub(super) async fn worker(schema: &str, mode: &str) {
         )
         .await
         .unwrap();
+        let staged = data
+            .stage_named(
+                &access,
+                ArtifactSpec {
+                    id: "phase-artifact".into(),
+                    media_type: "application/octet-stream".into(),
+                    class: DataClass::Intermediate,
+                },
+                ARTIFACT_BYTES,
+                now,
+            )
+            .unwrap();
+        data.save(&access, staged, now).await.unwrap();
     }
     let clock = TestClock::default();
     clock.set(now);
