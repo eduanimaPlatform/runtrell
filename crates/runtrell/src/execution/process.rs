@@ -391,21 +391,12 @@ impl ExecutionBackend for ProcessBackend {
             }
             tokio::task::spawn_blocking(move || {
                 if failure.is_none() {
-                    match collect_files(&job) {
-                        Ok(files) => {
-                            if let Some(v) = &mut result {
-                                v["files"] = json!(files);
-                            }
-                        }
-                        Err(err) => failure = Some(err.to_string()),
+                    let collected = collect_files(&job).and_then(|files| {
+                        add_output_files(&mut result, files, job.request.limits.output_bytes)
+                    });
+                    if let Err(error) = collected {
+                        record_output_loss(&mut failure, error);
                     }
-                }
-                if result.as_ref().is_some_and(|v| {
-                    serde_json::to_vec(v)
-                        .map_or(true, |bytes| bytes.len() > job.request.limits.output_bytes)
-                }) {
-                    result = None;
-                    failure = Some("OUTPUT_LIMIT".into());
                 }
                 if let Ok(mut rows) = entries.lock()
                     && let Some(e) = rows.get_mut(&id)
@@ -553,14 +544,63 @@ async fn supervise(mut command: Command, job: &Entry) -> (Option<Value>, Option<
     }
     match result {
         Ok((out, err, status)) => {
-            let value = json!({"stdout":out,"stderr":err,"exit":status.code()});
-            if status.success() {
-                (Some(value), None)
-            } else {
-                (Some(value), Some(format!("PROCESS_EXIT: {status}")))
-            }
+            let mut failure = (!status.success()).then(|| format!("PROCESS_EXIT: {status}"));
+            let value = process_output(
+                out,
+                err,
+                status.code(),
+                job.request.limits.output_bytes,
+                &mut failure,
+            );
+            (value, failure)
         }
         Err(e) => (None, Some(e)),
+    }
+}
+
+pub(super) fn process_output(
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit: Option<i32>,
+    limit: usize,
+    failure: &mut Option<String>,
+) -> Option<Value> {
+    let value = json!({"stdout":stdout,"stderr":stderr,"exit":exit});
+    if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= limit) {
+        Some(value)
+    } else {
+        record_output_loss(failure, "OUTPUT_LIMIT");
+        None
+    }
+}
+
+pub(super) fn add_output_files(
+    result: &mut Option<Value>,
+    files: BTreeMap<String, Option<Vec<u8>>>,
+    limit: usize,
+) -> Result<()> {
+    let mut output = result
+        .clone()
+        .unwrap_or_else(|| json!({"stdout":[],"stderr":[],"exit":null}));
+    output["files"] = json!(files);
+    if serde_json::to_vec(&output)
+        .map_err(|_| Error::Storage)?
+        .len()
+        > limit
+    {
+        return Err(Error::Invalid("OUTPUT_LIMIT".into()));
+    }
+    *result = Some(output);
+    Ok(())
+}
+
+pub(super) fn record_output_loss(failure: &mut Option<String>, error: impl std::fmt::Display) {
+    let loss = format!("OUTPUT_LOST: {error}");
+    if let Some(reason) = failure {
+        reason.push_str(" | ");
+        reason.push_str(&loss);
+    } else {
+        *failure = Some(loss);
     }
 }
 

@@ -1812,9 +1812,17 @@ pub struct ToolContext {
     pub attempt: u32,
     /// Absolute operation/Run deadline in Unix milliseconds (Clock epoch).
     pub deadline: Option<u64>,
-    /// Permission required by the caller. Sandbox reconciliation carries its management grant.
+    /// Primary permission required by the caller.
     pub permission: String,
+    /// Other grants required by the same call, including across recovery lookups.
+    pub additional_permissions: Vec<String>,
     pub account_binding: String,
+}
+impl ToolContext {
+    pub(crate) fn required_permissions(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.permission.as_str())
+            .chain(self.additional_permissions.iter().map(String::as_str))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelRequest {

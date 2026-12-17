@@ -20,6 +20,7 @@ fn context(id: &str) -> ToolContext {
         attempt: 1,
         deadline: None,
         permission: "execute".into(),
+        additional_permissions: vec![],
         account_binding: "test".into(),
     }
 }

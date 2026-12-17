@@ -371,6 +371,7 @@ fn context() -> ToolContext {
         attempt: 1,
         deadline: None,
         permission: "model".into(),
+        additional_permissions: vec![],
         account_binding: "host".into(),
     }
 }

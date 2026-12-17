@@ -156,8 +156,11 @@ impl<
             let _ = self.stop_revoked(c).await;
         }
         result?;
-        if c.permission != "execute" {
-            self.policy.authorize(&run, "execute", &c.permission)?;
+        for permission in c
+            .required_permissions()
+            .filter(|permission| *permission != "execute")
+        {
+            self.policy.authorize(&run, "execute", permission)?;
         }
         Ok(())
     }

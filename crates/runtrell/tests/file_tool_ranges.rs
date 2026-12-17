@@ -271,6 +271,7 @@ async fn invoke(tool: &FileTool, mut input: Value) -> ExternalResult {
         attempt: 1,
         deadline: None,
         permission: d.permission,
+        additional_permissions: vec![],
         account_binding: d.account,
     };
     tool.invoke(&context, input).await.unwrap()

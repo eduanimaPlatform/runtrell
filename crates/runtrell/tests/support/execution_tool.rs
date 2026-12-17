@@ -82,6 +82,7 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
         attempt: 1,
         deadline: Some(WallClock.now() + 30000),
         permission: "execute".into(),
+        additional_permissions: vec![],
         account_binding: "execution".into(),
     };
     let input = json!({"program":{"Process":{"executable":"/bin/sh","args":["-c","test ! -e hidden && { IFS= read -r value < input; printf '%s' \"$value\" > output; printf executed; }"]}},"files":["input"],"outputs":["output"]});

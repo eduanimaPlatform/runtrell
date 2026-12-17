@@ -101,6 +101,7 @@ async fn contract(open: impl Fn() -> DataStore) {
         attempt: 1,
         deadline: None,
         permission: descriptor.permission,
+        additional_permissions: vec![],
         account_binding: descriptor.account,
     };
     assert!(matches!(

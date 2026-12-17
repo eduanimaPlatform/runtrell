@@ -141,6 +141,7 @@ async fn rejects_recycled_execution(same_owner: bool) {
         attempt: 1,
         deadline: None,
         permission: "execute".into(),
+        additional_permissions: vec![],
         account_binding: "host".into(),
     };
     let recycled_ref = backend.acquire(&other_context, &request()).await.unwrap();

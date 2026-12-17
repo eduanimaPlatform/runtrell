@@ -94,6 +94,7 @@ async fn jpeg_webp_document_views_reach_each_image_adapter_and_invalid_bytes_are
                 attempt: 1,
                 deadline: None,
                 permission: "document.view".into(),
+                additional_permissions: vec![],
                 account_binding: "documents".into(),
                 recovery_proof: None,
             };

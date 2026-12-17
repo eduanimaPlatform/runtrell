@@ -15,13 +15,13 @@ use tokio::sync::{Notify, Semaphore};
 #[derive(Clone, Default)]
 struct ExecutionPolicy {
     execute_revoked: Arc<AtomicBool>,
-    reconcile_revoked: Arc<AtomicBool>,
+    management_revoked: Arc<Mutex<Option<&'static str>>>,
 }
 
 impl Policy for ExecutionPolicy {
     fn authorize(&self, _: &RunRecord, _: &str, permission: &str) -> Result<()> {
         if permission == "execute" && self.execute_revoked.load(Ordering::SeqCst)
-            || permission == "reconcile" && self.reconcile_revoked.load(Ordering::SeqCst)
+            || Some(permission) == *self.management_revoked.lock().unwrap()
         {
             return Err(Error::PermissionDenied);
         }
@@ -37,7 +37,7 @@ struct PausedExecution {
     acquisitions: AtomicUsize,
     starts: AtomicUsize,
     lookups: AtomicUsize,
-    pause_lookup: bool,
+    pause_lookup_at: Option<usize>,
     looking_up: Notify,
     lookup_ready: Semaphore,
     destroys: AtomicUsize,
@@ -69,17 +69,18 @@ impl ExecutionBackend for RecordedBackend {
     async fn lookup(&self, context: &ToolContext) -> Result<Option<Observation>> {
         let count = self.0.lookups.fetch_add(1, Ordering::SeqCst);
         let mut observation = self.0.backend.lookup(context).await?;
-        if self.0.pause_lookup {
-            match count {
-                0 => observation.as_mut().unwrap().state = ExecutionState::Running,
-                1 => {
-                    self.0.looking_up.notify_one();
-                    self.0.lookup_ready.acquire().await.unwrap().forget();
-                    let execution = &observation.as_ref().unwrap().execution;
-                    self.0.backend.start(context, execution).await?;
-                    observation = self.0.backend.lookup(context).await?;
-                }
-                _ => {}
+        if self.0.pause_lookup_at.is_some() {
+            if count == 0 && context.permission != "cancel" {
+                observation.as_mut().unwrap().state = ExecutionState::Running;
+            }
+            if self.0.pause_lookup_at == Some(count) {
+                self.0.looking_up.notify_one();
+                self.0.lookup_ready.acquire().await.unwrap().forget();
+            }
+            if count == 1 {
+                let execution = &observation.as_ref().unwrap().execution;
+                self.0.backend.start(context, execution).await?;
+                observation = self.0.backend.lookup(context).await?;
             }
         }
         Ok(observation)
@@ -102,34 +103,54 @@ impl ExecutionBackend for RecordedBackend {
 
 #[tokio::test]
 async fn registered_execution_requests_stop_when_revoked_during_acquire() {
-    stops_after_revocation(false, false, false, false).await;
+    stops_after_revocation(false, None, false, None).await;
 }
 
 #[tokio::test]
 async fn registered_execution_requests_stop_when_successor_finds_revocation() {
-    stops_after_revocation(true, false, false, false).await;
+    stops_after_revocation(true, None, false, None).await;
 }
 
 #[tokio::test]
 async fn registered_execution_rechecks_after_poll_lookup() {
-    stops_after_revocation(true, true, false, false).await;
+    stops_after_revocation(true, Some(1), false, None).await;
 }
 
 #[tokio::test]
 async fn direct_execution_rechecks_after_poll_lookup() {
-    stops_after_revocation(true, true, true, false).await;
+    stops_after_revocation(true, Some(1), true, None).await;
 }
 
 #[tokio::test]
 async fn registered_execution_rechecks_reconcile_after_poll_lookup() {
-    stops_after_revocation(true, true, false, true).await;
+    stops_after_revocation(true, Some(1), false, Some("reconcile")).await;
+}
+
+#[tokio::test]
+async fn registered_execution_rechecks_cancel_after_poll_lookup() {
+    stops_after_revocation(true, Some(1), false, Some("cancel")).await;
+}
+
+#[tokio::test]
+async fn registered_execution_rechecks_reconcile_after_destroy_lookup() {
+    stops_after_revocation(true, Some(2), false, Some("reconcile")).await;
+}
+
+#[tokio::test]
+async fn registered_execution_rechecks_cancel_after_destroy_lookup() {
+    stops_after_revocation(true, Some(2), false, Some("cancel")).await;
+}
+
+#[tokio::test]
+async fn direct_execution_rechecks_cancel_after_destroy_lookup() {
+    stops_after_revocation(true, Some(1), true, Some("cancel")).await;
 }
 
 async fn stops_after_revocation(
     takeover: bool,
-    pause_lookup: bool,
+    pause_lookup_at: Option<usize>,
     direct: bool,
-    reconcile_only: bool,
+    management: Option<&'static str>,
 ) {
     let _outcomes = test_outcomes::guard();
     let store = Arc::new(MemoryStore::default());
@@ -161,12 +182,14 @@ async fn stops_after_revocation(
         acquisitions: AtomicUsize::new(0),
         starts: AtomicUsize::new(0),
         lookups: AtomicUsize::new(0),
-        pause_lookup,
+        pause_lookup_at,
         looking_up: Notify::new(),
         lookup_ready: Semaphore::new(0),
         destroys: AtomicUsize::new(0),
         stops: Mutex::new(vec![]),
     });
+    let output = json!({"stdout":[],"stderr":[],"exit":0,"files":{"result":[42]}});
+    *backend.backend.output.lock().unwrap() = Some(output.clone());
     let ledger = MemoryExecutionLedger::default();
     let policy = ExecutionPolicy::default();
     let clock = TestClock::default();
@@ -222,6 +245,7 @@ async fn stops_after_revocation(
             }
         }
     };
+    let after_destroy = pause_lookup_at == Some(2) || direct && management == Some("cancel");
     let mut first = Box::pin(run_execution(claim.clone()));
     tokio::select! {
         () = backend.acquiring.notified() => {}
@@ -248,27 +272,42 @@ async fn stops_after_revocation(
             .await
             .unwrap();
         let mut recovery = Box::pin(async {
-            if reconcile_only {
-                runtime.reconcile(&successor).await
-            } else {
-                run_execution(successor.clone()).await
+            match management {
+                Some("cancel") if direct => {
+                    runtime
+                        .cancel_backend(
+                            &successor,
+                            "direct",
+                            &ledger,
+                            &RecordedBackend(backend.clone()),
+                        )
+                        .await
+                }
+                Some("cancel") => runtime
+                    .cancel(&successor, "test cancellation")
+                    .await
+                    .map(|_| ()),
+                Some(_) => runtime.reconcile(&successor).await,
+                None => run_execution(successor.clone()).await,
             }
         });
-        if pause_lookup {
+        if pause_lookup_at.is_some() {
             tokio::select! {
                 () = backend.looking_up.notified() => {}
                 result = &mut recovery => panic!("recovery completed before lookup waited: {result:?}"),
             }
         }
-        if reconcile_only {
-            policy.reconcile_revoked.store(true, Ordering::SeqCst);
+        let destroys = usize::from(after_destroy);
+        assert_eq!(backend.destroys.load(Ordering::SeqCst), destroys);
+        if management.is_some() {
+            *policy.management_revoked.lock().unwrap() = management;
         } else {
             policy.execute_revoked.store(true, Ordering::SeqCst);
         }
         backend.lookup_ready.add_permits(1);
         let result = recovery.await;
-        assert_eq!(backend.destroys.load(Ordering::SeqCst), 0);
-        if direct || reconcile_only {
+        assert_eq!(backend.destroys.load(Ordering::SeqCst), destroys);
+        if direct || management.is_some() {
             assert_eq!(result, Err(Error::PermissionDenied));
         } else {
             result.unwrap();
@@ -297,8 +336,10 @@ async fn stops_after_revocation(
         };
         expect_operations(&run, [expected]);
         let stops = backend.stops.lock().unwrap();
-        if reconcile_only {
+        if management == Some("reconcile") {
             assert!(stops.is_empty());
+        } else if management == Some("cancel") {
+            assert!(!stops.is_empty());
         } else {
             let stop = stops
                 .first()
@@ -313,17 +354,28 @@ async fn stops_after_revocation(
     assert_eq!(backend.starts.load(Ordering::SeqCst), usize::from(takeover));
     assert_eq!(
         backend.lookups.load(Ordering::SeqCst),
-        if pause_lookup { 2 } else { 0 }
+        pause_lookup_at.map_or(0, |at| at + 1)
     );
-    assert_eq!(backend.destroys.load(Ordering::SeqCst), 0);
     let record = ledger.get(&run, &op.id).await.unwrap();
-    assert_eq!(record.cancel_requested, !reconcile_only);
+    assert_eq!(record.cancel_requested, management != Some("reconcile"));
     assert!(!record.resources[&Resource::Disk].released);
-    if reconcile_only {
+    if after_destroy {
+        assert_eq!(record.observation.unwrap().state, ExecutionState::Stopped);
+    } else if management.is_some() {
         assert!(record.observation.is_none());
     } else {
         assert!(record.observation.unwrap().result.is_none());
     }
+    let raw = if management == Some("cancel") {
+        serde_json::Value::Null
+    } else {
+        output
+    };
+    let artifact = format!("execution-{}", digest(&json!([op.id, raw])));
+    assert_eq!(
+        workspace.artifact(&access, &artifact).await,
+        Err(Error::NotFound)
+    );
     assert_eq!(workspace.snapshot(&access).await.unwrap(), base);
     assert_eq!(model.requests.lock().unwrap().len(), usize::from(!direct));
     assert!(

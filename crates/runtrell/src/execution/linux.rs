@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! cgroup v2 + bubblewrap + host-mounted bounded tmpfs. No process registry is needed.
 //! Control files are outside the sandbox. A durable Running record is never restarted.
-use super::process::{Entry, bounded, collect_files};
+use super::process::{
+    Entry, add_output_files, bounded, collect_files, process_output, record_output_loss,
+};
 use super::*;
 use std::{
     fs::{self, File, OpenOptions},
@@ -672,27 +674,18 @@ impl LinuxBackend {
         files: Result<BTreeMap<String, Option<Vec<u8>>>>,
     ) -> Result<()> {
         let mut completed = r.clone();
-        match files {
-            Ok(files) => {
-                let mut value = completed
-                    .observation
-                    .result
-                    .clone()
-                    .unwrap_or_else(|| json!({"stdout":[],"stderr":[],"exit":null}));
-                value["files"] = json!(files);
-                completed.observation.result = Some(value);
-            }
+        match files.and_then(|files| {
+            add_output_files(
+                &mut completed.observation.result,
+                files,
+                r.request.limits.output_bytes,
+            )
+        }) {
+            Ok(()) => {}
             Err(error @ (Error::PermissionDenied | Error::Invalid(_))) => {
-                completed.observation.failure = Some(format!("OUTPUT_LOST: {error}"));
+                record_output_loss(&mut completed.observation.failure, error);
             }
             Err(error) => return Err(error),
-        }
-        if let Some(value) = &completed.observation.result
-            && serde_json::to_vec(value).map_err(|_| Error::Storage)?.len()
-                > r.request.limits.output_bytes
-        {
-            completed.observation.result = None;
-            completed.observation.failure = Some("OUTPUT_LOST: OUTPUT_LIMIT".into());
         }
         completed.observation.state = ExecutionState::Stopped;
         self.save(id, &completed)?;
@@ -780,7 +773,13 @@ impl LinuxBackend {
                 if !status.success() {
                     r.observation.failure = Some(format!("PROCESS_EXIT: {status}"));
                 }
-                Some(json!({"stdout":out,"stderr":err,"exit":status.code()}))
+                process_output(
+                    out,
+                    err,
+                    status.code(),
+                    r.request.limits.output_bytes,
+                    &mut r.observation.failure,
+                )
             }
             Err(e) => {
                 r.observation.failure = Some(e.to_string());
@@ -1406,6 +1405,49 @@ mod tests {
     }
 
     #[test]
+    fn output_collection_preserves_failed_exit_when_files_are_lost() {
+        let result = json!({"stdout":[],"stderr":[101,114,114],"exit":7});
+        for (file_size, loss) in [(27, "OUTPUT_LIMIT"), (30, "OUTPUT_FILE_LIMIT")] {
+            let root = tempfile::tempdir().unwrap();
+            let groups = tempfile::tempdir().unwrap();
+            let b = fixture(root.path(), groups.path());
+            let c = crash_context();
+            let id = LinuxBackend::id(&c);
+            let mut row = ready_record(&b, &c);
+            row.observation.state = ExecutionState::Collecting;
+            row.observation.result = Some(result.clone());
+            row.observation.failure = Some("PROCESS_EXIT: exit status: 7".into());
+            row.request.output_paths.push("result".into());
+            row.request.limits.output_bytes = 150;
+            let scratch = b.dir(&id).join("scratch");
+            fs::create_dir(&scratch).unwrap();
+            fs::write(scratch.join("result"), vec![255; file_size]).unwrap();
+            let files = b.collect_output_files(&Entry {
+                request: row.request.clone(),
+                observation: row.observation.clone(),
+                scratch,
+                cancel: tokio::sync::watch::channel(false).0,
+            });
+            b.save(&id, &row).unwrap();
+
+            b.record_collected_output(&id, &mut row, files).unwrap();
+
+            let observation = b.load(&id).unwrap().observation;
+            assert_eq!(observation.state, ExecutionState::Stopped);
+            assert_eq!(observation.result, Some(result.clone()));
+            let failure = observation.failure.unwrap();
+            assert!(
+                failure.starts_with("PROCESS_EXIT: exit status: 7"),
+                "{failure}"
+            );
+            assert!(
+                failure.contains("OUTPUT_LOST") && failure.contains(loss),
+                "{failure}"
+            );
+        }
+    }
+
+    #[test]
     fn recovered_output_storage_failure_blocks_reclamation_and_allows_retry() {
         let root = tempfile::tempdir().unwrap();
         let groups = tempfile::tempdir().unwrap();
@@ -1452,7 +1494,9 @@ mod tests {
         assert_eq!(observation.state, ExecutionState::Destroyed);
         assert_eq!(
             observation.failure.as_deref(),
-            Some("OUTPUT_LOST: invalid input: NO_RECOVERABLE_SCRATCH")
+            Some(
+                "RECOVERED_STOP_RESULT_UNKNOWN | OUTPUT_LOST: invalid input: NO_RECOVERABLE_SCRATCH"
+            )
         );
     }
 
@@ -1948,6 +1992,7 @@ mod tests {
             attempt: 1,
             deadline: None,
             permission: "execute".into(),
+            additional_permissions: vec![],
             account_binding: "test".into(),
         }
     }
@@ -2260,6 +2305,7 @@ mod tests {
             attempt: 1,
             deadline: None,
             permission: "execute".into(),
+            additional_permissions: vec![],
             account_binding: "host".into(),
         };
         let id = LinuxBackend::id(&c);

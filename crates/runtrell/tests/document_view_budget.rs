@@ -76,6 +76,7 @@ async fn view(
         attempt: 1,
         deadline: None,
         permission: "document.view".into(),
+        additional_permissions: vec![],
         account_binding: "documents".into(),
     };
     (tool, context)

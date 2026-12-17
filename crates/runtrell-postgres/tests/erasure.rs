@@ -144,6 +144,7 @@ async fn erases_all_database_bodies_and_payloads_preserving_accounting_and_refus
         attempt: 1,
         deadline: None,
         permission: "execute".into(),
+        additional_permissions: vec![],
         account_binding: "host".into(),
     };
     let mut execution = execution::ExecutionLedger::insert(
@@ -276,6 +277,7 @@ async fn erases_all_database_bodies_and_payloads_preserving_accounting_and_refus
         attempt: 1,
         deadline: None,
         permission: "execute".into(),
+        additional_permissions: vec![],
         account_binding: "host".into(),
     };
     let record = ExecutionRecord::intent(
@@ -339,6 +341,7 @@ async fn active_reserved_unknown_and_live_owner_runs_are_unchanged_on_refusal() 
                 attempt: 1,
                 deadline: None,
                 permission: "execute".into(),
+                additional_permissions: vec![],
                 account_binding: "host".into(),
             };
             execution::ExecutionLedger::insert(

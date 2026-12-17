@@ -63,6 +63,7 @@ fn execution_sql_failure_rolls_back_and_two_clients_cas_once() {
             attempt: 1,
             deadline: None,
             permission: "execute".into(),
+            additional_permissions: vec![],
             account_binding: "host".into(),
         };
         let intent = ExecutionRecord::intent(&c, ExecutionRequest::process("test-only", vec![]));

@@ -106,6 +106,8 @@ fn excluded_stream_payload_is_absent_from_trace_events() {
     })]]);
     let capture = crate::test_utils::TraceCapture::default();
     tracing::subscriber::with_default(capture.subscriber(), || {
+        // Other tests may have registered this callsite without a subscriber.
+        tracing::callsite::rebuild_interest_cache();
         let mut asm = assembler();
         ingest_all(&mut asm, &items);
         assert_eq!(asm.excluded_assistant_content(), 1);

@@ -320,7 +320,10 @@ pub struct ToolContext {
     pub attempt: u32,
     /// Absolute operation/Run deadline in Unix milliseconds (Clock epoch).
     pub deadline: Option<u64>,
+    /// Primary permission required by the caller.
     pub permission: String,
+    /// Other grants required by the same call, including across recovery lookups.
+    pub additional_permissions: Vec<String>,
     pub account_binding: String,
 }
 
@@ -703,6 +706,14 @@ pub trait Tool: Send + Sync {
         &self,
         _context: &ToolContext,
         _input: &Value,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Request a stop for a previously sent operation after its execution grant is revoked.
+    fn stop_revoked(
+        &self,
+        _context: &ToolContext,
     ) -> impl std::future::Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }

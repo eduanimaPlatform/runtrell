@@ -325,6 +325,7 @@ impl<
             attempt: op.request.attempt,
             deadline: None,
             permission: "cancel".into(),
+            additional_permissions: vec![],
             account_binding: op.request.account_binding,
         };
         stop_revoked(
@@ -369,6 +370,7 @@ impl<
             attempt: op.request.attempt,
             deadline: None,
             permission: "cancel".into(),
+            additional_permissions: vec!["execute".into()],
             account_binding: op.request.account_binding,
         };
         // An intent can be cancelled before acquire starts; retain it for late discovery.
@@ -395,8 +397,11 @@ impl<
         let expected = bound_execution(&ctx, &op.request.target);
         let authorize = || async {
             let run = self.store.check(c, self.clock.now(), false).await?;
-            self.policy.authorize(&run, &op.request.target, "cancel")?;
-            self.policy.authorize(&run, &op.request.target, "execute")
+            for permission in ctx.required_permissions() {
+                self.policy
+                    .authorize(&run, &op.request.target, permission)?;
+            }
+            Ok(())
         };
         match poll_backend(ledger, backend, &ctx, &self.clock, &expected, authorize).await {
             Ok(Lookup::Found(result)) => {
@@ -416,6 +421,7 @@ impl<
                     (&op.request.target, &op.request.target),
                 )
                 .await?;
+                return Err(Error::PermissionDenied);
             }
             _ => {}
         }
@@ -450,6 +456,7 @@ impl<
         } else {
             Progress::Confirmed
         };
+        authorize().await?;
         self.store.cleanup(c, stop, cleanup, self.clock.now()).await
     }
 }
@@ -495,6 +502,7 @@ pub(super) async fn stop_revoked(
         principal: run.spec.principal,
         deadline: None,
         permission: "cancel".into(),
+        additional_permissions: vec![],
         ..c.clone()
     };
     let run = control.check(&ctx.claim, clock.now(), false).await?;

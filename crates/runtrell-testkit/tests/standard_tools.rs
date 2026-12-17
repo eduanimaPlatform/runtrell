@@ -379,6 +379,7 @@ fn cancellation_during_acquisition_never_starts_payload() {
                         attempt: 1,
                         deadline: None,
                         permission: "execute".into(),
+                        additional_permissions: vec![],
                         account_binding: "execution".into(),
                     };
                     if b.lookup(&ctx).await.unwrap().is_some() {
@@ -654,6 +655,7 @@ fn argument_policy_is_pinned_in_definition_and_enforced_per_call() {
             attempt: 1,
             deadline: None,
             permission: "execute".into(),
+            additional_permissions: vec![],
             account_binding: "execution".into(),
         };
         assert!(matches!(

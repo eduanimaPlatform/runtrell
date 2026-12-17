@@ -75,6 +75,7 @@ async fn fixture(mut c: Config, action: ImageAction) -> (TestTool, ToolContext) 
         managed_send: None,
         claim,
         permission: tool.descriptor().permission,
+        additional_permissions: vec![],
         account_binding: "images".into(),
         ..context()
     };
