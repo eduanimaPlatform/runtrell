@@ -1871,6 +1871,104 @@ async fn openrouter_host_price_settlement() {
     host_price(OpenRouter::new, "openrouter").await;
 }
 
+#[cfg(any(feature = "gemini", feature = "openrouter"))]
+async fn paid_reviewer_inventory<T: ModelPort>(make: fn(Config) -> Result<T>, kind: &str) {
+    let _outcomes = runtrell::test_outcomes::guard();
+    use runtrell::memory::MemoryStore;
+    use runtrell_testkit::{
+        BusinessTool, DecisionFinalizer, DecisionValidator, FakePolicy, TestClock,
+    };
+    use std::sync::Arc;
+
+    let verdict = json!({"decision":"supported"}).to_string();
+    let mut reply = response(kind, "completed", false);
+    if kind == "gemini" {
+        reply["candidates"][0]["content"]["parts"][0]["text"] = json!(verdict);
+        reply["modelVersion"] = json!("host-model");
+        reply["usageMetadata"] = json!({"promptTokenCount":12,"candidatesTokenCount":8,"totalTokenCount":20,"cachedContentTokenCount":0,"thoughtsTokenCount":0});
+    } else {
+        reply["choices"][0]["message"]["content"] = json!(verdict);
+        reply["usage"] = json!({"prompt_tokens":12,"completion_tokens":8});
+    }
+    let (url, wire) = server(200, "", reply).await;
+    let store = Arc::new(MemoryStore::default());
+    let account = store
+        .create_account("tenant", Amount::new(100_000, 100_000), None)
+        .await
+        .unwrap();
+    let rubric = "Review the candidate against the supplied evidence.";
+    let run = store
+        .start(RunSpec::new(
+            "tenant",
+            "paid-review",
+            account.clone(),
+            rubric,
+        ))
+        .await
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let claim = store.claim(&run, "reviewer", now, 100_000).await.unwrap();
+    let mut config = config(url);
+    config.run = run.clone();
+    config.session = None;
+    config.capabilities.limits.price = Some(Price {
+        model: "host-model".into(),
+        input: 1_000_000,
+        cached: 1_000_000,
+        output: 1_000_000,
+        reasoning: 1_000_000,
+        image_input: 1_000_000,
+        image_output: 1_000_000,
+        cached_image_input: 1_000_000,
+    });
+    let clock = TestClock::default();
+    clock.set(now);
+    let runtime = Runtime {
+        store: store.clone(),
+        model: make(config).unwrap(),
+        tools: Vec::<BusinessTool>::new(),
+        policy: FakePolicy::default(),
+        clock,
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let review = runtime.drive(&claim).await.unwrap();
+    let operations = store.list_operations(&run).await.unwrap();
+    assert_eq!(
+        review.state,
+        RunState::Terminal(Terminal::Succeeded),
+        "{operations:?}"
+    );
+    assert_eq!(review.output.unwrap()["decision"], "supported");
+    let calls = wire.await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains(rubric));
+    let [op] = operations.as_slice() else {
+        panic!("expected one paid reviewer operation");
+    };
+    assert_eq!(op.request.kind, OperationKind::Model);
+    assert_eq!(op.send_count, 1);
+    assert!(op.request.reserve.micro_usd > 0 && op.settled);
+    let totals = store.account(&account).await.unwrap();
+    assert_eq!(totals.used, Amount::new(20, 20));
+    assert_eq!(totals.reserved, Amount::default());
+}
+
+#[cfg(feature = "gemini")]
+#[tokio::test]
+async fn gemini_paid_reviewer_matches_reservation_and_wire_send() {
+    paid_reviewer_inventory(Gemini::new, "gemini").await;
+}
+
+#[cfg(feature = "openrouter")]
+#[tokio::test]
+async fn openrouter_paid_reviewer_matches_reservation_and_wire_send() {
+    paid_reviewer_inventory(OpenRouter::new, "openrouter").await;
+}
+
 async fn failure_usage<T: ModelPort>(make: fn(Config) -> Result<T>) {
     let body = json!({"error":{"code":429},"usage":{"input_tokens":12,"output_tokens":8,"prompt_tokens":12,"completion_tokens":8},"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"thoughtsTokenCount":2}});
     let (url, task) = server(429, "", body).await;

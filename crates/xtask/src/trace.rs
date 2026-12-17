@@ -44,14 +44,15 @@ Baseline: Runtrell `v0.13.0-rc.17` (`baf49c9`).
 
 The [requirements catalog](../requirements/catalog.json) and
 [execution-service contract](execution-service.md#acceptance-tests) define the
-acceptance criteria. Evidence refers to source at the release tag.
+acceptance criteria. The tables include baseline source evidence and follow-up
+acceptance results on the rc.17 development branch.
 
 - **done** — A named test, CI check or commit covers the requirement at its stated boundary.
 - **open** — A specific acceptance test, combined scenario or result is missing.
 - **environment-bound** — Acceptance requires privileged Linux, macOS, a live provider or a target deployment.
 
-The table records source evidence. Execution results for this tag were not
-collected for this review. Consumer-side rows require evidence from the
+Entries that record a passing run identify the tested environment.
+Consumer-side rows require evidence from the
 adopting system. The release also requires a complete result set for the 31
 agent evaluations, including failure classifications and zero inconclusive or
 incomplete evaluations. That result set is open and sits outside the catalog,

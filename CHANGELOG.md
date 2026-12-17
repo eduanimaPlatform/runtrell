@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Exercise peer admission during sustained child registration on PostgreSQL
+  and Sandbox permit reuse during overlapping acquisition and cleanup.
+- Check Gemini and OpenRouter reviewer reservations against loopback sends
+  and settlement, and verify run-scoped reads of saved provider Artifacts.
+- Record pinned Linux ACP, MCP, A2A and DAP interoperability results and
+  Linux OCI process-loss results in the requirements trace.
+
 - Allow hosts to register memory reclaimers on a `MemoryBudget`. Reservations
   that would wait, including internal reservations, try to reclaim held bytes
   while keeping FIFO admission.

@@ -433,6 +433,119 @@ async fn service_child_occupancy_counts_against_later_root_admission() {
     assert_ne!(second_child, child);
 }
 
+#[tokio::test]
+async fn peer_principal_admitted_under_sustained_child_registration() {
+    let pool = pool().await;
+    let schema = format!("child_load_{}", uuid::Uuid::new_v4().simple());
+    let mut capacity = Capacity {
+        tenant_queue: 4,
+        service_principal_queue: 3,
+        service_principal_runs: 1,
+        ..Capacity::default()
+    };
+    capacity.tenant.insert(OperationKind::ChildRun, 2);
+    let store = Arc::new(
+        PgStore::initialize(pool.clone(), &schema, capacity)
+            .await
+            .unwrap(),
+    );
+    let runtime = Runtime {
+        store: store.clone(),
+        model: FakeModel::default(),
+        tools: Vec::<BusinessTool>::new(),
+        policy: FakePolicy::default(),
+        clock: TestClock::default(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let parent = start(
+        &store,
+        &pool,
+        ("shared", "batch"),
+        "batch",
+        "parent",
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut claim = store.claim_next("parent", 1, 100).await.unwrap().unwrap();
+    assert_eq!(claim.run, parent);
+    let account = store.get(&parent).await.unwrap().spec.account;
+
+    for round in 1..=8 {
+        runtime.clock.set(round);
+        let mut children = Vec::new();
+        for index in 0..3 {
+            let key = format!("child-{round}-{index}");
+            let mut spec = RunSpec::new("shared", &key, account.clone(), "child");
+            spec.principal = "batch".into();
+            let child = store.admit_child(&claim, &key, spec, round).await;
+            if index < 2 {
+                children.push((key, child.unwrap()));
+            } else {
+                assert_eq!(child, Err(Error::Backpressure));
+            }
+        }
+        assert_eq!(
+            start(
+                &store,
+                &pool,
+                ("shared", "batch"),
+                "other-source",
+                "excess",
+                round,
+                None
+            )
+            .await,
+            Err(Error::Backpressure)
+        );
+        let peer = start(
+            &store,
+            &pool,
+            ("shared", "peer"),
+            "interactive",
+            &format!("peer-{round}"),
+            round,
+            None,
+        )
+        .await
+        .unwrap();
+        let peer_claim = store.claim_next("peer", round, 100).await.unwrap().unwrap();
+        assert_eq!(peer_claim.run, peer);
+        finish(&store, &peer_claim, round).await;
+
+        // The parent yields its principal's only active Run slot to the children.
+        store
+            .handoff(&claim, "children", round + 1, round)
+            .await
+            .unwrap();
+        for (_, child) in &children {
+            let child_claim = store
+                .claim_next("child", round, 100)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&child_claim.run, child);
+            finish(&store, &child_claim, round).await;
+        }
+        claim = store
+            .claim_next("parent", round + 1, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.run, parent);
+        runtime.clock.set(round + 1);
+        for (key, child) in children {
+            assert_eq!(
+                runtime.join_child(&claim, &key).await.unwrap().handle,
+                child
+            );
+        }
+    }
+    finish(&store, &claim, 9).await;
+}
+
 struct StoppableJob {
     fixture: BusinessTool,
     stopped: std::sync::atomic::AtomicBool,
