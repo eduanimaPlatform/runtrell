@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0-rc.18
 
 - Select shared budget accounts when reserving each dispatch attempt. The Run
   and shared accounts are reserved atomically. Recovery, release, and settlement
