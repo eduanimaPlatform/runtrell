@@ -2,6 +2,65 @@
 
 ## Unreleased
 
+- Select shared budget accounts when reserving each dispatch attempt. The Run
+  and shared accounts are reserved atomically. Recovery, release, and settlement
+  use the saved account set. A separately billed retry selects shared accounts
+  again. Rust callers using exhaustive `DispatchRequest` and `Operation`
+  literals must supply the new account fields.
+
+- Allow host-selected shared budget accounts to carry a validity window.
+  Reservation checks the window under lock and requests a fresh selection if
+  it expires. The shared-budget hook now returns `SharedBudgetSelection`, and
+  store adapters implement `OperationStore::begin_with`.
+- Quote shrinking model requests against all accounts charged for the attempt.
+  Refuse charges that shrinking cannot accommodate without parking for a quote.
+- Bind model recovery proofs to the exact reserved request, including the final
+  output limit under `Shrink`. Store the proof before sending and use the saved
+  request for recovery lookup. Store adapters implement
+  `OperationStore::save_model_recovery_proof` for proofs prepared after reservation.
+- Fence the first request body against the current claim and attempt deadline
+  in the store. Expired unreleased attempts return their reservations and
+  dispatch slots atomically, including after a worker drops. All host
+  preparation waits use the attempt deadline, observe live claim renewal and end
+  on a worker stop. A replay after proof of non-execution is settled like any
+  unsent attempt, and an expired recovery proof refuses the body.
+- **Breaking Rust API:** `OperationStore::mark_sent` and `mark_approved_sent`
+  are removed. Stores record a send with `mark_pending_send` and release the
+  body only through `begin_body`. Contract tests find the one-step helpers in
+  `runtrell_testkit::SendBody`.
+- A failure around the worker before the body (stop, lost or expired claim,
+  handoff, no send permit, temporary storage failure and any other error that
+  says nothing final about the request) closes the attempt unsent and returns
+  its reservation. The next dispatch admits the same attempt again, from
+  `drive`, `Runtime::dispatch` and sandbox execution alike. Refusals, invalid
+  input, cancel, deadlines, retry and budget limits and an ended recovery proof
+  stay final. `Error::interrupts_dispatch` tells them apart.
+- One attempt is released at most `MAX_RELEASES` (32) times; the next close is
+  final with `RELEASE_LIMIT`.
+- Admitting a released attempt again overwrites its zero-usage record, sizes a
+  Shrink reservation against what remains (a proven replay keeps its stored
+  request, send count and usage) and asks an unanswered approval again. Recovery
+  preparation before a reservation ends on a worker stop or a lost claim. A
+  temporary failure of model request preparation or of a managed adapter before
+  its body no longer ends the Run or records a failed attempt.
+- **Breaking Rust API and schema:** `Operation` gains `releases`, and the
+  PostgreSQL `attempts` table gains the column of that name.
+  Initialize PostgreSQL schema 12 in an empty schema.
+- **Adapter duty:** an adapter that receives `ToolContext::managed_send` must
+  release the body through it before it sends. Stores refuse an adapter result
+  that claims `NonBillableReason::WorkerReleased`.
+- **Breaking Rust API:** `ManagedSend::begin_body` is async and returns
+  `Result<()>`; `ManagedSend::authorize` is async. `OperationStore::defer_unsent`
+  is removed. Stores must implement `begin_with`, `save_model_recovery_proof`,
+  `mark_pending_send`, `begin_body` and `settle_expired`.
+  `abort_unsent_at_limit` takes a `CloseReason`, and `NonBillableReason` gains
+  `WorkerReleased`. `begin_with` must admit an attempt released by its worker
+  again under its own number.
+- A billed or accepted result from an adapter that never released its
+  `managed_send` body is held as an ambiguous outcome.
+- Allow PostgreSQL Run erasure after an unconfirmed model attempt has been
+  settled at its reservation. Document the privileges needed by the erasure role.
+
 - Exercise peer admission during sustained child registration on PostgreSQL
   and Sandbox permit reuse during overlapping acquisition and cleanup.
 - Check Gemini and OpenRouter reviewer reservations against loopback sends
@@ -24,6 +83,12 @@
   prepared bytes and split an exclusively held reservation for cache storage.
 
 ### Fixed
+
+- Let account chains opt in to settling an unconfirmed model dispatch at its
+  reservation when its replacement settles successfully, so successful runs can
+  purge their transcript. The original outcome remains unknown. Rust callers
+  using exhaustive `AccountPolicy` literals must supply
+  `settle_superseded_model_at_reservation`.
 
 - Root service admission counts unfinished registered child Runs toward the
   shared tenant and principal queue limits. Child registration uses child permits.

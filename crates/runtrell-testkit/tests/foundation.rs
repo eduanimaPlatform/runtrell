@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use runtrell::{memory::MemoryStore, *};
+use runtrell_testkit::SendBody;
 use runtrell_testkit::*;
 use serde_json::json;
 use std::{

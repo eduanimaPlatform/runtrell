@@ -128,7 +128,7 @@ const SCHEMA_TABLES: [&str; 17] = [
     "executions",
     "service_runs",
 ];
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 12;
 
 impl PgStore {
     fn new(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
@@ -355,8 +355,8 @@ impl PgStore {
             }
         }
         let has_attempt_columns: bool = sqlx::query_scalar(
-            "SELECT count(*) = 3 FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname IN ('recovery', 'approvals', 'superseded_by_outcome_retry') AND NOT attisdropped",
+            "SELECT count(*) = 5 FROM pg_attribute WHERE attrelid = to_regclass($1) \
+             AND attname IN ('recovery', 'approvals', 'superseded_by_outcome_retry', 'body_admission', 'releases') AND NOT attisdropped",
         )
         .bind(format!("{}.attempts", store.schema))
         .fetch_one(&mut *tx)
@@ -424,11 +424,13 @@ impl PgStore {
             .map_err(|e| storage("PgStore::retain_late_result", e))?;
         self.guard_run_erasure(&mut tx, &c.run, true).await?;
         let (value, phase_retired): (Value, bool) = sqlx::query_as(&format!(
-            "SELECT to_jsonb(a),
+            "SELECT {},
              COALESCE((r.phase->'seals'->-1->>'generation')::numeric >= $2::text::numeric, false)
              FROM {}.attempts a JOIN {}.runs r ON r.tenant=a.tenant AND r.id=a.run_id
              WHERE a.id=$1",
-            self.schema, self.schema,
+            self.attempt_projection("a"),
+            self.schema,
+            self.schema,
         ))
         .bind(id)
         .bind(c.generation.to_string())
@@ -436,7 +438,7 @@ impl PgStore {
         .await
         .map_err(|e| storage("PgStore::retain_late_result", e))?
         .ok_or(Error::NotFound)?;
-        let op: Operation = decode(value)?;
+        let op = decode_operation(value)?;
         if op.run != c.run {
             return Err(Error::PermissionDenied);
         }
@@ -502,6 +504,37 @@ impl PgStore {
 fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
     serde_json::from_value(v).map_err(|e| storage("PgStore::decode", e))
 }
+// JSONB can reorder object keys and normalize numbers. Keep model input as
+// JSON text so byte-sensitive recovery proofs survive a database round trip.
+fn encode_operation(op: &Operation) -> Result<Value> {
+    let mut value = json!(op);
+    if matches!(
+        op.request.kind,
+        OperationKind::Model | OperationKind::Compaction
+    ) {
+        let request = value["request"].as_object_mut().ok_or(Error::Storage)?;
+        let input = request.remove("input").ok_or(Error::Storage)?;
+        request.insert(
+            "model_input_json".into(),
+            Value::String(serde_json::to_string(&input).map_err(|_| Error::Storage)?),
+        );
+    }
+    Ok(value)
+}
+
+fn decode_operation(mut value: Value) -> Result<Operation> {
+    if let Some(request) = value.get_mut("request").and_then(Value::as_object_mut)
+        && let Some(input) = request.remove("model_input_json")
+    {
+        let input = input.as_str().ok_or(Error::Storage)?;
+        request.insert(
+            "input".into(),
+            serde_json::from_str(input).map_err(|_| Error::Storage)?,
+        );
+    }
+    decode(value)
+}
+
 fn capacity_value(c: &Capacity) -> Value {
     json!({
         "global": c.global,

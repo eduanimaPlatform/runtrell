@@ -101,10 +101,13 @@ impl From<HttpFailure> for ExternalResult {
 
 // A request requires its JSON body to execute. Polling this frame is the
 // earliest point at which the transport can write payload bytes.
+type BodyAdmissionFuture =
+    Pin<Box<dyn std::future::Future<Output = runtrell::Result<()>> + Send + Sync>>;
+
 struct RequestBody {
     frames: VecDeque<bytes::Bytes>,
     remaining: u64,
-    grant: Option<ManagedSend>,
+    admission: Option<BodyAdmissionFuture>,
     released: Arc<AtomicBool>,
 }
 
@@ -117,7 +120,9 @@ impl RequestBody {
         Self {
             remaining: frames.iter().map(|frame| frame.len() as u64).sum(),
             frames,
-            grant,
+            admission: grant.map(|grant| {
+                Box::pin(async move { grant.begin_body().await }) as BodyAdmissionFuture
+            }),
             released,
         }
     }
@@ -128,16 +133,20 @@ impl http_body::Body for RequestBody {
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(admission) = &mut self.admission {
+            let result = std::task::ready!(admission.as_mut().poll(cx));
+            self.admission = None;
+            if result.is_err() {
+                self.frames.clear();
+                self.remaining = 0;
+                return Poll::Ready(Some(Err(std::io::Error::other("send grant revoked"))));
+            }
+        }
         let Some(bytes) = self.frames.pop_front() else {
             return Poll::Ready(None);
         };
-        if self.grant.take().is_some_and(|grant| !grant.begin_body()) {
-            self.frames.clear();
-            self.remaining = 0;
-            return Poll::Ready(Some(Err(std::io::Error::other("send grant revoked"))));
-        }
         self.remaining -= bytes.len() as u64;
         self.released.store(true, Ordering::Release);
         Poll::Ready(Some(Ok(http_body::Frame::data(bytes))))
@@ -1327,13 +1336,11 @@ impl Adapter {
         }
         let mut response = match self.client.execute(request).await {
             Ok(response) => response,
-            Err(e)
-                if e.is_connect()
-                    || e.is_builder()
-                    || authorized.map_or_else(
-                        || !released.load(Ordering::Acquire),
-                        |(grant, _, _)| grant.revoke_if_not_sent(),
-                    ) =>
+            Err(_)
+                if authorized.map_or_else(
+                    || !released.load(Ordering::Acquire),
+                    |(grant, _, _)| grant.revoke_if_not_sent(),
+                ) =>
             {
                 return Ok(self.unsent(
                     "CONNECTION_NOT_ESTABLISHED",

@@ -1,6 +1,7 @@
 use runtrell::test_outcomes::{OutcomeException, expect_operations};
 use runtrell::*;
 use runtrell_postgres::PgStore;
+use runtrell_testkit::SendBody;
 
 #[tokio::test]
 async fn file_execution_failures_are_model_repairable() {

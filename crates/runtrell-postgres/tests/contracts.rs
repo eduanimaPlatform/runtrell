@@ -205,3 +205,123 @@ fn time_capacity_wait_default_is_sixty_seconds_in_ms() {
         ),
     );
 }
+
+#[test]
+fn shared_budget_race() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(runtrell_testkit::budget_contracts::shared_budget_race(
+        std::sync::Arc::new(support::TestPg::default()),
+    ));
+}
+
+#[test]
+fn selected_account_shrink() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(runtrell_testkit::budget_contracts::selected_account_shrink(
+        std::sync::Arc::new(support::TestPg::default()),
+    ));
+}
+
+#[test]
+fn slow_shared_account_selection() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(
+        runtrell_testkit::budget_contracts::slow_shared_account_selection(std::sync::Arc::new(
+            support::TestPg::default(),
+        )),
+    );
+}
+
+#[tokio::test]
+async fn request_bound_recovery() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
+    let schema = format!("request_bound_{}", uuid::Uuid::new_v4().simple());
+    let pool = || async {
+        runtrell_postgres::pool_options()
+            .connect(&url)
+            .await
+            .unwrap()
+    };
+    let mut capacity = runtrell::Capacity::default();
+    capacity.global.insert(runtrell::OperationKind::Model, 1);
+    capacity.global.insert(runtrell::OperationKind::Tool, 1);
+    capacity
+        .global
+        .insert(runtrell::OperationKind::Compaction, 1);
+    let first = runtrell_postgres::PgStore::initialize(pool().await, &schema, capacity.clone())
+        .await
+        .unwrap();
+    let successor = runtrell_postgres::PgStore::connect(pool().await, &schema, capacity)
+        .await
+        .unwrap();
+    runtrell_testkit::budget_contracts::request_bound_recovery(
+        std::sync::Arc::new(first),
+        std::sync::Arc::new(successor),
+    )
+    .await;
+}
+
+/// A settlement cut off by a row lock is left to the next claim.
+#[tokio::test]
+async fn cut_off_settlement_is_repeated_by_regular_recovery() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    use runtrell::{BudgetAuthority, OperationStore, RunStore};
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
+    let schema = format!("cut_off_{}", uuid::Uuid::new_v4().simple());
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
+    let mut capacity = runtrell::Capacity::default();
+    capacity.global.insert(runtrell::OperationKind::Model, 1);
+    let store = runtrell_postgres::PgStore::initialize(pool.clone(), &schema, capacity)
+        .await
+        .unwrap();
+    let amount = runtrell::Amount::new(12, 100);
+    let account = store.create_account("t", amount, None).await.unwrap();
+    let request = runtrell::DispatchRequest::new(
+        "send",
+        runtrell::OperationKind::Model,
+        "test",
+        serde_json::json!({}),
+        runtrell::Amount::new(12, 1),
+    );
+    let spec = |key| runtrell::RunSpec::new("t", key, account.clone(), "test");
+    let run = store.start(spec("cut-off")).await.unwrap();
+    let claim = store.claim(&run, "worker", 10, 50).await.unwrap();
+    let attempt = store.begin(&claim, request.clone(), 10).await.unwrap();
+    store
+        .mark_pending_send(&claim, &attempt.id, None, 11, None)
+        .await
+        .unwrap();
+
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query(&format!("SELECT 1 FROM {schema}.runs FOR UPDATE"))
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let cut = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        store.settle_expired(&run, 100),
+    )
+    .await;
+    assert!(cut.is_err(), "the lock must hold the settlement back");
+    lock.rollback().await.unwrap();
+    assert_eq!(store.account(&account).await.unwrap().reserved.tokens, 12);
+
+    store.claim(&run, "next", 100, 100).await.unwrap();
+    assert_eq!(
+        store.account(&account).await.unwrap().reserved,
+        runtrell::Amount::default()
+    );
+    // The only Model permit is free again.
+    let next = store.start(spec("after-cut-off")).await.unwrap();
+    let claim = store.claim(&next, "worker", 100, 100).await.unwrap();
+    let attempt = store.begin(&claim, request, 100).await.unwrap();
+    store
+        .mark_pending_send(&claim, &attempt.id, None, 100, None)
+        .await
+        .unwrap();
+    store.abort_unsent(&claim, &attempt.id, 100).await.unwrap();
+}

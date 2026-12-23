@@ -5,12 +5,18 @@ Configure global, tenant, and Run limits for each operation kind through
 process-local semaphore can limit a worker's own work. Shared capacity is
 enforced by the store across workers and processes.
 
-Cumulative budgets follow the account parent chain from the global account
-through tenant, request, Run, and operation accounts. Reserve and settle all
-ancestors in the same transaction. Unknown reservations remain until
+Each dispatch reserves against the Run account, the shared accounts selected
+by the host, and all their ancestors in one transaction. Settlement uses the
+same stored set of distinct accounts. Unknown reservations remain until
 reconciliation or settlement. The host supplies the reservation-denial policy
 and the account's enabled axes, warnings, unknown-usage continuation, and
 post-budget finalization policies. See [budget policy](budget.md).
+
+With a reservation held, host waits share the attempt's deadline and
+cancellation guard. The guard reads the current lease when a claim deadline
+arrives. The store atomically admits the body or closes the unreleased attempt
+at zero usage and returns its reservation and dispatch slot. Once the body is
+admitted, its accounting follows the external result and recovery path.
 
 ModelLimitsはcontext/max_output/min_max_output_tokensと価格snapshotを持つ。Shrink選択時だけ残予算へ出力capを縮め、hostのmin_output_budget_tokensと接続先が受理するmax_output指定下限の両方を守る。いずれも実生成token数の下限は保証しない。他の方針は物理上限までの要求が予約できなければ拒否する。費用は整数で計算し、自動価格取得はしない。警告到達とSystemNoteは同じtransactionで保存する。閾値を飛び越えた場合は最高値を通知し、再開・別Runで再配送しない。
 

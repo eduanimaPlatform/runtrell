@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use crate::SendBody;
 use crate::*;
 use runtrell::test_outcomes::{ExpectedOutcome, OutcomeException, expect};
 
@@ -7,6 +8,13 @@ pub enum RecoveryCase {
     Disabled,
     Lookup,
     Replace,
+    ReplaceWithSharedBudgetSwitch,
+    ReplaceAndPurge,
+    ReplaceAndPurgeWithSharedBudgetSwitch,
+    ReplaceAndPurgeAfterOwnerSettlement,
+    PurgeWithoutConsent,
+    PurgeWithoutAncestorConsent,
+    FailedReplacement,
     DelayedTakeover,
     UnqueryableReceipt,
     Budget,
@@ -15,14 +23,34 @@ pub enum RecoveryCase {
     LostAgain,
 }
 
-struct RecoveryPolicy(bool);
+struct RecoveryPolicy {
+    allow_retry: bool,
+    shared_account: Option<String>,
+}
 impl Policy for RecoveryPolicy {
     fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
         Ok(())
     }
 
     fn allow_model_outcome_retry(&self, _: &RunRecord, _: &DispatchRequest) -> bool {
-        self.0
+        self.allow_retry
+    }
+
+    async fn shared_budget_accounts(
+        &self,
+        _: &RunRecord,
+        request: &DispatchRequest,
+        _: u64,
+    ) -> Result<SharedBudgetSelection> {
+        Ok(SharedBudgetSelection {
+            accounts: self
+                .shared_account
+                .iter()
+                .filter(|_| request.key == "model:4")
+                .cloned()
+                .collect(),
+            window: None,
+        })
     }
 }
 
@@ -84,13 +112,28 @@ impl ModelPort for InterruptedModel {
                 if self.case == RecoveryCase::DelayedTakeover {
                     assert_eq!(context.deadline, Some(81_000));
                 }
-                if self.case == RecoveryCase::LostAgain {
+                if self.case == RecoveryCase::FailedReplacement {
+                    Ok(ExternalResult::Failed {
+                        code: "REPLACEMENT_FAILED".into(),
+                        usage: Usage::non_billable(NonBillableReason::RejectedBeforeExecution),
+                        repair_hint: None,
+                        retry_after: None,
+                        provider_diagnostic: None,
+                        physical_evidence: None,
+                    })
+                } else if self.case == RecoveryCase::LostAgain {
                     Ok(ExternalResult::ambiguous(
                         AmbiguityEvidence::InvocationStarted,
                         AmbiguityReason::ResponseLost,
                     ))
                 } else {
-                    Ok(Self::decision())
+                    let mut result = Self::decision();
+                    if self.case == RecoveryCase::ReplaceAndPurgeAfterOwnerSettlement
+                        && let ExternalResult::Applied { usage, .. } = &mut result
+                    {
+                        usage.micro_usd = None;
+                    }
+                    Ok(result)
                 }
             }
             _ => panic!("unexpected model send"),
@@ -124,6 +167,15 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
 ) {
     let consent = AccountPolicy {
         continue_with_unknown: true,
+        settle_superseded_model_at_reservation: matches!(
+            case,
+            RecoveryCase::ReplaceAndPurge
+                | RecoveryCase::ReplaceAndPurgeWithSharedBudgetSwitch
+                | RecoveryCase::ReplaceAndPurgeAfterOwnerSettlement
+                | RecoveryCase::PurgeWithoutAncestorConsent
+                | RecoveryCase::LostAgain
+                | RecoveryCase::FailedReplacement
+        ),
         ..AccountPolicy::default()
     };
     let parent = store
@@ -138,7 +190,12 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
                 10_000,
             ),
             None,
-            consent.clone(),
+            AccountPolicy {
+                settle_superseded_model_at_reservation: consent
+                    .settle_superseded_model_at_reservation
+                    && case != RecoveryCase::PurgeWithoutAncestorConsent,
+                ..consent.clone()
+            },
         )
         .await
         .unwrap();
@@ -164,12 +221,46 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
     } else {
         30_000
     });
+    if matches!(
+        case,
+        RecoveryCase::ReplaceAndPurge
+            | RecoveryCase::ReplaceAndPurgeWithSharedBudgetSwitch
+            | RecoveryCase::ReplaceAndPurgeAfterOwnerSettlement
+            | RecoveryCase::PurgeWithoutConsent
+            | RecoveryCase::PurgeWithoutAncestorConsent
+    ) {
+        spec.transcript = TranscriptPolicy::PurgeOnSuccess;
+    }
     if case == RecoveryCase::Budget {
         spec.budget = ReservationPolicy::Shrink {
             min_output_budget_tokens: 1,
         };
     }
     let run = store.start(spec).await.unwrap();
+    let (old_shared, new_shared) = if matches!(
+        case,
+        RecoveryCase::ReplaceWithSharedBudgetSwitch
+            | RecoveryCase::ReplaceAndPurgeWithSharedBudgetSwitch
+    ) {
+        let limit = Amount::new(10_000, 10_000);
+        let original = store
+            .create_account_with_policy(
+                "t",
+                limit,
+                None,
+                AccountPolicy {
+                    settle_superseded_model_at_reservation: case
+                        == RecoveryCase::ReplaceAndPurgeWithSharedBudgetSwitch,
+                    ..AccountPolicy::default()
+                },
+            )
+            .await
+            .unwrap();
+        let replacement = store.create_account("t", limit, None).await.unwrap();
+        (Some(original), Some(replacement))
+    } else {
+        (None, None)
+    };
     let clock = TestClock::default();
     let model = InterruptedModel {
         calls: Arc::default(),
@@ -179,10 +270,13 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
         case,
     };
     let tool = BusinessTool::new("read");
-    let runtime = |store| Runtime {
+    let runtime = |store, shared_account| Runtime {
         store,
         model: model.clone(),
-        policy: RecoveryPolicy(case != RecoveryCase::Disabled),
+        policy: RecoveryPolicy {
+            allow_retry: case != RecoveryCase::Disabled,
+            shared_account,
+        },
         clock: clock.clone(),
         tools: vec![tool.clone()],
         validator: Arc::new(DecisionValidator::default()),
@@ -194,7 +288,7 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
         20
     };
     let claim = store.claim(&run, "first", 0, takeover_at).await.unwrap();
-    let first = runtime(store.clone());
+    let first = runtime(store.clone(), old_shared.clone());
     let accepted = case == RecoveryCase::UnqueryableReceipt;
     if accepted {
         assert!(matches!(
@@ -221,20 +315,63 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
         }
     );
     assert!(before.reserved.tokens > 0);
+    if let (Some(old), Some(new)) = (&old_shared, &new_shared) {
+        assert_eq!(store.account(old).await.unwrap().reserved, before.reserved);
+        assert_eq!(
+            store.account(new).await.unwrap().reserved,
+            Amount::default()
+        );
+    }
     if case == RecoveryCase::Cancel {
         store.cancel(&run, "operator cancelled").await.unwrap();
     }
 
     clock.set(takeover_at);
-    let next = successor
+    let mut next = successor
         .claim(&run, "replacement", takeover_at, 20_000)
         .await
         .unwrap();
-    let restarted = runtime(successor.clone());
+    let restarted = runtime(successor.clone(), new_shared.clone());
     let mut result = restarted.drive(&next).await.unwrap();
     if accepted {
         assert!(matches!(result.state, RunState::Waiting(_)));
         assert_eq!(model.calls.load(Ordering::SeqCst), 4);
+    }
+    if case == RecoveryCase::ReplaceAndPurgeAfterOwnerSettlement {
+        assert_eq!(result.state, RunState::Waiting(OPERATOR_ACTION_WAIT.into()));
+        let replacement = successor.operation(&run, "model:4").await.unwrap().unwrap();
+        let Some(ExternalResult::Applied { usage, .. }) = replacement.result else {
+            panic!("expected replacement with incomplete usage");
+        };
+        successor
+            .settle_recovered(
+                &run,
+                &replacement.id,
+                SettlementRecovery {
+                    basis: "verified-usage".into(),
+                    price: model.limits().price,
+                    usage,
+                },
+                crate::owner_contracts::command("replacement-usage"),
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        let held = successor.get(&run).await.unwrap();
+        successor
+            .resume_held(
+                &run,
+                held.revision,
+                crate::owner_contracts::command("resume-replacement"),
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        next = successor
+            .claim(&run, "resumed", clock.now(), 20_000)
+            .await
+            .unwrap();
+        result = restarted.drive(&next).await.unwrap();
     }
     if matches!(result.state, RunState::Waiting(_)) {
         clock.set(1_020);
@@ -243,6 +380,13 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
     let replacement_sent = matches!(
         case,
         RecoveryCase::Replace
+            | RecoveryCase::ReplaceWithSharedBudgetSwitch
+            | RecoveryCase::ReplaceAndPurge
+            | RecoveryCase::ReplaceAndPurgeWithSharedBudgetSwitch
+            | RecoveryCase::ReplaceAndPurgeAfterOwnerSettlement
+            | RecoveryCase::PurgeWithoutConsent
+            | RecoveryCase::PurgeWithoutAncestorConsent
+            | RecoveryCase::FailedReplacement
             | RecoveryCase::DelayedTakeover
             | RecoveryCase::UnqueryableReceipt
             | RecoveryCase::LostAgain
@@ -275,7 +419,11 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
     };
     let terminal_unknown = match case {
         RecoveryCase::Lookup
+        | RecoveryCase::ReplaceAndPurge
+        | RecoveryCase::ReplaceAndPurgeWithSharedBudgetSwitch
+        | RecoveryCase::ReplaceAndPurgeAfterOwnerSettlement
         | RecoveryCase::Replace
+        | RecoveryCase::ReplaceWithSharedBudgetSwitch
         | RecoveryCase::DelayedTakeover
         | RecoveryCase::UnqueryableReceipt => {
             assert_eq!(result.state, RunState::Terminal(Terminal::Succeeded));
@@ -299,6 +447,20 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
             assert!(reason.contains("cannot safely reserve"));
             false
         }
+        RecoveryCase::PurgeWithoutConsent | RecoveryCase::PurgeWithoutAncestorConsent => {
+            assert_eq!(
+                result.state,
+                RunState::Waiting("external reconciliation".into())
+            );
+            false
+        }
+        RecoveryCase::FailedReplacement => {
+            let RunState::Terminal(Terminal::OutcomeUnknown(reason)) = &result.state else {
+                panic!("expected terminal after failed replacement");
+            };
+            assert_eq!(reason, "model outcome recovery: REPLACEMENT_FAILED");
+            true
+        }
         RecoveryCase::Disabled | RecoveryCase::LostAgain => {
             assert!(matches!(
                 result.state,
@@ -308,6 +470,43 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
         }
     };
     let exceptions = match case {
+        RecoveryCase::ReplaceAndPurge
+        | RecoveryCase::ReplaceAndPurgeWithSharedBudgetSwitch
+        | RecoveryCase::ReplaceAndPurgeAfterOwnerSettlement => {
+            assert!(result.transcript_purged());
+            assert_eq!(result.settlement, Progress::Confirmed);
+            assert!(result.settlement_retry.is_none());
+            let original = operations.iter().find(|op| op.id == original.id).unwrap();
+            assert_eq!(original.state, OperationState::Unknown);
+            assert!(original.settled && !original.unknown_usage);
+            assert!(original.request.input.is_null());
+            model.late_result.store(true, Ordering::SeqCst);
+            let lookups = model.lookups.load(Ordering::SeqCst);
+            restarted.reconcile(&next).await.unwrap();
+            assert_eq!(model.lookups.load(Ordering::SeqCst), lookups);
+            for id in [&account, &parent] {
+                let balance = successor.account(id).await.unwrap();
+                assert_eq!(balance.unknown, 0);
+                assert_eq!(balance.reserved, Amount::default());
+                assert_eq!(
+                    balance.used,
+                    Amount::new(16, 16).checked_add(before.reserved).unwrap()
+                );
+            }
+            if let (Some(old), Some(new)) = (&old_shared, &new_shared) {
+                for (id, used) in [(old, before.reserved), (new, Amount::new(4, 4))] {
+                    let balance = successor.account(id).await.unwrap();
+                    assert_eq!(balance.reserved, Amount::default());
+                    assert_eq!(balance.used, used);
+                    assert_eq!(balance.unknown, 0);
+                }
+            }
+            vec![OutcomeException {
+                unknown_usage: false,
+                unsettled: false,
+                ..ambiguity()
+            }]
+        }
         RecoveryCase::Lookup => {
             assert_eq!(after.reserved, Amount::default());
             vec![]
@@ -352,9 +551,20 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
             ]
         }
         RecoveryCase::Replace
+        | RecoveryCase::ReplaceWithSharedBudgetSwitch
         | RecoveryCase::DelayedTakeover
         | RecoveryCase::UnqueryableReceipt => {
             assert_eq!(after.reserved, before.reserved);
+            if let (Some(old), Some(new)) = (&old_shared, &new_shared) {
+                let original = successor.account(old).await.unwrap();
+                let replacement = successor.account(new).await.unwrap();
+                assert_eq!(original.reserved, before.reserved);
+                assert_eq!(original.used, Amount::default());
+                assert_eq!(original.unknown, 1);
+                assert_eq!(replacement.reserved, Amount::default());
+                assert_eq!(replacement.used, Amount::new(4, 4));
+                assert_eq!(replacement.unknown, 0);
+            }
             let captured = result.completion.clone().expect("output committed");
             let output = result.output.clone();
             model.late_result.store(true, Ordering::SeqCst);
@@ -367,6 +577,14 @@ pub async fn recover_model_outcome<S: ControlStore + 'static>(
             let reconciled = successor.account(&account).await.unwrap();
             assert_eq!(reconciled.reserved, Amount::default());
             assert_eq!(reconciled.used, Amount::new(20, 20));
+            if let (Some(old), Some(new)) = (&old_shared, &new_shared) {
+                for id in [old, new] {
+                    let balance = successor.account(id).await.unwrap();
+                    assert_eq!(balance.reserved, Amount::default());
+                    assert_eq!(balance.used, Amount::new(4, 4));
+                    assert_eq!(balance.unknown, 0);
+                }
+            }
             vec![]
         }
         _ => {
@@ -485,7 +703,10 @@ pub async fn model_http_rejection<S: ControlStore + 'static>(store: Arc<S>) {
             },
             tools: Vec::<BusinessTool>::new(),
             clock: clock.clone(),
-            policy: RecoveryPolicy(false),
+            policy: RecoveryPolicy {
+                allow_retry: false,
+                shared_account: None,
+            },
             validator: Arc::new(DecisionValidator::default()),
             finalizer: Arc::new(DecisionFinalizer),
         };
@@ -546,4 +767,224 @@ pub async fn model_http_rejection<S: ControlStore + 'static>(store: Arc<S>) {
             "{name}"
         );
     }
+}
+
+/// Exercise reservation accounting independently of model request preparation.
+pub async fn superseded_reservation_accounting(
+    store: &impl ControlStore,
+    fail_next: impl FnOnce(),
+) {
+    let policy = AccountPolicy {
+        continue_with_unknown: true,
+        settle_superseded_model_at_reservation: true,
+        ..AccountPolicy::default()
+    };
+    let parent = store
+        .create_account_with_policy("t", Amount::new(10_000, 10_000), None, policy.clone())
+        .await
+        .unwrap();
+    let account = store
+        .create_account_with_policy(
+            "t",
+            Amount::new(10_000, 10_000),
+            Some(parent.clone()),
+            policy,
+        )
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new(
+            "t",
+            "superseded-reservation",
+            account.clone(),
+            "",
+        ))
+        .await
+        .unwrap();
+    let old_claim = store.claim(&run, "original", 1, 4).await.unwrap();
+    let model = models::resolve_binding(
+        "openrouter/meta-llama/llama-3.1-8b-instruct",
+        models::OperationKind::Completion,
+        Some("deepinfra-byok"),
+    )
+    .unwrap();
+    let pricing = model.pricing();
+    let reserve = pricing.estimate(1000, 100).unwrap();
+    let mut request = DispatchRequest::new(
+        "generation",
+        OperationKind::Model,
+        model.id(),
+        json!({}),
+        reserve,
+    );
+    request.quantities.insert("requests".into(), 3);
+    request.pricing = Some(Box::new(pricing.clone()));
+    let original = store.begin(&old_claim, request.clone(), 2).await.unwrap();
+    store.mark_sent(&old_claim, &original.id, 3).await.unwrap();
+    let ambiguity = ExternalResult::ambiguous(
+        AmbiguityEvidence::DispatchRecorded,
+        AmbiguityReason::RecoveryUnconfirmed,
+    );
+    store
+        .record(&old_claim, &original.id, ambiguity.clone(), 4)
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "replacement", 5, 1000).await.unwrap();
+    request.attempt = 2;
+    request.outcome_retry = true;
+    let replacement = store.begin(&claim, request.clone(), 5).await.unwrap();
+    store.mark_sent(&claim, &replacement.id, 6).await.unwrap();
+    let mut usage = Usage {
+        model: model.wire_model().into(),
+        input: Some(1000),
+        output: Some(100),
+        quantities: [("requests".into(), 1)].into(),
+        ..Usage::default()
+    };
+    pricing
+        .record_openrouter_charge(
+            &mut usage,
+            "DeepInfra",
+            &json!({
+                "is_byok": true, "cost": 0.0000006,
+                "cost_details": {"upstream_inference_cost": 0.000024}
+            }),
+        )
+        .unwrap();
+    pricing.record_cost(&mut usage);
+    usage.provider_allowance = Some(Box::new(models::ProviderAllowanceEvidence {
+        provider: "openrouter".into(),
+        account: "provider-account".into(),
+        receipt: "replacement".into(),
+        period_start_ms: 0,
+        period_end_ms: 30 * 86_400_000,
+        charged_at_ms: 6,
+        initial_pico_usd: 12_000_000,
+    }));
+    let billed = usage.amount().unwrap();
+    let applied = ExternalResult::Applied {
+        output: json!({}),
+        usage,
+        external_id: Some("replacement".into()),
+        physical_evidence: None,
+    };
+    fail_next();
+    assert!(
+        store
+            .record(&claim, &replacement.id, applied.clone(), 7)
+            .await
+            .is_err()
+    );
+    let after_failure = store.list_operations(&run).await.unwrap();
+    assert!(after_failure.iter().all(|attempt| !attempt.settled));
+    for id in [&account, &parent] {
+        let balance = store.account(id).await.unwrap();
+        assert_eq!(balance.unknown, 1);
+        assert_eq!(balance.reserved, reserve.checked_add(reserve).unwrap());
+        assert_eq!(balance.used, Amount::default());
+    }
+    for _ in 0..2 {
+        store
+            .record(&claim, &replacement.id, applied.clone(), 7)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .record(&old_claim, &original.id, applied.clone(), 8)
+            .await,
+        Err(Error::OwnershipLost)
+    );
+    assert_eq!(
+        store.record(&claim, &original.id, applied, 8).await,
+        Err(Error::Conflict)
+    );
+    let operations = store.list_operations(&run).await.unwrap();
+    let saved = operations.iter().find(|op| op.id == original.id).unwrap();
+    assert!(saved.transcript_purge_ready());
+    assert_eq!(saved.state, OperationState::Unknown);
+    assert_eq!(saved.result, Some(ambiguity));
+    assert_eq!(
+        store.get(&run).await.unwrap().settlement,
+        Progress::Confirmed
+    );
+    for id in [account, parent] {
+        let balance = store.account(&id).await.unwrap();
+        assert_eq!(balance.used, reserve.checked_add(billed).unwrap());
+        assert_eq!(balance.reserved, Amount::default());
+        assert_eq!(balance.unknown, 0);
+        assert_eq!(balance.quantity_used["requests"], 4);
+        assert_eq!(balance.quantity_reserved["requests"], 0);
+    }
+    runtrell::test_outcomes::expect_operations(
+        &run,
+        [OutcomeException {
+            unknown_usage: false,
+            unsettled: false,
+            ..OutcomeException::unresolved(
+                "generation",
+                OperationKind::Model,
+                AmbiguityReason::RecoveryUnconfirmed,
+            )
+        }],
+    );
+}
+
+pub async fn tool_does_not_allow_outcome_replacement(store: &impl ControlStore) {
+    let account = store
+        .create_account_with_policy(
+            "t",
+            Amount::new(10, 10),
+            None,
+            AccountPolicy {
+                continue_with_unknown: true,
+                settle_superseded_model_at_reservation: true,
+                ..AccountPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "tool-outcome-retry", account.clone(), ""))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "worker", 1, 1000).await.unwrap();
+    let mut request = DispatchRequest::new(
+        "tool",
+        OperationKind::Tool,
+        "read",
+        json!({}),
+        Amount::new(1, 1),
+    );
+    let original = store.begin(&claim, request.clone(), 2).await.unwrap();
+    store.mark_sent(&claim, &original.id, 3).await.unwrap();
+    store
+        .record(
+            &claim,
+            &original.id,
+            ExternalResult::ambiguous(
+                AmbiguityEvidence::DispatchRecorded,
+                AmbiguityReason::RecoveryUnconfirmed,
+            ),
+            4,
+        )
+        .await
+        .unwrap();
+    request.attempt = 2;
+    request.outcome_retry = true;
+    assert_eq!(
+        store.begin(&claim, request, 5).await.unwrap_err(),
+        Error::Conflict
+    );
+    let balance = store.account(&account).await.unwrap();
+    assert_eq!(balance.unknown, 1);
+    assert_eq!(balance.reserved, Amount::new(1, 1));
+    runtrell::test_outcomes::expect_operations(
+        &run,
+        [OutcomeException::unresolved(
+            "tool",
+            OperationKind::Tool,
+            AmbiguityReason::RecoveryUnconfirmed,
+        )],
+    );
 }

@@ -9,7 +9,7 @@ payloads require reinitialization. Preserve originals in the host file service
 and link their immutable versions when rebuilding the workspace. Workspace payload
 schema remains 4 in 0.13.0-rc.17.
 
-Initialize PostgreSQL control and queue schema 11 in an empty schema with
+Initialize PostgreSQL control and queue schema 12 in an empty schema with
 `PgStore::initialize` or `runtrell_service::Store::initialize` before serving
 traffic. Schema 10 is rejected. Schema 11 persists when a terminal run can
 next be acquired for settlement. Custom recovery loops pass their current

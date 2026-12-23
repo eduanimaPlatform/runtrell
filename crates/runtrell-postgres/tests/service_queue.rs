@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use runtrell::*;
 use runtrell_postgres::PgStore;
+use runtrell_testkit::SendBody;
 
 #[tokio::test]
 async fn atomic_claim_rollback_and_generation_handoff() {
@@ -568,7 +569,14 @@ async fn cancellation_racing_dispatch_preserves_the_operation_for_settlement() {
             Amount::new(2, 2)
         }
         Err(Error::Closed) => {
-            store.abort_unsent(&claim, &operation.id, 4).await.unwrap();
+            let saved = store
+                .operation(run, &operation.request.key)
+                .await
+                .unwrap()
+                .unwrap();
+            if !saved.settled {
+                store.abort_unsent(&claim, &operation.id, 4).await.unwrap();
+            }
             Amount::new(0, 0)
         }
         Err(error) => panic!("unexpected dispatch outcome: {error}"),
@@ -614,7 +622,7 @@ async fn cancellation_before_model_dispatch_allows_abort() {
 }
 
 #[tokio::test]
-async fn cancellation_before_tool_dispatch_requires_recorded_preflight_failure() {
+async fn cancellation_before_tool_dispatch_allows_abort() {
     let (store, account, claim, operation) =
         cancellation_dispatch_fixture(OperationKind::Tool).await;
     store.cancel(&claim.run, "requested").await.unwrap();
@@ -622,26 +630,12 @@ async fn cancellation_before_tool_dispatch_requires_recorded_preflight_failure()
         store.mark_sent(&claim, &operation.id, 3).await,
         Err(Error::Closed)
     );
-    assert_eq!(
-        store
-            .abort_unsent(&claim, &operation.id, 4)
-            .await
-            .unwrap_err(),
-        Error::Conflict
-    );
-
-    let failure = ExternalResult::Failed {
-        physical_evidence: None,
-        code: "PREFLIGHT_REJECTED".into(),
-        usage: Usage::non_billable(NonBillableReason::RejectedBeforeExecution),
-        retry_after: None,
-        repair_hint: None,
-        provider_diagnostic: None,
+    let result = store.abort_unsent(&claim, &operation.id, 4).await.unwrap();
+    let ExternalResult::Failed { code, usage, .. } = result else {
+        panic!("expected a cancellation failure, got {result:?}");
     };
-    store
-        .record(&claim, &operation.id, failure, 4)
-        .await
-        .unwrap();
+    assert_eq!(code, "CANCELLED_BEFORE_SEND");
+    assert_eq!(usage.amount().unwrap(), Amount::default());
     assert_dispatch_settled(&store, &account, Amount::new(0, 0)).await;
 }
 
@@ -1319,6 +1313,74 @@ async fn worker_retries_transient_claim_and_renewal_until_confirmed_expiry() {
 }
 
 #[tokio::test]
+async fn worker_releases_unsent_reservation_when_its_lease_expires() {
+    for recorded in [false, true] {
+        let (control, _pool, store) = worker_storage_fixture().await;
+        let clock = TestClock::default();
+        clock.set(1);
+        let (worker, stop, mut claims) = worker_with_pending_handler(control, clock.clone());
+        let (claim, dropped) = tokio::time::timeout(Duration::from_secs(3), claims.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let account = store.get(&claim.run).await.unwrap().spec.account;
+        let request = DispatchRequest::new(
+            "waiting",
+            OperationKind::Model,
+            "model",
+            serde_json::json!({}),
+            Amount::new(100, 100),
+        );
+        let op = store.begin(&claim, request.clone(), 1).await.unwrap();
+        if recorded {
+            store
+                .mark_pending_send(&claim, &op.id, None, 1, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store.account(&account).await.unwrap().reserved,
+            request.reserve
+        );
+
+        stop.send(true).unwrap();
+        clock.set(claim.lease_until);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), dropped)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let op = store
+            .operation(&claim.run, "waiting")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(op.settled);
+        assert_eq!(op.send_count, u32::from(recorded));
+        assert_eq!(
+            store.account(&account).await.unwrap().reserved,
+            Amount::default()
+        );
+        let next = store
+            .start(RunSpec::new("t", "after-worker-expiry", account, "input"))
+            .await
+            .unwrap();
+        let next = store
+            .claim(&next, "second", clock.now(), 1000)
+            .await
+            .unwrap();
+        store.begin(&next, request, clock.now()).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn worker_stops_on_permanent_claim_and_renewal_errors() {
     for close_after_claim in [false, true] {
         let (control, pool, _store) = worker_storage_fixture().await;
@@ -1532,7 +1594,7 @@ async fn capacity_worker_fixture(
     if count == 1 {
         store
             .acquire(SlotRequest {
-                key: "notification-blocker".into(),
+                key: "blocker".into(),
                 tenant: "other".into(),
                 run: "other-run".into(),
                 kind: OperationKind::Tool,
@@ -1635,23 +1697,19 @@ async fn verify_capacity_wake(notify: bool) {
         1
     );
     if notify {
-        fixture
-            .store
-            .release_slot("notification-blocker")
-            .await
-            .unwrap();
+        fixture.store.release_slot("blocker").await.unwrap();
     } else {
         // Simulate a committed release whose wake notification was lost.
         let mut tx = fixture.pool.begin().await.unwrap();
         sqlx::query(&format!(
-            "DELETE FROM {}.slots WHERE key='notification-blocker'",
+            "DELETE FROM {}.slots WHERE key='blocker'",
             fixture.schema,
         ))
         .execute(&mut *tx)
         .await
         .unwrap();
         sqlx::query(&format!(
-            "UPDATE {}.capacity_slots SET holder=NULL WHERE holder='slot:notification-blocker'",
+            "UPDATE {}.capacity_slots SET holder=NULL WHERE holder='slot:blocker'",
             fixture.schema,
         ))
         .execute(&mut *tx)
@@ -1853,3 +1911,83 @@ async fn parked_run_retries_after_quota_is_raised() {
 #[cfg(target_os = "linux")]
 #[path = "service_queue/benchmark.rs"]
 mod benchmark;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_handler_poll_prevents_lease_renewal() {
+    struct BlockingHandler {
+        started: mpsc::UnboundedSender<Claim>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl RunHandler for BlockingHandler {
+        async fn advance(
+            &self,
+            claim: Claim,
+            _: WorkerResources,
+            _: watch::Receiver<bool>,
+        ) -> Result<WorkerYield> {
+            self.started.send(claim).unwrap();
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            std::future::pending().await
+        }
+    }
+
+    let (control, control_pool, observer) = worker_storage_fixture().await;
+    let clock = TestClock::default();
+    clock.set(1);
+    let (started, mut claims) = mpsc::unbounded_channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (stop, shutdown) = watch::channel(false);
+    let worker_clock = Arc::new(clock.clone());
+    let worker = tokio::spawn(async move {
+        run_worker(
+            control,
+            "blocked",
+            WorkerLimits {
+                runs: NonZeroUsize::MIN,
+                memory_stages: NonZeroUsize::MIN,
+                memory_budget_bytes: NonZeroUsize::MIN,
+                poll: Duration::from_millis(20),
+                lease_ms: 300,
+                drain: Duration::from_secs(1),
+            },
+            worker_clock,
+            Arc::new(BlockingHandler {
+                started,
+                release: std::sync::Mutex::new(blocked),
+            }),
+            &Notify::new(),
+            shutdown,
+        )
+        .await
+    });
+    let claim = tokio::time::timeout(Duration::from_secs(2), claims.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    clock.set(150);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(control_pool.num_idle(), 1);
+    assert_eq!(
+        observer.get(&claim.run).await.unwrap().owner,
+        Some(claim.clone())
+    );
+    clock.set(claim.lease_until);
+    let replacement = observer
+        .claim_next("replacement", clock.now(), 300)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(replacement.generation > claim.generation);
+    stop.send(true).unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

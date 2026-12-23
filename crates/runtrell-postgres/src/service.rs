@@ -354,7 +354,7 @@ impl PgStore {
         now: u64,
     ) -> Result<()> {
         let mut tx = self.execution_write().await?;
-        let (revision, capacity_wait) = self.write_scoped(&mut tx, Scope::Run(&claim.run, Mode::Claim), |s| {
+        let transition = self.write_scoped(&mut tx, Scope::Run(&claim.run, Mode::Claim), |s| {
             fence(s, claim, now, false)?;
             let run = get_mut(s, &claim.run)?;
             run.owner = None;
@@ -368,11 +368,23 @@ impl PgStore {
             }
             run.revision += 1;
             let revision = run.revision;
+            crate::engine::settle_run_before_body(s, &claim.run, now)?;
             s.slots
                 .remove(&format!("active:{}:{}", claim.run.tenant, claim.run.id));
             Ok((revision, capacity_wait))
         })
-        .await?;
+        .await;
+        let (revision, capacity_wait) = match transition {
+            Ok(transition) => transition,
+            Err(Error::OwnershipLost) => {
+                tx.rollback()
+                    .await
+                    .map_err(|e| storage("service handoff", e))?;
+                self.settle_expired(&claim.run, now).await?;
+                return Err(Error::OwnershipLost);
+            }
+            Err(error) => return Err(error),
+        };
         let updated = sqlx::query(&format!(
             "UPDATE {}.service_runs
              SET ready_at=CASE WHEN $5 AND capacity_scopes IS NOT NULL

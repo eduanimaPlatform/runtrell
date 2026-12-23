@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Durable preparation and adapter-reported physical-send evidence contracts.
+use crate::SendBody;
 use runtrell::test_outcomes::{ExpectedOutcome, OutcomeException, expect, expect_operations};
 use runtrell::*;
 use serde_json::{Value, json};
@@ -188,6 +189,14 @@ pub async fn failed_unknown_retry_and_owner_recovery<S: ControlStore>(
         .await
         .unwrap();
     let claim = first.claim(&run, "worker", 0, 100_000).await.unwrap();
+    let old_shared = first
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let new_shared = first
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
     let price = Price {
         model: "fake".into(),
         input: 1_000_000,
@@ -206,6 +215,7 @@ pub async fn failed_unknown_retry_and_owner_recovery<S: ControlStore>(
         Amount::new(10, 10),
     );
     request.price = Some(price.clone());
+    request.shared_budget_accounts = vec![old_shared.clone()];
     let first_op = first.begin(&claim, request.clone(), 0).await.unwrap();
     first.mark_sent(&claim, &first_op.id, 0).await.unwrap();
     let mut unknown = Usage::measured(3, 1, 0);
@@ -240,13 +250,23 @@ pub async fn failed_unknown_retry_and_owner_recovery<S: ControlStore>(
         Err(Error::UsageUnknown)
     );
     request.attempt = 2;
+    request.shared_budget_accounts = vec![new_shared.clone()];
     let second_op = reopened.begin(&claim, request, 6_000).await.unwrap();
+    reopened
+        .mark_sent(&claim, &second_op.id, 6_000)
+        .await
+        .unwrap();
     assert_eq!(second_op.request.attempt, 2);
     assert_eq!(
         reopened.account(&parent).await.unwrap().reserved,
         Amount::new(20, 20)
     );
     assert_eq!(reopened.account(&parent).await.unwrap().unknown, 1);
+    for (id, unknown) in [(&old_shared, 1), (&new_shared, 0)] {
+        let balance = reopened.account(id).await.unwrap();
+        assert_eq!(balance.reserved, Amount::new(10, 10));
+        assert_eq!(balance.unknown, unknown);
+    }
     let saved = reopened
         .list_operations(&run)
         .await
@@ -278,6 +298,13 @@ pub async fn failed_unknown_retry_and_owner_recovery<S: ControlStore>(
         Amount::new(10, 10)
     );
     assert_eq!(reopened.account(&parent).await.unwrap().unknown, 0);
+    let old = reopened.account(&old_shared).await.unwrap();
+    assert_eq!(old.unknown, 0);
+    assert_eq!(old.reserved, Amount::default());
+    assert_eq!(old.used, Amount::new(4, 4));
+    let new = reopened.account(&new_shared).await.unwrap();
+    assert_eq!(new.reserved, Amount::new(10, 10));
+    assert_eq!(new.used, Amount::default());
     let saved = reopened
         .list_operations(&run)
         .await
@@ -291,7 +318,7 @@ pub async fn failed_unknown_retry_and_owner_recovery<S: ControlStore>(
         &run,
         ExpectedOutcome {
             exceptions: vec![
-                OutcomeException::unsettled("model", OperationKind::Model, OperationState::Intent)
+                OutcomeException::unsettled("model", OperationKind::Model, OperationState::Sent)
                     .at_attempt(2),
             ],
             operator_wait: true,

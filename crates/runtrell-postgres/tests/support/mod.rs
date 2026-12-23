@@ -228,8 +228,32 @@ impl OperationStore for TestPg {
     async fn abort_unsent(&self, claim: &Claim, id: &str, now: u64) -> Result<ExternalResult> {
         self.0.abort_unsent(claim, id, now).await
     }
-    async fn begin(&self, claim: &Claim, request: DispatchRequest, now: u64) -> Result<Operation> {
-        self.0.begin(claim, request, now).await
+    async fn abort_unsent_at_limit(
+        &self,
+        claim: &Claim,
+        id: &str,
+        now: u64,
+        reason: CloseReason,
+    ) -> Result<ExternalResult> {
+        self.0.abort_unsent_at_limit(claim, id, now, reason).await
+    }
+
+    async fn begin_with(
+        &self,
+        claim: &Claim,
+        request: DispatchRequest,
+        options: ReservationOptions<'_>,
+    ) -> Result<Operation> {
+        self.0.begin_with(claim, request, options).await
+    }
+    async fn save_model_recovery_proof(
+        &self,
+        c: &Claim,
+        id: &str,
+        proof: RecoveryProof,
+        now: u64,
+    ) -> Result<Operation> {
+        self.0.save_model_recovery_proof(c, id, proof, now).await
     }
     async fn list_operations(&self, run: &RunHandle) -> Result<Vec<Operation>> {
         self.0.list_operations(run).await
@@ -237,8 +261,26 @@ impl OperationStore for TestPg {
     async fn operation(&self, run: &RunHandle, key: &str) -> Result<Option<Operation>> {
         self.0.operation(run, key).await
     }
-    async fn mark_sent(&self, claim: &Claim, id: &str, now: u64) -> Result<()> {
-        self.0.mark_sent(claim, id, now).await
+    async fn mark_pending_send(
+        &self,
+        c: &Claim,
+        id: &str,
+        approval: Option<&str>,
+        now: u64,
+        limit: Option<(u64, String)>,
+    ) -> Result<()> {
+        self.0.mark_pending_send(c, id, approval, now, limit).await
+    }
+    async fn begin_body(
+        &self,
+        c: &Claim,
+        id: &str,
+        now: &(dyn Fn() -> Result<u64> + Sync),
+    ) -> Result<()> {
+        self.0.begin_body(c, id, now).await
+    }
+    async fn settle_expired(&self, run: &RunHandle, now: u64) -> Result<()> {
+        self.0.settle_expired(run, now).await
     }
     async fn record(
         &self,

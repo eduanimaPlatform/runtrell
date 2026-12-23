@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use runtrell::data::{ExternalBody, content_digest};
+use runtrell_testkit::SendBody;
 use serde_json::{Value, json};
 
 #[tokio::test]

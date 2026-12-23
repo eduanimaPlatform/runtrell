@@ -50,7 +50,6 @@ struct RestartModel {
     lookups: AtomicU64,
     store: Arc<MemoryStore>,
     clock: TestClock,
-    successor: Mutex<Option<Claim>>,
 }
 impl ModelPort for RestartModel {
     fn limits(&self) -> ModelLimits {
@@ -113,12 +112,10 @@ impl ModelPort for RestartModel {
             "transport" => Err(Error::UsageUnknown),
             "in_progress" => Ok(Lookup::Pending),
             "handoff" if n == 0 => {
-                self.clock.set(202);
-                let next = self
-                    .store
+                self.store
                     .claim(&ctx.claim.run, "successor", 202, 100)
                     .await?;
-                *self.successor.lock().unwrap() = Some(next);
+                self.clock.set(202);
                 Ok(Lookup::NotFound {
                     scope: "caller".into(),
                 })
@@ -151,7 +148,6 @@ async fn restart_case(case: &'static str) {
             lookups: AtomicU64::new(0),
             store: store.clone(),
             clock: clock.clone(),
-            successor: Mutex::new(None),
         },
         tools: Vec::<BusinessTool>::new(),
         policy: FakePolicy::default(),
@@ -177,7 +173,9 @@ async fn restart_case(case: &'static str) {
     let result = if case == "handoff" {
         assert_eq!(rt.drive(&next).await, Err(Error::OwnershipLost));
         assert_eq!(rt.model.sends.load(Ordering::SeqCst), 0);
-        let successor = rt.model.successor.lock().unwrap().clone().unwrap();
+        let successor = store.get(&h).await.unwrap().owner.unwrap();
+        assert_eq!(successor.worker, "successor");
+        clock.set(202);
         rt.drive(&successor).await.unwrap()
     } else {
         rt.drive(&next).await.unwrap()

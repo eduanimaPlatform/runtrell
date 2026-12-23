@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Shared contract fixture from runtrell-2a testkit (2d31acf).
+use runtrell_testkit::SendBody;
 use runtrell::test_outcomes::{OutcomeException, expect_operations};
 use super::{MemoryStore, block_on, runtime};
 use runtrell::*;
@@ -232,6 +233,7 @@ fn stale_result_and_checkpoint_are_fenced_after_lease_renew_and_handoff() {
     block_on(async {
         let (s, c, _) = setup().await;
         let op = s.begin(&c, request(), 0).await.unwrap();
+        s.mark_sent(&c, &op.id, 0).await.unwrap();
         let RenewOutcome::Renewed(renewed) = s.renew(&c, 90, 100).await.unwrap() else {
             panic!("the active claim must renew");
         };
@@ -448,14 +450,14 @@ fn replay_proof_cannot_survive_worker_handoff_without_new_lookup() {
         let next = s.claim(&c.run, "successor", 101, 100).await.unwrap();
         assert_eq!(
             s.mark_sent(&next, &op.id, 101).await,
-            Err(Error::OwnershipLost)
+            Err(Error::Conflict)
         );
         assert_eq!(
             s.proven_unsent(&next, &op.id, "scope", 101).await,
             Err(Error::UsageUnknown)
         );
-        assert_eq!(s.account(&a).await.unwrap().reserved, Amount::new(10, 10));
-        expect_operations(&c.run, [OutcomeException::unsettled("effect", OperationKind::Tool, OperationState::Intent)]);
+        // The claim closed the unsent attempt at the end of its proof window.
+        assert_eq!(s.account(&a).await.unwrap().reserved, Amount::default());
     });
 }
 #[test]

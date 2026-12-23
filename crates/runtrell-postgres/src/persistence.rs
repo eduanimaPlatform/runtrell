@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Scoped relational persistence for the synchronous contract transitions.
 use crate::*;
-use engine::{ancestors, key, session_key};
+use engine::{key, session_key};
 use execution::WRITE_SETTINGS;
 
 pub(crate) const SETTLEMENT_DUE: &str =
@@ -32,6 +32,7 @@ pub(crate) enum Scope<'a> {
     Slot(&'a str, Option<&'a RunHandle>),
     Queue(&'a QueueEntry),
     Attempt(&'a RunHandle, &'a str, bool),
+    Settle(&'a RunHandle, &'a str),
     Begin(&'a RunHandle, &'a DispatchRequest),
     Logical(&'a RunHandle, &'a str),
     Owner(&'a RunHandle, &'a str),
@@ -43,6 +44,11 @@ enum Selection<'a> {
     Outstanding(&'a str),
     Logical(&'a str),
     Extension(&'a str, &'a str),
+}
+
+pub(crate) struct ReservationFence {
+    pub lease_until: u64,
+    pub deadline: Option<u64>,
 }
 
 impl PgStore {
@@ -69,6 +75,75 @@ impl PgStore {
         self.tx_record(scope, |state| f(state).map(|value| (value, None)))
             .await
     }
+    #[inline(never)]
+    pub(crate) fn reserve_operation<'a>(
+        &'a self,
+        claim: &'a Claim,
+        request: &'a DispatchRequest,
+        options: &'a ReservationOptions<'a>,
+        stage: impl FnOnce(&mut Ledger) -> Result<(Operation, Option<ReservationFence>)> + Send + 'a,
+    ) -> impl Future<Output = Result<Operation>> + Send + 'a {
+        Box::pin(async move {
+            let mut tx = self.execution_write().await?;
+            let result = async {
+                let (mut op, bounds) = self
+                    .write_reservation(&mut tx, Scope::Begin(&claim.run, request), stage)
+                    .await?;
+                if let Some(fence) = bounds {
+                    // Saving also acquires slot permits. Sample again with those
+                    // locks held, so time spent waiting for capacity counts.
+                    let now = options.now();
+                    options.validate_time(now)?;
+                    if now >= fence.lease_until {
+                        return Err(Error::OwnershipLost);
+                    }
+                    if fence.deadline.is_some_and(|at| now >= at) {
+                        return Err(Error::Deadline);
+                    }
+                    if now != op.created_at {
+                        sqlx::query(&format!(
+                            "UPDATE {}.attempts SET created_at=$2::text::numeric WHERE id=$1",
+                            self.schema
+                        ))
+                        .bind(&op.id)
+                        .bind(now.to_string())
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| storage("PgStore::reserve_operation", e))?;
+                        op.created_at = now;
+                    }
+                }
+                Ok(op)
+            }
+            .await;
+            match result {
+                Ok(op) => {
+                    self.commit(tx).await?;
+                    Ok(op)
+                }
+                Err(error) => {
+                    tx.rollback()
+                        .await
+                        .map_err(|e| storage("PgStore::reserve_operation", e))?;
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    // Construct the large debug-build future outside the caller's poll frame.
+    #[inline(never)]
+    fn write_reservation<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        scope: Scope<'a>,
+        stage: impl FnOnce(&mut Ledger) -> Result<(Operation, Option<ReservationFence>)> + 'a,
+    ) -> impl Future<Output = Result<(Operation, Option<ReservationFence>)>> + 'a {
+        Box::pin(self.write_scoped_with_allowance(conn, scope, |state| {
+            stage(state).map(|value| (value, None))
+        }))
+    }
+
     pub(crate) async fn tx_record<R>(
         &self,
         scope: Scope<'_>,
@@ -188,8 +263,13 @@ impl PgStore {
         args: &[&str],
         lock: bool,
     ) -> Result<Vec<Value>> {
+        let projection = if table == "attempts" {
+            self.attempt_projection("t")
+        } else {
+            "to_jsonb(t)".to_owned()
+        };
         let sql = format!(
-            "SELECT to_jsonb(t) FROM {}.{table} t WHERE {filter}{}",
+            "SELECT {projection} FROM {}.{table} t WHERE {filter}{}",
             self.schema,
             if lock { " FOR UPDATE" } else { "" }
         );
@@ -200,6 +280,14 @@ impl PgStore {
         q.fetch_all(conn)
             .await
             .map_err(|e| storage("PgStore::rows", e))
+    }
+    pub(crate) fn attempt_projection(&self, alias: &str) -> String {
+        format!(
+            "to_jsonb({alias}) || jsonb_build_object('budget_accounts',
+                ARRAY(SELECT p.account_id FROM {}.attempt_accounts p
+                      WHERE p.attempt_id={alias}.id ORDER BY p.account_id COLLATE \"C\"))",
+            self.schema,
+        )
     }
     async fn session(
         &self,
@@ -237,19 +325,25 @@ impl PgStore {
         &self,
         conn: &mut PgConnection,
         s: &mut Ledger,
-        id: &str,
+        roots: &[&str],
+        stored_ids: &[&str],
         write: bool,
     ) -> Result<()> {
         // Topology is immutable. Discover IDs first, then lock *all* accounts in ID order.
-        let ids: Vec<String> = sqlx::query_scalar(&format!("WITH RECURSIVE chain AS (SELECT id,parent FROM {}.budget_accounts WHERE id=$1 UNION SELECT a.id,a.parent FROM {}.budget_accounts a JOIN chain c ON a.id=c.parent) SELECT id FROM chain",self.schema,self.schema))
-            .bind(id).fetch_all(&mut *conn).await.map_err(|e| storage("PgStore::accounts", e))?;
         let sql = format!(
-            "SELECT to_jsonb(a) FROM {}.budget_accounts a WHERE id=ANY($1) ORDER BY id{}",
-            self.schema,
-            if write { " FOR UPDATE" } else { "" }
+            "WITH RECURSIVE chain AS (
+                SELECT id,parent FROM {schema}.budget_accounts WHERE id=ANY($1)
+                UNION SELECT a.id,a.parent FROM {schema}.budget_accounts a JOIN chain c ON a.id=c.parent
+            )
+            SELECT to_jsonb(a) FROM {schema}.budget_accounts a
+            WHERE a.id IN (SELECT id FROM chain) OR a.id=ANY($2)
+            ORDER BY a.id{}",
+            if write { " FOR UPDATE OF a" } else { "" },
+            schema = self.schema,
         );
         for v in sqlx::query_scalar::<_, Value>(&sql)
-            .bind(ids)
+            .bind(roots)
+            .bind(stored_ids)
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| storage("PgStore::accounts", e))?
@@ -374,7 +468,7 @@ impl PgStore {
         scope: Scope<'_>,
         write: bool,
     ) -> Result<Ledger> {
-        if let Scope::Owner(run, command_key) = &scope {
+        if let Scope::Owner(run, command_key) = scope {
             // Keep this owner-only future out of ordinary driver/store stack frames.
             return Box::pin(self.load_owner(conn, run, command_key, write)).await;
         }
@@ -383,6 +477,7 @@ impl PgStore {
             return Box::pin(self.load_child(conn, h, operation_key, spec, write)).await;
         }
         let mut s = Ledger::default();
+        let budget_scope = scope;
         let (scope, selection, selected_slot) = match scope {
             Scope::Attempt(h, id, budget) => (
                 Scope::Run(h, if budget { Mode::Work } else { Mode::Ops }),
@@ -393,6 +488,7 @@ impl PgStore {
                 },
                 Some(id.to_owned()),
             ),
+            Scope::Settle(h, id) => (Scope::Run(h, Mode::Work), Selection::Outstanding(id), None),
             Scope::Begin(h, request) => (
                 Scope::Run(h, Mode::Work),
                 match &request.extension {
@@ -408,6 +504,7 @@ impl PgStore {
         };
         match scope {
             Scope::Attempt(..)
+            | Scope::Settle(..)
             | Scope::Begin(..)
             | Scope::Logical(..)
             | Scope::Child(..)
@@ -416,7 +513,7 @@ impl PgStore {
             }
 
             Scope::LockedAccount(id) => {
-                self.accounts(conn, &mut s, id, write).await?;
+                self.accounts(conn, &mut s, &[id], &[], write).await?;
             }
             Scope::Account(id) => {
                 if let Some(id) = id {
@@ -447,7 +544,8 @@ impl PgStore {
             Scope::ServiceStart(spec) => {
                 self.session(conn, &mut s, &spec.tenant, spec.session.as_deref(), write)
                     .await?;
-                self.accounts(conn, &mut s, &spec.account, false).await?;
+                self.accounts(conn, &mut s, &[&spec.account], &[], false)
+                    .await?;
             }
             Scope::Start(spec) => {
                 // Only duplicate reception of the same identity contends on this lock.
@@ -495,7 +593,8 @@ impl PgStore {
                     }
                 }
                 if new {
-                    self.accounts(conn, &mut s, &spec.account, false).await?;
+                    self.accounts(conn, &mut s, &[&spec.account], &[], false)
+                        .await?;
                 }
             }
             Scope::Run(h, mode) => {
@@ -566,12 +665,6 @@ impl PgStore {
                         s.phase_children_pending =
                             Box::pin(self.phase_children_pending(conn, h)).await?;
                     }
-                    if matches!(
-                        mode,
-                        Mode::Budget | Mode::Work | Mode::Finalize | Mode::Phase
-                    ) {
-                        self.accounts(conn, &mut s, &r.spec.account, write).await?;
-                    }
                 }
                 let handles: Vec<_> = if tree {
                     s.runs.values().map(|r| r.handle.clone()).collect()
@@ -587,10 +680,13 @@ impl PgStore {
                             | Mode::Finalize
                             | Mode::Phase
                             | Mode::Close
+                            | Mode::Claim
                     ) {
                         let mut args = vec![at.tenant.as_str(), at.id.as_str()];
                         let filter = match selection {
-                            Selection::All if matches!(mode, Mode::Tree | Mode::Close) => {
+                            Selection::All
+                                if matches!(mode, Mode::Tree | Mode::Close | Mode::Claim) =>
+                            {
                                 "tenant=$1 AND run_id=$2 AND NOT settled"
                             }
                             Selection::All => "tenant=$1 AND run_id=$2",
@@ -619,12 +715,15 @@ impl PgStore {
                             filter
                         };
                         for v in self.rows(conn, "attempts", filter, &args, false).await? {
-                            let op: Operation = decode(v)?;
+                            let op = decode_operation(v)?;
                             s.operations.insert(op.id.clone(), op);
                         }
                     }
                     if selected_slot.is_some()
-                        || matches!(mode, Mode::Claim | Mode::Work | Mode::Phase)
+                        || matches!(
+                            mode,
+                            Mode::Claim | Mode::Work | Mode::Phase | Mode::Tree | Mode::Close
+                        )
                     {
                         if let Some(k) = &selected_slot {
                             for v in self.rows(conn, "slots", "key=$1", &[k], false).await? {
@@ -654,6 +753,72 @@ impl PgStore {
                         }
                     }
                 }
+                if matches!(
+                    mode,
+                    Mode::Budget
+                        | Mode::Work
+                        | Mode::Finalize
+                        | Mode::Phase
+                        | Mode::Claim
+                        | Mode::Tree
+                        | Mode::Close
+                ) && let Some(run) = s.runs.get(&key(h))
+                {
+                    let account = run.spec.account.clone();
+                    let (mut roots, mut stored) = (vec![], vec![]);
+                    match budget_scope {
+                        Scope::Begin(_, request) => {
+                            if selected_slot.as_ref().is_some_and(|id| {
+                                s.operations
+                                    .get(id)
+                                    .is_none_or(Operation::released_by_worker)
+                            }) {
+                                roots.push(account.as_str());
+                                roots.extend(
+                                    request.shared_budget_accounts.iter().map(String::as_str),
+                                );
+                            }
+                        }
+                        Scope::Attempt(_, id, _) | Scope::Settle(_, id) => {
+                            if let Some(op) = s.operations.get(id).filter(|op| op.run == *h) {
+                                stored.extend(op.budget_accounts.iter().cloned());
+                                if op.request.outcome_retry
+                                    && let Some(previous) = s.operations.values().find(|previous| {
+                                        previous.run == *h
+                                            && !previous.settled
+                                            && previous.request.key == op.request.key
+                                            && previous.request.attempt.checked_add(1)
+                                                == Some(op.request.attempt)
+                                    })
+                                {
+                                    stored.extend(previous.budget_accounts.iter().cloned());
+                                }
+                            }
+                        }
+                        _ if matches!(mode, Mode::Claim | Mode::Tree | Mode::Close) => {
+                            stored.extend(
+                                s.operations
+                                    .values()
+                                    .filter(|op| op.before_body())
+                                    .flat_map(|op| op.budget_accounts.iter().cloned()),
+                            );
+                        }
+                        _ if matches!(mode, Mode::Work) => {
+                            roots.push(account.as_str());
+                            stored.extend(
+                                s.operations
+                                    .values()
+                                    .filter(|op| !op.settled)
+                                    .flat_map(|op| op.budget_accounts.iter().cloned()),
+                            );
+                        }
+                        _ => roots.push(account.as_str()),
+                    }
+                    let ids: Vec<_> = stored.iter().map(String::as_str).collect();
+                    if !roots.is_empty() || !ids.is_empty() {
+                        self.accounts(conn, &mut s, &roots, &ids, write).await?;
+                    }
+                }
             }
             Scope::Slot(k, run) => {
                 // Same-key scheduler calls serialize; unrelated slot identities do not.
@@ -669,7 +834,7 @@ impl PgStore {
                     add_slot(&mut s, v)?;
                 }
                 for v in self.rows(conn, "attempts", "id=$1", &[k], false).await? {
-                    let op: Operation = decode(v)?;
+                    let op = decode_operation(v)?;
                     s.operations.insert(op.id.clone(), op);
                 }
             }
@@ -771,10 +936,21 @@ impl PgStore {
         }
         for (k, o) in &s.operations {
             if before.operations.get(k) != Some(o) {
-                self.put(conn,"attempts","id,run,request,state,result,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry","id",json!(o)).await?;
-                if !before.operations.contains_key(k) {
-                    let run = s.runs.get(&key(&o.run)).ok_or(Error::Storage)?;
-                    for account in ancestors(s, &run.spec.account)? {
+                self.put(conn,"attempts","id,run,request,state,result,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases","id",encode_operation(o)?).await?;
+                let attributed = before.operations.get(k).map(|old| &old.budget_accounts);
+                if attributed != Some(&o.budget_accounts) {
+                    // A re-admitted attempt may be charged to other shared accounts.
+                    if attributed.is_some() {
+                        sqlx::query(&format!(
+                            "DELETE FROM {}.attempt_accounts WHERE attempt_id=$1",
+                            self.schema
+                        ))
+                        .bind(&o.id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| storage("PgStore::save", e))?;
+                    }
+                    for account in &o.budget_accounts {
                         sqlx::query(&format!(
                             "INSERT INTO {}.attempt_accounts(attempt_id,account_id) VALUES($1,$2)",
                             self.schema
@@ -1121,6 +1297,7 @@ impl PgStore {
     pub(crate) fn track_test_outcomes(&self) {
         let options = self.pool.connect_options();
         let schema = self.schema.clone();
+        let projection = self.attempt_projection("a");
         let identity = format!(
             "{:?}",
             (
@@ -1140,7 +1317,7 @@ impl PgStore {
             // API rejects reads after an erasure fence, including settled rows.
             let sql = format!(
                 "SELECT r.handle, r.request_key, r.state,
-                    ARRAY(SELECT to_jsonb(a) FROM {schema}.attempts a
+                    ARRAY(SELECT {projection} FROM {schema}.attempts a
                           WHERE a.tenant=r.tenant AND a.run_id=r.id ORDER BY a.id)
                  FROM {schema}.runs r ORDER BY r.tenant, r.id"
             );
@@ -1154,7 +1331,7 @@ impl PgStore {
                 .map(|(Json(handle), request, Json(state), attempts)| {
                     let operations = attempts
                         .into_iter()
-                        .map(|row| decode::<Operation>(row).expect("decode test operation"));
+                        .map(|row| decode_operation(row).expect("decode test operation"));
                     runtrell::test_outcomes::observe(handle, request, &state, operations)
                 })
                 .collect()

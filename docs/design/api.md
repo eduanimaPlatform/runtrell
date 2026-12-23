@@ -4,11 +4,19 @@
 
 公開Rust型・traitの正本は `crates/runtrell/src/api.rs`。RunSpecはtenant、principal、重複request key、入力/目的、共有account、親、任意sessionと期待context版、根拠版、設定版、任意deadlineを固定する。RunHandleはtenant付きID。ToolContextは信頼済みdriverがclaimと固定descriptorから作る。model/toolが操作IDや権限を選び直さない。
 
-RunStoreはstart/admit_child/get/claim/checkpoint/cancel/terminate/finalize、OperationStoreはbegin/operation/mark_sent/record、BudgetAuthorityはcreate_account/accountを提供する。ControlStoreはこれらと共有slot・queue・警告配信を組み合わせる。beginは現在owner・取消・期限・accountを再検査し、全祖先accountの予約とintentを同じbarrierで保存する。recordは操作結果と精算を同じbarrierで保存する。分離adapterはこの原子性を実装せずにControlStoreを名乗れない。
+`ControlStore` combines Run, operation, budget, and scheduling contracts.
+`OperationStore::begin` checks the owner, cancellation, deadline, and account
+policies, then commits the [budget reservation](budget.md) and intent atomically.
+The driver uses `begin_with` to supply a nonblocking runtime clock, an optional
+selection window, and model quote inputs for Shrink. A host selection is returned
+as `SharedBudgetSelection` and applies to a new attempt. The store samples the
+clock with admission locks held and saves the timestamp with the attempt.
+`record` commits the operation result and any settlement against the saved
+accounts atomically. Store adapters must preserve these transaction boundaries.
 
 `RunStore::admit_child(claim, operation_key, spec, now)` は親のowner/generation/leaseをfenceし、固定spec照合、子Runとqueue、ChildRun slot、親操作への子Run IDの保存を一つの原子操作で確定する。Memoryは一つのlock、PostgreSQLは一つのtransactionを使う。同じ親・操作key・tenantと固定specは同じ子を返し、口座・configを含む入力specの相違はConflict。再呼出しも現在の親claimを必要とする。新規作成は非終端・未取消し・絶対期限・tenant・口座・sessionを追加検査する。フェーズ付きの親では操作keyを現在のフェーズのみに解決し、精算済みの子も開いているフェーズ内でだけ再取得する。フェーズなしの親では既存の同一要求を取消し・期限後も返す。異内容はConflictとする。
 
-`spawn_child` は現在のpolicyを検査してadmit_childを呼ぶ。受付時に親の口座と短い方の期限を継承し、親と操作keyで子の受付identityを分離する。呼出し時のspecのdigestを親操作に固定保存するため、継承で同じ実効値になる変更もConflictとなる。ChildRunは外部Provider操作ではなく、dispatch/mark_sent/lookupによる送信・Unknown・再送を使わない。OperationStore::beginはChildRunをInvalidで拒否し、汎用dispatchへ渡しても外部adapter/lookupを呼ばない。確定した子Run IDを使って待機し、子の終端・停止/cleanup確認・費用精算がそろってから、受付操作のゼロ費用精算でChildRun slotを一回解放する。子の有料attemptは通常どおり予約・精算する。外部ProviderのUnknown契約は変わらない。
+`spawn_child` は現在のpolicyを検査してadmit_childを呼ぶ。受付時に親の口座と短い方の期限を継承し、親と操作keyで子の受付identityを分離する。呼出し時のspecのdigestを親操作に固定保存するため、継承で同じ実効値になる変更もConflictとなる。ChildRunは外部Provider操作ではなく、dispatch/mark_pending_send/lookupによる送信・Unknown・再送を使わない。OperationStore::beginはChildRunをInvalidで拒否し、汎用dispatchへ渡しても外部adapter/lookupを呼ばない。確定した子Run IDを使って待機し、子の終端・停止/cleanup確認・費用精算がそろってから、受付操作のゼロ費用精算でChildRun slotを一回解放する。子の有料attemptは通常どおり予約・精算する。外部ProviderのUnknown契約は変わらない。
 
 `Runtime::join_child(claim, operation_key)` は子の保存済みRunRecord（終端理由・出力・receipt・completionを含む）を返す。受付のAcceptedや親側のAppliedは子の成功を意味しない。Failed/Cancelled/DeadlineReached/OutcomeUnknownを成功へ変換せず、hostが返された状態と出力を採用する。子が非終端、未精算、停止/cleanup未確認ならPendingとし、親を標準Waitingへ保存する。waitは親の実行用Run slotだけを同じtransactionで解放し、ChildRunと有料operationの寿命slotは保持する。driveも未精算ChildRunがある間はモデルを呼ばず同じ待機へ戻る。Workerはqueueから子をclaim/driveし、終端後に親のjoin/driveを再開する。Run/Model/Tool/ChildRun各1・queue1・逐次Workerで進行できる。Waitingをpollするhostは現在claimをrenewするか、失効後に再claimする。
 
@@ -28,7 +36,7 @@ Policyは毎回現在の認可を検査する。SecretProviderは限定context�
 
 For a missing or incomplete model result, see [unknown outcome recovery](execution-boundary.md#recovering-an-unknown-model-outcome).
 
-owner は `OperationStore::settle_recovered` で元の操作を一度だけ冪等に精算する（旧値・価格根拠・新値を `Operation.recovery` に保存、再送0）。精算できない証拠は operator 対応のまま残る。精算（`settle_recovered`）は実行を再開しない: Run は operator hold（`Waiting(OPERATOR_ACTION_WAIT)`、owner 解除）に留まり、旧 claim の worker は次の fence で `OwnershipLost`、`claim` 自体は成功し得る（保守用。hold の状態は変えない）が、新規業務の検査（`check(.., true)`・`begin`・`mark_sent`・`checkpoint`）は `Closed` で拒否され、`drive` は lookup も送信もしない。再開は別の owner 操作 `OperationStore::resume_held` だけ。詳細は [budget](budget.md#price-lines-and-owner-settlement-recovery)、OpenAI Images の usage は [providers](providers.md#openai-images-usage-and-reservation)。
+owner は `OperationStore::settle_recovered` で元の操作を一度だけ冪等に精算する（旧値・価格根拠・新値を `Operation.recovery` に保存、再送0）。精算できない証拠は operator 対応のまま残る。精算（`settle_recovered`）は実行を再開しない: Run は operator hold（`Waiting(OPERATOR_ACTION_WAIT)`、owner 解除）に留まり、旧 claim の worker は次の fence で `OwnershipLost`、`claim` 自体は成功し得る（保守用。hold の状態は変えない）が、新規業務の検査（`check(.., true)`・`begin`・`mark_pending_send`・`checkpoint`）は `Closed` で拒否され、`drive` は lookup も送信もしない。再開は別の owner 操作 `OperationStore::resume_held` だけ。詳細は [budget](budget.md#price-lines-and-owner-settlement-recovery)、OpenAI Images の usage は [providers](providers.md#openai-images-usage-and-reservation)。
 
 ## 時刻と期間の単位
 
@@ -79,11 +87,27 @@ wireはRust traitと別。schema=1、IDは文字列、金額は整数micro-USD�
 
 `schema::compile_schema`/`schema_diagnostics`/`validate_schema`は同一評価器。SchemaValidatorはTargetValidatorとして保存証跡へ接続でき、ValidationChainは構造化出力に使える。未知keywordを検査する前処理は対応範囲の拒否専用で、インスタンスの検証はjsonschemaへ委譲する。Schema構成エラーとインスタンス不合格は区別し、診断はinstance pointer（path）・schema pointer（schema_path）・原因を保持する。
 
-## 予約前の復旧準備と証拠
+## Recovery preparation and evidence
 
-`ModelPort`と外部job型`Tool`は`requires_recovery_preparation`を宣言した場合だけ、`prepare_recovery`で予約前に非同期準備する。既定はno-op。PreparationContextは保存された呼出し主体・Run/claim・安定key・attempt・targetを渡す。proofは不透明bytes（1..65536）、世代識別子（1..256 bytes）、Clockと同単位の絶対期限を持つ。準備失敗・proof欠落・不正/期限切れはintent保存・予約・送信より前に失敗する。SDK固有scopeや認証形式は公開契約に含めない。
+A model or external job adapter opts in through `requires_recovery_preparation`.
+`PreparationContext` carries the principal, claim, stable key, attempt and
+target. A proof contains opaque bytes (1 to 65,536), a generation identifier
+(1 to 256 bytes) and an absolute expiry on the runtime clock.
 
-`DispatchRequest.recovery_proof`は最終要求・intent・全祖先予約と同じbegin境界に固定する。invoke/lookup/cancelのToolContextから元証明を参照できる。既存操作では準備を再実行せず、保存済み要求と証明で照合する。adapterが現在の保存世代・lease・ownerとの一致を検証する。新attemptの証明取得でも元予約snapshotのrecovery_untilを延長しない。準備済み操作のNotFoundはproof.generationと照合し、Toolのdescriptor digestであるscopeとは分ける。初回準備失敗で予約を作らないことと、既存Unknownの予約を保持することは別契約である。RegisteredToolとStoredOutputToolも準備宣言・hookを転送する。
+Model preparation receives the final input. The saved input, invocation and
+recovery lookup use the same request bytes. For fixed quotes, the driver obtains
+the proof before reserving. For a model quote computed under `Shrink`, the
+store first reserves the final quote
+and saves the intent atomically. The driver then prepares the proof outside the
+reservation locks and persists it through `OperationStore::save_model_recovery_proof`
+before recording dispatch or invoking the adapter. A successor can retry
+interrupted preparation using the same saved input and accounts.
+
+Invoke, lookup and cancel can access the saved proof through `ToolContext`.
+Recovery uses the stored proof and generation. A retry's proof cannot extend
+the previous recovery deadline. The proof generation used to evaluate
+`NotFound` is separate from a tool descriptor's scope. Registered and
+stored-output tools forward the preparation hooks and prepare before admission.
 
 Toolの `authorize_input(run, input)` は、schema合格後に新規実行と保存済み結果の再提示の両方で呼ぶ。
 新規呼出しの入力をモデルが修正できる場合は `Error::InvalidToolInput { path, hint }` を返せる。
@@ -493,7 +517,8 @@ pub struct JsonPosition {
 }
 
 pub trait Clock: Send + Sync {
-    /// Current time in Unix milliseconds.
+    /// Current time in Unix milliseconds. This must be nonblocking and must
+    /// not call the store because admission can sample it under store locks.
     fn now(&self) -> u64;
     /// Completes once `now() >= deadline`; `deadline` is absolute Unix milliseconds.
     /// A deadline already in the past completes immediately.
@@ -502,7 +527,8 @@ pub trait Clock: Send + Sync {
 pub trait Policy: Send + Sync {
     fn authorize(&self, run: &RunRecord, target: &str, permission: &str) -> Result<()>;
     /// The worker's shutdown signal. Return a clone of the same signal for
-    /// each dispatch. The runtime will yield unstarted managed sends on stop.
+    /// each dispatch. On stop the runtime releases no further body and closes
+    /// each unsent attempt; the next dispatch admits it again.
     fn dispatch_stop(&self) -> Option<DispatchStop> {
         None
     }
@@ -515,6 +541,27 @@ pub trait Policy: Send + Sync {
         _request: &DispatchRequest,
     ) -> Result<Option<String>> {
         Ok(None)
+    }
+    /// Selects shared budget accounts just before a new dispatch reservation.
+    /// The timestamp is the host Clock's Unix milliseconds. The store checks
+    /// any returned window against the recorded reservation time. The driver
+    /// retries selection if that time falls outside the window. Replays use the
+    /// saved reservation. By default, this returns the accounts on the request
+    /// with no time restriction. For a dynamically quoted model request under
+    /// Shrink, the reserve and output limit are provisional. The store computes
+    /// both from the locked balances of the selected and Run account chains.
+    fn shared_budget_accounts(
+        &self,
+        _run: &RunRecord,
+        request: &DispatchRequest,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<SharedBudgetSelection>> + Send {
+        async {
+            Ok(SharedBudgetSelection {
+                accounts: request.shared_budget_accounts.clone(),
+                window: None,
+            })
+        }
     }
     /// Allows one separately charged replacement of an unqueryable model call.
     /// Opt in only for model requests without provider-side business effects.
@@ -588,6 +635,9 @@ pub trait ModelPort: Send + Sync {
     fn requires_recovery_preparation(&self) -> bool {
         false
     }
+    /// Receives the final model input. Invocation and lookup use the same input.
+    /// The driver saves the proof before sending, including when Shrink
+    /// finalizes the input at reservation time.
     fn prepare_recovery(
         &self,
         _context: &PreparationContext,
@@ -1009,17 +1059,6 @@ pub trait BudgetAuthority: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Vec<Warning>>> + Send;
 }
 pub trait OperationStore: Send + Sync {
-    /// Undo the current dispatch if the runtime prevented its invocation or
-    /// withheld its required body. Preserve the attempt and its reservation.
-    fn defer_unsent(
-        &self,
-        _claim: &Claim,
-        _id: &str,
-        _prior_send_count: u32,
-        _now: u64,
-    ) -> impl std::future::Future<Output = Result<()>> + Send {
-        async { Err(Error::Unsupported("worker dispatch stop".into())) }
-    }
     /// Atomic append or resolution under the operation and owner fence.
     fn approval(
         &self,
@@ -1057,26 +1096,60 @@ pub trait OperationStore: Send + Sync {
         scope: &str,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
-    /// Atomically settle a cancelled, never-sent model or compaction intent,
-    /// an unsent retry, an expired resource extension, or an unsent intent whose
-    /// review closed without a usable permit. Requires the current claim and
-    /// no result or usage evidence. Keeps
-    /// a failed no-send audit record and releases only this attempt's reservation
-    /// and slot; a sent or observed attempt can never be aborted this way.
+    /// Close a never-sent external attempt with zero usage. Atomically release
+    /// its reservation and dispatch slot, and keep a failed audit record.
+    /// Requires the current claim. A body-released attempt needs external
+    /// settlement evidence, even if it has no receipt yet.
     fn abort_unsent(
         &self,
         claim: &Claim,
         id: &str,
         now: u64,
     ) -> impl std::future::Future<Output = Result<ExternalResult>> + Send;
-    /// Atomic reservation across all ancestors plus external intent; no I/O before
-    /// success. ChildRun is rejected: internal children must use admit_child.
+    /// Close an unsent attempt at its admission limit. The same owner
+    /// generation may release its reservation even at lease expiry.
+    fn abort_unsent_at_limit(
+        &self,
+        claim: &Claim,
+        id: &str,
+        now: u64,
+        _code: &str,
+    ) -> impl std::future::Future<Output = Result<ExternalResult>> + Send {
+        self.abort_unsent(claim, id, now)
+    }
+    /// Atomically reserve the Run and selected shared account chains, pin the
+    /// distinct accounts, and save the external intent before sending.
+    /// ChildRun is rejected: internal children must use admit_child.
     /// A resource extension requires the matching settled lease and a single
     /// successor per source operation, checked in the admission transaction.
     fn begin(
         &self,
         claim: &Claim,
         request: DispatchRequest,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<Operation>> + Send {
+        async move {
+            self.begin_with(claim, request, ReservationOptions::new(&|| now, None))
+                .await
+        }
+    }
+    /// Samples the reservation timestamp with the admission locks held.
+    /// A window mismatch returns SelectBudgetAgain and rolls back admission.
+    /// An existing attempt uses its stored account set, timestamp and quote.
+    fn begin_with(
+        &self,
+        claim: &Claim,
+        request: DispatchRequest,
+        options: ReservationOptions<'_>,
+    ) -> impl std::future::Future<Output = Result<Operation>> + Send;
+    /// Saves a proof on an unsent model or compaction intent under the current
+    /// admission fence. Leave the reserved input and accounts unchanged. If a
+    /// proof was already saved, return that proof and its deadline unchanged.
+    fn save_model_recovery_proof(
+        &self,
+        claim: &Claim,
+        operation: &str,
+        proof: RecoveryProof,
         now: u64,
     ) -> impl std::future::Future<Output = Result<Operation>> + Send;
     fn list_operations(
@@ -1088,25 +1161,38 @@ pub trait OperationStore: Send + Sync {
         run: &RunHandle,
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<Operation>>> + Send;
-    /// Consumes this specific permit with the send fence and budget check.
-    fn mark_approved_sent(
-        &self,
-        _claim: &Claim,
-        _operation: &str,
-        _approval: &str,
-        _now: u64,
-    ) -> impl std::future::Future<Output = Result<()>> + Send {
-        async { Err(Error::Unsupported("approved operation dispatch".into())) }
-    }
+    /// Record dispatch while leaving body release to `begin_body`.
     /// Every send, including a proven-not-sent replay, requires a fresh fence.
     /// A replay acquires a send slot again if result recording released it.
     /// A resource extension may only be sent before the previous lease expires.
-    fn mark_sent(
+    /// An `approval` consumes that specific permit with the send fence and
+    /// budget check.
+    fn mark_pending_send(
         &self,
         claim: &Claim,
         id: &str,
+        approval: Option<&str>,
+        now: u64,
+        limit: Option<(u64, String)>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// Commit body release under the same locks used to settle an expired attempt.
+    /// This is the only way to release a body. `now` is read inside that
+    /// transaction; that one instant decides.
+    fn begin_body(
+        &self,
+        claim: &Claim,
+        id: &str,
+        now: &(dyn Fn() -> Result<u64> + Sync),
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// Settle expired unreleased attempts for a Run.
+    fn settle_expired(
+        &self,
+        run: &RunHandle,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+
     /// Owner recovery for an operation whose saved Applied/Failed result is complete but
     /// whose usage never settled. Idempotent for the same command key, digest and
     /// typed request; returns its immutable receipt. A new key cannot claim an

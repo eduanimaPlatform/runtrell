@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Shared contract fixture from runtrell-2a testkit (2d31acf).
+use runtrell_testkit::SendBody;
 use super::{MemoryStore, block_on};
 use runtrell::*;
 use runtrell_testkit::*;

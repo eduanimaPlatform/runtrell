@@ -203,5 +203,5 @@ The separate `max_bytes` argument limits the serialized result page.
 
 Create a fresh namespace store for schema 4 and relink originals before
 starting new Runs. Schema 3 metadata is rejected. PostgreSQL control and
-queue schema 11 is initialized separately. Neither the range source nor a PostgreSQL body
+queue schema 12 is initialized separately. Neither the range source nor a PostgreSQL body
 table is required for hosts using inline storage only.

@@ -78,7 +78,8 @@ impl Operation {
     pub fn transcript_purge_ready(&self) -> bool {
         self.settled
             && !self.unknown_usage
-            && matches!(self.state, OperationState::Applied | OperationState::Failed)
+            && (matches!(self.state, OperationState::Applied | OperationState::Failed)
+                || self.is_superseded_unconfirmed_dispatch())
     }
 
     #[doc(hidden)]

@@ -240,7 +240,11 @@ async fn missing_usage_holds_reservation_and_owner_reuses_the_pinned_snapshot() 
     prior_price["price"]["components"]["input"]["rates"][0]["amount"] = json!("3");
     dispatch.pricing = Some(serde_json::from_value(prior_price).unwrap());
     let op = store.begin(&claim, dispatch, 2).await.unwrap();
-    store.mark_sent(&claim, &op.id, 3).await.unwrap();
+    store
+        .mark_pending_send(&claim, &op.id, None, 3, None)
+        .await
+        .unwrap();
+    store.begin_body(&claim, &op.id, &|| Ok(3)).await.unwrap();
     let usage = Usage {
         input: Some(100),
         output: Some(50),

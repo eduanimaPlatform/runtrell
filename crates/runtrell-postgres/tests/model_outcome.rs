@@ -27,6 +27,13 @@ async fn model_outcome_recovery() {
         RecoveryCase::Disabled,
         RecoveryCase::Lookup,
         RecoveryCase::Replace,
+        RecoveryCase::ReplaceWithSharedBudgetSwitch,
+        RecoveryCase::ReplaceAndPurge,
+        RecoveryCase::ReplaceAndPurgeWithSharedBudgetSwitch,
+        RecoveryCase::ReplaceAndPurgeAfterOwnerSettlement,
+        RecoveryCase::PurgeWithoutConsent,
+        RecoveryCase::PurgeWithoutAncestorConsent,
+        RecoveryCase::FailedReplacement,
         RecoveryCase::DelayedTakeover,
         RecoveryCase::UnqueryableReceipt,
         RecoveryCase::Budget,
@@ -36,6 +43,26 @@ async fn model_outcome_recovery() {
     ] {
         recover_model_outcome(first.clone(), second.clone(), case).await;
     }
+    superseded_reservation_accounting(first.as_ref(), || first.fail_next_write()).await;
+    tool_does_not_allow_outcome_replacement(first.as_ref()).await;
     runtrell_testkit::driver_contracts::stop_at_dispatch_body(first.clone(), second).await;
     model_http_rejection(first).await;
+}
+
+#[tokio::test]
+async fn shared_budget_attempts() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
+    let schema = format!("shared_budget_{}", uuid::Uuid::new_v4().simple());
+    let connect = || async {
+        let pool = runtrell_postgres::pool_options()
+            .connect(&url)
+            .await
+            .unwrap();
+        PgStore::initialize(pool, &schema, Capacity::default())
+            .await
+            .unwrap()
+    };
+    let first = connect().await;
+    runtrell_testkit::budget_contracts::shared_budget_attempts(first, connect).await;
 }

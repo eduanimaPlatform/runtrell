@@ -341,7 +341,7 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         ))
         .await;
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 11"
+            "UPDATE \"{schema}\".schema_config SET version = 12"
         ))
         .await;
 
@@ -436,7 +436,7 @@ fn incompatible_runtime_startup_preserves_the_queued_run() {
             Some(Error::Unsupported("postgres schema".into()))
         );
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 11"
+            "UPDATE \"{schema}\".schema_config SET version = 12"
         ))
         .await;
         let restored = PgStore::connect(env.admin.clone(), schema, capacity(7))
