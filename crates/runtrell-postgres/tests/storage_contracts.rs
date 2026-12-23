@@ -2,6 +2,7 @@
 use runtrell::test_outcomes::{OutcomeException, expect_operations};
 use runtrell::*;
 use runtrell_postgres::PgStore;
+use runtrell_testkit::SendBody;
 use runtrell_testkit::{
     BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
 };
@@ -139,6 +140,8 @@ async fn attempt_identity_retry_fencing_and_constraints() {
     let second = s.begin(&c, retry, 0).await.unwrap();
     assert_ne!(op.id, second.id);
     assert_eq!(op.request.key, second.request.key);
+    s.mark_sent(&c, &second.id, 0).await.unwrap();
+    let second = s.operation(&c.run, "effect").await.unwrap().unwrap();
     let next = s.claim(&c.run, "second", 101, 100).await.unwrap();
     assert_eq!(
         s.mark_sent(&c, &second.id, 101).await,
@@ -150,7 +153,6 @@ async fn attempt_identity_retry_fencing_and_constraints() {
         reopened.operation(&c.run, "effect").await.unwrap(),
         Some(second.clone())
     );
-    reopened.mark_sent(&next, &second.id, 101).await.unwrap();
     reopened
         .record(&next, &second.id, paid(), 101)
         .await
@@ -472,7 +474,7 @@ async fn final_catalog() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     for (label, query) in [
         (
             "relations",

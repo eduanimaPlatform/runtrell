@@ -3,7 +3,7 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReservationPolicy {
@@ -29,6 +29,9 @@ pub struct AccountPolicy {
     pub warning_percentages: Vec<u8>,
     pub continue_with_unknown: bool,
     pub finalize_after_stop: bool,
+    /// Charge an unconfirmed model dispatch at its reservation when its replacement settles successfully.
+    #[serde(default)]
+    pub settle_superseded_model_at_reservation: bool,
 }
 impl Default for AccountPolicy {
     fn default() -> Self {
@@ -39,6 +42,7 @@ impl Default for AccountPolicy {
             warning_percentages: vec![50, 80, 95],
             continue_with_unknown: false,
             finalize_after_stop: false,
+            settle_superseded_model_at_reservation: false,
         }
     }
 }
@@ -296,6 +300,165 @@ impl DispatchRequest {
         Ok(amount)
     }
 }
+/// Settle the dispatch that a successfully recorded model outcome retry replaced.
+///
+/// Call after verifying the Run fence and successfully settling an applied
+/// replacement in the same transaction. Supply the locked predecessor and
+/// every account pinned by its reservation. Roll back the entire transaction
+/// on error, including any partial changes made by this function.
+#[doc(hidden)]
+pub fn settle_superseded_model(
+    operations: &mut BTreeMap<String, Operation>,
+    accounts: &mut BTreeMap<String, Account>,
+    replacement: &Operation,
+) -> Result<()> {
+    if !replacement.request.outcome_retry {
+        return Ok(());
+    }
+    let replaced_key = &replacement.request.key;
+    let Some(original) = operations.values_mut().find(|op| {
+        op.run == replacement.run
+            && op.request.key == *replaced_key
+            && op.request.attempt.checked_add(1) == Some(replacement.request.attempt)
+            && op.is_superseded_unconfirmed_dispatch()
+            && !op.settled
+            && op.unknown_usage
+            && op
+                .unsettled_result
+                .as_ref()
+                .is_none_or(|result| result.ambiguity().is_some())
+    }) else {
+        return Ok(());
+    };
+
+    for id in &original.budget_accounts {
+        if !accounts
+            .get(id)
+            .ok_or(Error::NotFound)?
+            .policy
+            .settle_superseded_model_at_reservation
+        {
+            return Ok(());
+        }
+    }
+    let amount = original.request.reserve;
+    let quantities = &original.request.quantities;
+    for id in &original.budget_accounts {
+        let account = accounts.get_mut(id).ok_or(Error::NotFound)?;
+        if amount.exceeds(account.reserved) {
+            return Err(Error::Conflict);
+        }
+        account.unknown = account.unknown.checked_sub(1).ok_or(Error::Conflict)?;
+        account.reserved = account.reserved.subtract(amount);
+        account.used = account.used.checked_add(amount)?;
+        account
+            .settle_quantity_usage(quantities, quantities)
+            .map_err(|error| {
+                if error == Error::UsageUnknown {
+                    Error::ReservationDenied
+                } else {
+                    error
+                }
+            })?;
+        if account.reached() {
+            account.exhausted = true;
+        }
+    }
+    original.settled = true;
+    original.unknown_usage = false;
+    original.unsettled_result = None;
+    original.usage_observations.clear();
+    Ok(())
+}
+
+impl Operation {
+    pub(crate) fn is_superseded_unconfirmed_dispatch(&self) -> bool {
+        self.superseded_by_outcome_retry
+            && self.state == OperationState::Unknown
+            && matches!(
+                self.request.kind,
+                OperationKind::Model | OperationKind::Compaction
+            )
+            && self
+                .result
+                .as_ref()
+                .and_then(ExternalResult::ambiguity)
+                .is_some_and(|outcome| {
+                    outcome.reason() == AmbiguityReason::RecoveryUnconfirmed
+                        && *outcome.evidence() == AmbiguityEvidence::DispatchRecorded
+                })
+    }
+}
+
+/// Quotes a shrinking model request against every locked reservation account.
+pub(crate) fn quote_model_reservation(
+    accounts: &BTreeMap<String, Account>,
+    ids: &[String],
+    policy: &ReservationPolicy,
+    quote: &ModelReservationQuote,
+    request: &mut DispatchRequest,
+) -> Result<()> {
+    if request.outcome_retry
+        || !matches!(
+            request.kind,
+            OperationKind::Model | OperationKind::Compaction
+        )
+        || !matches!(policy, ReservationPolicy::Shrink { .. })
+        || request.target != quote.limits.model
+    {
+        return Err(Error::Conflict);
+    }
+    let mut remaining = Amount::new(u64::MAX, u64::MAX);
+    for id in ids {
+        let left = accounts[id].remaining_amount()?;
+        remaining.tokens = remaining.tokens.min(left.tokens);
+        remaining.micro_usd = remaining.micro_usd.min(left.micro_usd);
+    }
+    let (cap, reserve) = if let Some(pricing) = &request.pricing {
+        pricing.cap(&quote.limits, quote.input_upper_bound, remaining, policy)?
+    } else {
+        quote
+            .limits
+            .cap_for_policy(quote.input_upper_bound, remaining, policy)?
+    };
+    request
+        .input
+        .as_object_mut()
+        .ok_or(Error::Conflict)?
+        .insert("max_output".into(), serde_json::json!(cap));
+    request.reserve = reserve;
+    Ok(())
+}
+
+/// Resolve and validate the account chains for a new reservation.
+#[doc(hidden)]
+pub fn reservation_accounts(
+    accounts: &BTreeMap<String, Account>,
+    run: &RunSpec,
+    shared: &[String],
+) -> Result<Vec<String>> {
+    let mut ids = BTreeSet::new();
+    for root in std::iter::once(&run.account).chain(shared) {
+        let mut chain = BTreeSet::new();
+        let mut next = Some(root);
+        while let Some(id) = next {
+            if ids.contains(id) {
+                break;
+            }
+            if !chain.insert(id.clone()) {
+                return Err(Error::Conflict);
+            }
+            let account = accounts.get(id).ok_or(Error::NotFound)?;
+            if account.tenant != run.tenant && account.tenant != "*" {
+                return Err(Error::PermissionDenied);
+            }
+            next = account.parent.as_ref();
+        }
+        ids.extend(chain);
+    }
+    Ok(ids.into_iter().collect())
+}
+
 impl Account {
     pub fn reached(&self) -> bool {
         (self.policy.tokens && self.used.tokens >= self.limit.tokens)
@@ -366,11 +529,19 @@ impl Account {
         Ok(())
     }
     pub fn settle_quantities(&mut self, request: &DispatchRequest, usage: &Usage) -> Result<()> {
-        for (k, n) in &request.quantities {
+        self.settle_quantity_usage(&request.quantities, &usage.quantities)
+    }
+
+    fn settle_quantity_usage(
+        &mut self,
+        reserved: &BTreeMap<String, u64>,
+        used: &BTreeMap<String, u64>,
+    ) -> Result<()> {
+        for (k, n) in reserved {
             let old = self.quantity_reserved.entry(k.clone()).or_default();
             *old = old.checked_sub(*n).ok_or(Error::Conflict)?;
         }
-        for (k, n) in &usage.quantities {
+        for (k, n) in used {
             let old = self.quantity_used.entry(k.clone()).or_default();
             *old = old.checked_add(*n).ok_or(Error::UsageUnknown)?;
         }

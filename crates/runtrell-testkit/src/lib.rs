@@ -7,6 +7,37 @@ pub mod owner_contracts;
 pub mod phase_contracts;
 pub mod tool_failure_contracts;
 use runtrell::*;
+
+/// Record a send and release its body in one step at a fixed test time.
+pub trait SendBody: OperationStore + Sync {
+    fn mark_sent(
+        &self,
+        claim: &Claim,
+        id: &str,
+        now: u64,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            self.mark_pending_send(claim, id, None, now, None).await?;
+            self.begin_body(claim, id, &move || Ok(now)).await
+        }
+    }
+
+    /// The same, consuming one approval permit.
+    fn mark_approved_sent(
+        &self,
+        claim: &Claim,
+        id: &str,
+        approval: &str,
+        now: u64,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            self.mark_pending_send(claim, id, Some(approval), now, None)
+                .await?;
+            self.begin_body(claim, id, &move || Ok(now)).await
+        }
+    }
+}
+impl<S: OperationStore + Sync + ?Sized> SendBody for S {}
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -358,6 +389,7 @@ pub mod execution;
 pub mod execution_contracts;
 pub use execution::{FakeExecutionBackend, FakeExecutionRegistry};
 pub mod budget_contracts;
+mod faulty;
 pub mod recovery_contracts;
 
 pub mod image_contracts;

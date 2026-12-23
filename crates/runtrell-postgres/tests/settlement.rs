@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Owner settlement recovery on real PostgreSQL: a restarted store on an independent pool
 //! sees the same operator-action wait and the single recorded settlement.
+use runtrell_testkit::SendBody;
 #[allow(dead_code)]
 mod support;
 use runtrell::*;

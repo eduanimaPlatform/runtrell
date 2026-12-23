@@ -585,6 +585,14 @@ impl PreparedModelRequest {
     pub fn preparation_reservation(&self) -> Option<&MemoryReservation> {
         self.reservation.as_ref()
     }
+    pub(crate) fn with_saved_request(mut self, request: ModelRequest) -> Result<Self> {
+        if self.request != request {
+            return Err(Error::Conflict);
+        }
+        self.request = request;
+        Ok(self)
+    }
+
     pub fn with_max_output(mut self, cap: u64) -> Self {
         self.request.max_output = cap;
         self

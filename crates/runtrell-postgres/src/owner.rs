@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Owner-only persistence and transitions; no provider I/O.
 use crate::*;
-use engine::{ancestors, get, get_mut, refresh_settlement};
+use engine::{ancestors, get, get_mut, refresh_settlement, settle_run_before_body};
 use persistence::{Mode, Scope};
 
 impl PgStore {
@@ -133,6 +133,7 @@ fn resume(
         },
         at: now,
     };
+    settle_run_before_body(s, run, now)?;
     s.owner_receipts
         .insert(receipt.command.key.clone(), receipt.clone());
     Ok(receipt)
@@ -157,12 +158,11 @@ fn settle(
     if old.run != *run {
         return Err(Error::NotFound);
     }
-    let account = get(s, run)?.spec.account.clone();
     let Some((result, record)) = old.plan_recovery(&recovery, now)? else {
         return Err(Error::Conflict);
     };
-    for id in ancestors(s, &account)? {
-        let a = s.accounts.get_mut(&id).unwrap();
+    for id in &old.budget_accounts {
+        let a = s.accounts.get_mut(id).ok_or(Error::NotFound)?;
         a.unknown = a.unknown.checked_sub(1).ok_or(Error::Conflict)?;
         a.reserved = a.reserved.subtract(old.request.reserve);
         a.used = a.used.checked_add(record.amount)?;
@@ -178,6 +178,9 @@ fn settle(
     op.unsettled_result = None;
     op.usage_observations.clear();
     op.recovery = Some(Box::new(record.clone()));
+    if op.state == OperationState::Applied && old.request.outcome_retry {
+        runtrell::budget::settle_superseded_model(&mut s.operations, &mut s.accounts, &old)?;
+    }
     s.slots.remove(id);
     let r = get_mut(s, run)?;
     if !matches!(r.state, RunState::Terminal(_)) {
@@ -186,6 +189,7 @@ fn settle(
         r.revision = r.revision.checked_add(1).ok_or(Error::Conflict)?;
         s.slots.remove(&format!("active:{}:{}", run.tenant, run.id));
     }
+    settle_run_before_body(s, run, now)?;
     refresh_settlement(s, run);
     let receipt = OwnerReceipt {
         command,

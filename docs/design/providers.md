@@ -71,16 +71,17 @@ Provider diagnostic. Its retry marker is a nonnegative millisecond delay; `0`
 means no `Retry-After` was supplied, so the driver applies bounded exponential
 backoff and jitter. With a header, the driver waits at least its full delay.
 The driver creates a fresh attempt and reservation after the wait; it never
-settles an unknown previous attempt at zero. A failed attempt's unknown cost stays reserved against the ancestor budgets.
+settles an unknown previous attempt at zero. A failed attempt's unknown cost stays reserved against that attempt's saved accounts.
 Recording the completed send releases its concurrency permits. Retry needs the host's `continue_with_unknown` policy and available
 budget/capacity; otherwise it stops without sending. Attempts and total elapsed
-time, including in-flight retry sends, remain bounded across worker restarts, as do the original Run deadline and
-shared account. A header longer than the remaining time is not shortened to
+time, including in-flight retry sends, remain bounded across worker restarts
+and by the original Run deadline. Each new attempt selects shared accounts for
+its reservation time and also reserves against the Run account chain. A header longer than the remaining time is not shortened to
 force an early send. A present but unprocessable `Retry-After`, including a
 numeric value too large for the duration type, also cannot authorize an early
 send. If the retry window expires after reservation but before sending, the
-driver settles that provably never-sent attempt at measured zero, keeps its
-failed no-send audit record, and releases only its reservation and slot. Sent
+store settles that provably never-sent attempt at measured zero, keeps its
+failed no-send audit record, and releases only its reservation and slot. Body-released
 or observed attempts cannot use that resolution.
 
 A permanent structured HTTP failure ends the run once the failure is recorded,

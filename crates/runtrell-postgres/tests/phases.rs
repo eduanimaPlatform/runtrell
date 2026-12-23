@@ -2,6 +2,7 @@
 use runtrell::test_outcomes::{OutcomeException, expect_operations};
 use runtrell::*;
 use runtrell_postgres::PgStore;
+use runtrell_testkit::SendBody;
 use runtrell_testkit::{DecisionValidator, phase_contracts};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -41,7 +42,7 @@ async fn seal_is_atomic_and_disallows_late_payloads_and_retired_replay() {
         .create_account("t", Amount::new(100, 100), None)
         .await
         .unwrap();
-    let secret = "transcript-only";
+    let secret: &str = "transcript-only";
     let mut spec = RunSpec::new("t", "run", account, secret);
     spec.phases = ["capture", "review"]
         .into_iter()

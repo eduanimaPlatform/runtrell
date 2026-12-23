@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // State transitions adapted from runtrell 2a MemoryStore; persistence is PostgreSQL.
-use crate::persistence::{Mode, Scope};
+use crate::persistence::{Mode, ReservationFence, Scope};
 use crate::*;
 impl PgStore {
     /// Test fixture only: updates evidence revision without changing a completed result.
@@ -54,6 +54,7 @@ pub(crate) fn claim_run(
     now: u64,
     lease: u64,
 ) -> Result<Claim> {
+    settle_run_before_body(s, h, now)?;
     let r = get_mut(s, h)?;
     if lease == 0 {
         return Err(Error::Invalid("zero lease".into()));
@@ -91,6 +92,21 @@ pub(crate) fn claim_run(
         },
     )?;
     Ok(c)
+}
+
+fn settlement_owner(s: &Ledger, c: &Claim) -> Result<RunRecord> {
+    let run = get(s, &c.run)?;
+    if !run
+        .owner
+        .as_ref()
+        .is_some_and(|owner| owner.worker == c.worker && owner.generation == c.generation)
+    {
+        return Err(Error::OwnershipLost);
+    }
+    if run.schema != 1 {
+        return Err(Error::Unsupported("run schema".into()));
+    }
+    Ok(run.clone())
 }
 
 pub(crate) fn fence(s: &Ledger, c: &Claim, now: u64, new_work: bool) -> Result<RunRecord> {
@@ -353,9 +369,12 @@ fn admit_child(
             ancestor = run.spec.parent.as_ref().map(|h| get(s, h)).transpose()?;
         }
     }
-    budget_open(s, &parent.spec.account)?;
-    for account in ancestors(s, &parent.spec.account)? {
-        s.accounts[&account].can_reserve(&request)?;
+    let budget_accounts = runtrell::budget::reservation_accounts(&s.accounts, &parent.spec, &[])?;
+    for account in &budget_accounts {
+        s.accounts[account].admission(false)?;
+    }
+    for account in &budget_accounts {
+        s.accounts[account].can_reserve(&request)?;
     }
     acquire(
         s,
@@ -380,6 +399,8 @@ fn admit_child(
             run: c.run.clone(),
             retired: false,
             superseded_by_outcome_retry: false,
+            releases: 0,
+            budget_accounts,
             request,
             state: OperationState::Accepted,
             result: Some(ExternalResult::Accepted {
@@ -389,6 +410,7 @@ fn admit_child(
             unknown_usage: false,
             send_generation: None,
             send_count: 0,
+            body_admission: None,
             replay_proof_generation: None,
             created_at: now,
             finished_at: None,
@@ -521,10 +543,15 @@ impl RunStore for PgStore {
     }
 
     async fn renew(&self, c: &Claim, now: u64, lease: u64) -> Result<RenewOutcome> {
-        self.tx(Scope::Run(&c.run, Mode::Bare), |s| {
-            get_mut(s, &c.run)?.renew_claim(c, now, lease)
-        })
-        .await
+        let result = self
+            .tx(Scope::Run(&c.run, Mode::Bare), |s| {
+                get_mut(s, &c.run)?.renew_claim(c, now, lease)
+            })
+            .await;
+        if result == Err(Error::OwnershipLost) {
+            self.settle_expired(&c.run, now).await?;
+        }
+        result
     }
     async fn find_request(&self, spec: &RunSpec) -> Result<Option<RunHandle>> {
         self.read(Scope::Request(spec), |s| {
@@ -590,14 +617,20 @@ impl RunStore for PgStore {
         .await
     }
     async fn claim(&self, h: &RunHandle, worker: &str, now: u64, lease: u64) -> Result<Claim> {
+        self.settle_expired(h, now).await?;
         self.tx(Scope::Run(h, Mode::Claim), |s| {
             claim_run(s, h, worker, now, lease)
         })
         .await
     }
     async fn check(&self, c: &Claim, now: u64, new: bool) -> Result<RunRecord> {
-        self.read(Scope::Run(&c.run, Mode::Fence), |s| fence(s, c, now, new))
-            .await
+        let result = self
+            .read(Scope::Run(&c.run, Mode::Fence), |s| fence(s, c, now, new))
+            .await;
+        if matches!(result, Err(Error::OwnershipLost)) {
+            self.settle_expired(&c.run, now).await?;
+        }
+        result
     }
     async fn checkpoint(&self, c: &Claim, expected: u64, cp: Checkpoint, now: u64) -> Result<()> {
         self.tx(Scope::Run(&c.run, Mode::Fence), |s| {
@@ -778,20 +811,29 @@ impl BudgetAuthority for PgStore {
     }
 }
 impl PgStore {
-    async fn mark_send(&self, c: &Claim, id: &str, approval: Option<&str>, now: u64) -> Result<()> {
+    async fn mark_send(
+        &self,
+        c: &Claim,
+        id: &str,
+        approval: Option<&str>,
+        now: u64,
+        mut admission: BodyAdmission,
+    ) -> Result<()> {
         let mut new_slot = None;
         let result = self
             .tx(Scope::Attempt(&c.run, id, approval.is_some()), |s| {
-                let r = fence(s, c, now, true)?;
+                fence(s, c, now, true)?;
                 let op = s.operations.get(id).ok_or(Error::NotFound)?;
                 op.validate_approval_send(c, approval, now)?;
-                if approval.is_some() {
-                    budget_open(s, &r.spec.account)?;
-                }
-                let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
                 if op.run != c.run {
                     return Err(Error::PermissionDenied);
                 }
+                if approval.is_some() {
+                    for account in &op.budget_accounts {
+                        s.accounts[account].admission(false)?;
+                    }
+                }
+                let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
                 if op.retired {
                     return Err(Error::Closed);
                 }
@@ -815,6 +857,10 @@ impl PgStore {
                         return Err(Error::UsageUnknown);
                     }
                 }
+                if admission.limit.is_none() {
+                    admission.limit = op.body_admission.take().and_then(|old| old.limit);
+                }
+                op.body_admission = Some(admission);
                 op.state = OperationState::Sent;
                 op.send_generation = Some(c.generation);
                 op.send_count = op.send_count.checked_add(1).ok_or(Error::Conflict)?;
@@ -841,24 +887,92 @@ impl PgStore {
         result
     }
 }
-impl OperationStore for PgStore {
-    async fn defer_unsent(
-        &self,
-        c: &Claim,
-        id: &str,
-        prior_send_count: u32,
-        now: u64,
-    ) -> Result<()> {
-        self.tx(Scope::Attempt(&c.run, id, false), |s| {
-            fence(s, c, now, false)?;
-            let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
-            op.defer_unsent(c, prior_send_count)?;
-            s.slots.remove(id);
-            Ok(())
-        })
-        .await
-    }
+fn settle_before_body(
+    s: &mut Ledger,
+    r: &RunRecord,
+    old: &Operation,
+    now: u64,
+    reason: &CloseReason,
+) -> Result<ExternalResult> {
+    let op = s.operations.get_mut(&old.id).ok_or(Error::NotFound)?;
+    let result = op.settle_before_body(r, &mut s.accounts, now, reason)?;
+    s.slots.remove(&old.id);
+    refresh_settlement(s, &old.run);
+    Ok(result)
+}
 
+pub(crate) fn settle_run_before_body(s: &mut Ledger, run: &RunHandle, now: u64) -> Result<()> {
+    let r = get(s, run)?.clone();
+    let expired: Vec<_> = s
+        .operations
+        .values()
+        .filter(|op| op.run == *run)
+        .filter_map(|op| {
+            op.expired_before_body(&r, now)
+                .map(|reason| (op.clone(), reason))
+        })
+        .collect();
+    for (op, reason) in expired {
+        settle_before_body(s, &r, &op, now, &reason)?;
+    }
+    Ok(())
+}
+
+impl PgStore {
+    #[inline(never)]
+    fn sweep_before_body<'a>(
+        &'a self,
+        tenant: &'a str,
+        run: Option<&'a RunHandle>,
+        now: u64,
+    ) -> impl Future<Output = Result<()>> + Send + 'a {
+        Box::pin(async move {
+            let candidates: Vec<(String, sqlx::types::Json<RunHandle>)> = sqlx::query_as(&format!(
+                "SELECT a.id, a.run FROM {0}.attempts a JOIN {0}.runs r
+             ON (r.tenant,r.id)=(a.tenant,a.run_id)
+             WHERE ($2::text IS NULL OR (a.tenant=$1 AND a.run_id=$2))
+             AND NOT a.settled AND NOT a.retired AND a.body_admission IS NOT NULL
+             AND (r.owner IS NULL OR r.owner->>'generation' <> a.body_admission->>'generation'
+               OR (r.owner->>'lease_until')::numeric <= $3::text::numeric
+               OR (r.spec->>'deadline')::numeric <= $3::text::numeric
+               OR (a.body_admission->'limit'->>0)::numeric <= $3::text::numeric
+               OR a.created_at + (a.request->>'timeout')::numeric <= $3::text::numeric
+               OR (a.request->'extension'->>'previous_expiry_ms')::numeric <= $3::text::numeric
+               OR (a.request->>'recovery_until')::numeric <= $3::text::numeric
+               OR r.cancel IS NOT NULL OR r.state ? 'Terminal')
+             ORDER BY a.id",
+                self.schema,
+            ))
+            .bind(tenant)
+            .bind(run.map(|run| run.id.as_str()))
+            .bind(now.to_string())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| storage("settle expired attempts", e))?;
+            // One candidate that cannot be settled does not keep the others reserved.
+            let mut first = Ok(());
+            for (id, sqlx::types::Json(run)) in candidates {
+                let settled = self
+                    .tx(Scope::Settle(&run, &id), |s| {
+                        let r = get(s, &run)?.clone();
+                        let old = s.operations.get(&id).cloned().ok_or(Error::NotFound)?;
+                        if let Some(reason) = old.expired_before_body(&r, now) {
+                            settle_before_body(s, &r, &old, now, &reason)?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+                if let Err(error) = &settled {
+                    tracing::warn!(%error, attempt = %id, "Expired attempt was not settled");
+                }
+                first = first.and(settled);
+            }
+            first
+        })
+    }
+}
+
+impl OperationStore for PgStore {
     async fn record_lookup_failure(
         &self,
         c: &Claim,
@@ -955,6 +1069,12 @@ impl OperationStore for PgStore {
             op.state = OperationState::Intent;
             op.send_generation = None;
             op.replay_proof_generation = Some(c.generation);
+            // The claim that holds the proof now holds the unsent attempt.
+            let limit = op.body_admission.take().and_then(|old| old.limit);
+            op.body_admission = Some(BodyAdmission {
+                generation: c.generation,
+                limit,
+            });
             Ok(())
         })
         .await
@@ -976,8 +1096,23 @@ impl OperationStore for PgStore {
     }
 
     async fn abort_unsent(&self, c: &Claim, id: &str, now: u64) -> Result<ExternalResult> {
-        self.tx(Scope::Attempt(&c.run, id, true), |s| {
-            let r = fence(s, c, now, false)?;
+        self.abort_unsent_at_limit(c, id, now, CloseReason::Abandoned)
+            .await
+    }
+
+    async fn abort_unsent_at_limit(
+        &self,
+        c: &Claim,
+        id: &str,
+        now: u64,
+        reason: CloseReason,
+    ) -> Result<ExternalResult> {
+        self.tx(Scope::Settle(&c.run, id), |s| {
+            let r = if reason == CloseReason::Abandoned {
+                fence(s, c, now, false)?
+            } else {
+                settlement_owner(s, c)?
+            };
             let old = s.operations.get(id).cloned().ok_or(Error::NotFound)?;
             if old.run != c.run {
                 return Err(Error::PermissionDenied);
@@ -985,94 +1120,32 @@ impl OperationStore for PgStore {
             if old.retired {
                 return Err(Error::Closed);
             }
-            let expired_extension = old.request.extension_expired(now);
-            let retry = old.request.attempt > 1
-                && matches!(
-                    old.request.kind,
-                    OperationKind::Model | OperationKind::Compaction
-                );
-            let cancelled_before_send = r.cancel.is_some() && old.abortable_on_cancel();
-            let approval_rejected = old.approval_rejected()
-                || !old.approvals.is_empty() && r.spec.deadline.is_some_and(|end| now >= end);
-            if !(cancelled_before_send || expired_extension || retry || approval_rejected)
-                || !old.is_unsent_intent()
-            {
-                return Err(Error::Conflict);
-            }
-            let mut usage = Usage::measured(0, 0, 0);
-            usage.model = old
-                .request
-                .price
-                .as_ref()
-                .map_or_else(String::new, |p| p.model.clone());
-            usage.cached = Some(0);
-            usage.reasoning = Some(0);
-            usage.image_input = Some(0);
-            usage.image_output = Some(0);
-            usage.cached_image_input = Some(0);
-            usage.quantities = old
-                .request
-                .quantities
-                .keys()
-                .map(|k| (k.clone(), 0))
-                .collect();
-            let result = ExternalResult::Failed {
-                repair_hint: None,
-                physical_evidence: None,
-                code: if cancelled_before_send {
-                    "CANCELLED_BEFORE_SEND"
-                } else if approval_rejected {
-                    "PERMISSION_DENIED"
-                } else if expired_extension {
-                    "RESOURCE_LEASE_EXPIRED"
-                } else {
-                    "RETRY_EXHAUSTED: total elapsed"
-                }
-                .into(),
-                usage,
-                retry_after: None,
-                provider_diagnostic: None,
-            };
-            for account in ancestors(s, &r.spec.account)? {
-                let a = s.accounts.get_mut(&account).unwrap();
-                a.reserved = a.reserved.subtract(old.request.reserve);
-                for (key, count) in &old.request.quantities {
-                    let reserved = a.quantity_reserved.get_mut(key).ok_or(Error::Conflict)?;
-                    *reserved = reserved.checked_sub(*count).ok_or(Error::Conflict)?;
-                }
-            }
-            let op = s.operations.get_mut(id).unwrap();
-            op.state = OperationState::Failed;
-            op.result = Some(result.clone());
-            op.settled = true;
-            op.finished_at = Some(now);
-            s.slots.remove(id);
-            refresh_settlement(s, &c.run);
-            Ok(result)
+            settle_before_body(s, &r, &old, now, &reason)
         })
         .await
     }
-    async fn begin(&self, c: &Claim, request: DispatchRequest, now: u64) -> Result<Operation> {
+    async fn settle_expired(&self, run: &RunHandle, now: u64) -> Result<()> {
+        self.sweep_before_body(&run.tenant, Some(run), now).await
+    }
+
+    async fn begin_with(
+        &self,
+        c: &Claim,
+        request: DispatchRequest,
+        options: ReservationOptions<'_>,
+    ) -> Result<Operation> {
         if request.kind == OperationKind::ChildRun {
             return Err(Error::Invalid(
                 "child admission requires admit_child".into(),
             ));
         }
-        if let Some(proof) = &request.recovery_proof {
-            proof.validate(now)?;
-            if request
-                .recovery_until
-                .is_none_or(|until| until > proof.expires_at)
-            {
-                return Err(Error::Invalid("recovery deadline exceeds proof".into()));
-            }
-        }
 
         let request_kind = request.kind;
         let provider_quota_group = request.provider_quota_group.clone();
-        // Reservation denial exhausts the request account; atomic intent itself rolls back.
-        let result = self
-            .tx(Scope::Begin(&c.run, &request.clone()), |s| {
+        let options = &options;
+        let reserve = |mut request: DispatchRequest| async move {
+            self.reserve_operation(c, &request.clone(), options, |s| {
+                let now = options.now();
                 let r = fence(s, c, now, true)?;
                 if matches!(request.kind, OperationKind::Tool | OperationKind::Sandbox)
                     && !r.allows_phase_tool(&request.target)
@@ -1086,12 +1159,33 @@ impl OperationStore for PgStore {
                     return Err(Error::Closed);
                 }
                 let id = format!("{}:{}:{}", key(&c.run), request.key, request.attempt);
-                if let Some(op) = s.operations.get(&id) {
-                    return if op.request == request {
-                        Ok(op.clone())
-                    } else {
-                        Err(Error::Conflict)
-                    };
+                // An attempt released by its worker was never sent: admit it again
+                // in this transaction, under the present claim.
+                let released = match s.operations.get(&id) {
+                    Some(op) if op.released_by_worker() => {
+                        if !op.matches_readmission(&request) {
+                            return Err(Error::Conflict);
+                        }
+                        Some(op.clone())
+                    }
+                    Some(op) => {
+                        return if options.matches_admission(op, request) {
+                            Ok((op.clone(), None))
+                        } else {
+                            Err(Error::Conflict)
+                        };
+                    }
+                    None => None,
+                };
+                options.validate_time(now)?;
+                if let Some(proof) = &request.recovery_proof {
+                    proof.validate(now)?;
+                    if request
+                        .recovery_until
+                        .is_none_or(|until| until > proof.expires_at)
+                    {
+                        return Err(Error::Invalid("recovery deadline exceeds proof".into()));
+                    }
                 }
                 let source = request
                     .extension
@@ -1104,7 +1198,7 @@ impl OperationStore for PgStore {
                 if request.attempt == 1 && request.outcome_retry {
                     return Err(Error::Conflict);
                 }
-                if request.attempt > 1 {
+                if request.attempt > 1 && released.is_none() {
                     let previous = s
                         .operations
                         .values()
@@ -1123,12 +1217,22 @@ impl OperationStore for PgStore {
                             .superseded_by_outcome_retry = true;
                     }
                 }
-                budget_open(s, &r.spec.account)?;
-                let accounts = ancestors(s, &r.spec.account)?;
+                let accounts = runtrell::budget::reservation_accounts(
+                    &s.accounts,
+                    &r.spec,
+                    &request.shared_budget_accounts,
+                )?;
                 for id in &accounts {
-                    let a = &s.accounts[id];
-                    a.can_reserve(&request)?;
+                    s.accounts[id].admission(false)?;
                 }
+                options.quote_model(&s.accounts, &accounts, &r.spec.budget, &mut request)?;
+                for id in &accounts {
+                    s.accounts[id].can_reserve(&request)?;
+                }
+                let commit_fence = ReservationFence {
+                    lease_until: r.owner.as_ref().ok_or(Error::OwnershipLost)?.lease_until,
+                    deadline: r.spec.deadline,
+                };
                 acquire(
                     s,
                     SlotRequest {
@@ -1139,44 +1243,83 @@ impl OperationStore for PgStore {
                         provider_quota_group: request.provider_quota_group.clone(),
                     },
                 )?;
-                for id in accounts {
-                    let a = s.accounts.get_mut(&id).unwrap();
+                for id in &accounts {
+                    let a = s.accounts.get_mut(id).unwrap();
                     a.reserved = a.reserved.checked_add(request.reserve)?;
                     a.reserve_quantities(&request)?;
                 }
+                // A release overwrites the zero-usage record of the attempt. One with a
+                // proven replay keeps its sends and usage, so it is looked up again.
+                let replayed = released
+                    .as_ref()
+                    .filter(|old| old.replay_proof_generation.is_some());
                 let op = Operation {
-                    approvals: Vec::new(),
+                    approvals: released
+                        .as_ref()
+                        .map(Operation::readmitted_approvals)
+                        .unwrap_or_default(),
                     id: id.clone(),
                     run: c.run.clone(),
                     retired: false,
                     superseded_by_outcome_retry: false,
+                    releases: released
+                        .as_ref()
+                        .map_or(0, |old| old.releases.saturating_add(1)),
+                    budget_accounts: accounts,
                     request,
                     state: OperationState::Intent,
                     result: None,
                     settled: false,
                     unknown_usage: false,
                     send_generation: None,
-                    send_count: 0,
-                    replay_proof_generation: None,
+                    send_count: replayed.map_or(0, |old| old.send_count),
+                    body_admission: Some(options.body_admission(c)),
+                    replay_proof_generation: replayed.and_then(|old| old.replay_proof_generation),
                     created_at: now,
                     finished_at: None,
-                    usage_observations: vec![],
+                    usage_observations: replayed
+                        .map(|old| old.usage_observations.clone())
+                        .unwrap_or_default(),
                     unsettled_result: None,
                     lookup_failure: None,
                     recovery: None,
                 };
                 s.operations.insert(id, op.clone());
                 get_mut(s, &c.run)?.settlement = Progress::Pending;
-                Ok(op)
+                Ok((op, Some(commit_fence)))
             })
-            .await;
+            .await
+        };
+        let mut reclaimed = false;
+        let result = loop {
+            let result = reserve(request.clone()).await;
+            if reclaimed
+                || !matches!(
+                    result,
+                    Err(Error::Backpressure | Error::ReservationDenied | Error::BudgetAtLimit)
+                )
+            {
+                break result;
+            }
+            // Admission rolled back. Reclaim expired attempts before making the refusal final.
+            // A candidate that cannot be settled leaves the refusal as the answer.
+            let _ = self
+                .sweep_before_body(&c.run.tenant, None, options.now())
+                .await;
+            reclaimed = true;
+        };
         if result == Err(Error::Backpressure) {
-            self.remember_capacity_wait(c, request_kind, provider_quota_group.as_deref(), now)
-                .await?;
+            self.remember_capacity_wait(
+                c,
+                request_kind,
+                provider_quota_group.as_deref(),
+                options.now(),
+            )
+            .await?;
         }
         if result == Err(Error::ReservationDenied) {
             self.tx(Scope::Run(&c.run, Mode::Budget), |s| {
-                let r = fence(s, c, now, true)?;
+                let r = fence(s, c, options.now(), true)?;
                 if r.spec.budget == ReservationPolicy::EndAccount {
                     s.accounts
                         .get_mut(&r.spec.account)
@@ -1188,6 +1331,21 @@ impl OperationStore for PgStore {
             .await?;
         }
         result
+    }
+    async fn save_model_recovery_proof(
+        &self,
+        c: &Claim,
+        id: &str,
+        proof: RecoveryProof,
+        now: u64,
+    ) -> Result<Operation> {
+        self.tx(Scope::Attempt(&c.run, id, false), |s| {
+            fence(s, c, now, true)?;
+            let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
+            op.set_model_recovery_proof(c, proof, now)?;
+            Ok(op.clone())
+        })
+        .await
     }
     async fn list_operations(&self, h: &RunHandle) -> Result<Vec<Operation>> {
         self.operations(h).await
@@ -1203,27 +1361,86 @@ impl OperationStore for PgStore {
         })
         .await
     }
-    async fn mark_sent(&self, c: &Claim, id: &str, now: u64) -> Result<()> {
-        self.mark_send(c, id, None, now).await
-    }
-    async fn mark_approved_sent(
+    async fn mark_pending_send(
         &self,
         c: &Claim,
         id: &str,
-        approval: &str,
+        approval: Option<&str>,
         now: u64,
+        limit: Option<(u64, String)>,
     ) -> Result<()> {
-        self.mark_send(c, id, Some(approval), now).await
+        self.mark_send(
+            c,
+            id,
+            approval,
+            now,
+            BodyAdmission {
+                generation: c.generation,
+                limit,
+            },
+        )
+        .await
     }
+
+    async fn begin_body(
+        &self,
+        c: &Claim,
+        id: &str,
+        clock: &(dyn Fn() -> Result<u64> + Sync),
+    ) -> Result<()> {
+        self.tx(Scope::Settle(&c.run, id), |s| {
+            let now = clock()?;
+            let run = get(s, &c.run)?.clone();
+            let old = s.operations.get(id).cloned().ok_or(Error::NotFound)?;
+            if old.run != c.run || old.send_generation != Some(c.generation) {
+                return Err(Error::OwnershipLost);
+            }
+            if old.settled
+                || old.retired
+                || old.state != OperationState::Sent
+                || old.body_admission.is_none()
+            {
+                return Err(Error::Closed);
+            }
+            if let Some(reason) = old.body_admission_failure(&run, now) {
+                if old.before_body() {
+                    settle_before_body(s, &run, &old, now, &reason)?;
+                }
+                return Ok(Err(reason.gate_error()));
+            }
+            if let Err(error) = fence(s, c, now, true) {
+                if old.before_body() && error != Error::OwnershipLost {
+                    settle_before_body(s, &run, &old, now, &CloseReason::Abandoned)?;
+                }
+                return Ok(Err(error));
+            }
+            s.operations
+                .get_mut(id)
+                .ok_or(Error::NotFound)?
+                .body_admission = None;
+            Ok(Ok(()))
+        })
+        .await?
+    }
+
     async fn record(&self, c: &Claim, id: &str, result: ExternalResult, now: u64) -> Result<()> {
         result.validate_evidence()?;
+        result.validate_adapter_claims()?;
         let observation = result.clone();
         let status = self
             .tx_record(Scope::Attempt(&c.run, id, true), |s| {
-                let r = fence(s, c, now, false)?;
                 let old = s.operations.get(id).cloned().ok_or(Error::NotFound)?;
                 if old.run != c.run {
                     return Err(Error::PermissionDenied);
+                }
+                // A local rejection before body admission can release this
+                // generation's send even if its lease has just expired.
+                if result == ExternalResult::retryable_not_sent()
+                    && old.send_generation == Some(c.generation)
+                {
+                    settlement_owner(s, c)?;
+                } else {
+                    fence(s, c, now, false)?;
                 }
                 if old.retired {
                     return Err(Error::Closed);
@@ -1268,8 +1485,8 @@ impl OperationStore for PgStore {
                 };
                 let unknown =
                     amount.is_none() && !matches!(result, ExternalResult::Accepted { .. });
-                for id in ancestors(s, &r.spec.account)? {
-                    let a = s.accounts.get_mut(&id).unwrap();
+                for id in &old.budget_accounts {
+                    let a = s.accounts.get_mut(id).ok_or(Error::NotFound)?;
                     if old.unknown_usage {
                         a.unknown -= 1;
                     }
@@ -1306,6 +1523,13 @@ impl OperationStore for PgStore {
                 op.finished_at = Some(now);
                 if amount.is_some() || old.request.kind.uses_send_slot() {
                     s.slots.remove(id);
+                }
+                if op.state == OperationState::Applied && op.settled && old.request.outcome_retry {
+                    runtrell::budget::settle_superseded_model(
+                        &mut s.operations,
+                        &mut s.accounts,
+                        &old,
+                    )?;
                 }
                 if !old.superseded_by_outcome_retry {
                     if let ExternalResult::Accepted { external_id } = result {
@@ -1512,12 +1736,14 @@ impl PgStore {
                 if h != c.run && matches!(get(s, &h)?.state, RunState::Terminal(_)) {
                     continue;
                 }
-                let outstanding = s.operations.values().any(|op| op.run == h && !op.settled);
                 let r = get_mut(s, &h)?;
                 if !matches!(r.state, RunState::Terminal(_)) {
                     r.state = RunState::Terminal(t.clone());
                     r.revision += 1;
                 }
+                settle_run_before_body(s, &h, now)?;
+                let outstanding = s.operations.values().any(|op| op.run == h && !op.settled);
+                let r = get_mut(s, &h)?;
                 if outstanding {
                     r.stop = Progress::Pending;
                     r.cleanup = Progress::Pending;

@@ -1,4 +1,4 @@
-# PostgreSQL adapter (schema 11)
+# PostgreSQL adapter (schema 12)
 
 Phase seals are stored on the Run row. The seal transaction retires previous
 attempt payloads under the Run lock, releases the old claim and slot, and queues
@@ -65,12 +65,15 @@ complete idempotent `RunPayloadStore` then erases every tree member; only after
 that succeeds does a second transaction mark them `done`. A failure leaves
 `pending` for retry with the same complete backend set. See
 [Run erasure](erasure.md) for the ownership boundary and retained accounting data.
-The erasure role needs SELECT/UPDATE on `runs` and `attempts`, SELECT/DELETE on
-`late_results`, `executions`, `slots` and `queue_entries`, and SELECT/UPDATE on
-`capacity_slots`. It also needs SELECT and UPDATE(`receipt`) on `owner_receipts`
-to redact opaque SVG usage JSON; the trigger permits only that deterministic
-redaction for the matching `pending` Run. Grant this permission to the trusted
-erasure role. Ordinary workers retain their SELECT/INSERT-only receipt privileges.
+The erasure role needs USAGE on the schema and SELECT on `schema_config` to
+attach through `PgStore::connect`. Grant it SELECT and UPDATE on `runs`,
+`attempts`, and `capacity_slots`, plus SELECT on `attempt_accounts`. It needs
+SELECT and DELETE on `late_results`, `executions`, `slots`, and `queue_entries`,
+and UPDATE(`key`) on `slots` to lock slot rows. Grant SELECT and UPDATE(`receipt`)
+on `owner_receipts` and EXECUTE on `erase_receipt_payload(jsonb)` for redaction.
+The trigger permits only the deterministic redaction for the matching
+`pending` Run. Ordinary workers retain their SELECT/INSERT-only receipt
+privileges.
 
 `owner_receipts(key PRIMARY KEY, receipt JSONB)` stores causal evidence,
 independent of subsequent Run state. The adapter INSERTs/SELECTs these rows and,
@@ -87,7 +90,7 @@ host responsibility, including retention (no receipt GC API is provided).
 Both owner operations serialize by schema + command key using a transaction advisory
 lock before reading the receipt, including an absent key. An existing receipt is
 checked and returned without consulting or locking the current Run or accounts.
-For a new key, the established session → Run → sorted ancestor account lock order
+For a new key, the established session → Run → sorted budget account lock order
 is retained, and outstanding operations and relevant slots are loaded under the
 Run lock. Resume evaluates cancellation/revision/hold/claim/deadline/operations and
 budget checks after acquiring those locks, then saves the effect and receipt in
@@ -100,6 +103,11 @@ back that savepoint. Standalone methods use READ COMMITTED; hosts using stronger
 isolation must handle serialization errors/retry their outer transaction. Receipt
 lookup after a crash does not imply the outer transaction committed until the
 receipt is visible from an independent connection.
+
+The attempt record stores model and compaction input as JSON text inside the
+request column. Reading an attempt restores the input from that text so that
+JSONB key ordering and numeric normalization cannot change bytes used by a
+recovery proof.
 
 Storage failure events are emitted at the PostgreSQL adapter boundary. Each event records a static operation identifier, a five-character SQLSTATE when available, an allowlisted failure class, and a generated correlation ID for that diagnostic event. The public storage errors carry no diagnostic payload; hosts must attach a safe request/run correlation field on the active tracing span when they need to group events across a request. The adapter does not log SQL text, bound values, database message or DETAIL, error Display/Debug output, connection strings, or input data.
 
@@ -127,7 +135,7 @@ The host owns the `PgPool` and tracing subscriber. It must disable sqlx statemen
 
 For example, a `tracing_subscriber::filter::Targets` filter can set `sqlx` to `LevelFilter::OFF` while enabling `runtrell_postgres::storage` at `LevelFilter::ERROR`. The `sqlx` target prefix covers query and `sqlx::postgres::notice` events. `storage_canary_host_filter_suppresses_sqlx_query_and_notice` exercises this at a TRACE default level with both canary SQL and a PostgreSQL warning.
 
-Provision database schema version 11 in an empty schema. The Run and checkpoint wire schema remains version 1.
+Provision database schema version 12 in an empty schema. The Run and checkpoint wire schema remains version 1.
 
 Call `PgStore::initialize` with a schema owner role to apply migrations, store
 the capacity configuration and seed shared permits in one transaction. To
@@ -155,10 +163,10 @@ and owner-authorized settlement retain their existing lifecycle.
 
 ## 接続専用入口（connect）と必要権限
 
-`connect(pool, schema, capacity)` verifies schema version 11 and matching
+`connect(pool, schema, capacity)` verifies schema version 12 and matching
 capacity in `schema_config`. It checks for the required tables and columns
 through the PostgreSQL catalog. A missing required table or column returns
-`NotFound`. Initialize version 11 in a fresh schema.
+`NotFound`. Initialize version 12 in a fresh schema.
 
 | 状況 | 結果 |
 |---|---|
@@ -185,8 +193,15 @@ connect自体に必要な権限は次の2つだけで、CREATE・ALTER・ownersh
 | sessions | 衝突しないtenant/session key、受付sequence、context_revision |
 | attempts | 安定attempt ID、request/intent、送信世代/回数、result、external ID、usage観測、unsettled_result。Run/操作key/attempt unique、Runへの直接FK、Run未精算index。論理操作keyと有料attemptは区別する |
 | budget_accounts | 親口座、上限・予約・実費の各Amount、unknown件数、exhausted、tokens/costそれぞれの警告配送済み閾値 |
-| attempt_accounts | begin時のattempt/全祖先口座の帰属参照だけを保持。2列の複合PKと両方へのFK、口座検索index。予約・usage・unknown/settledは複写しない |
-| budget_entries（view） | attempt_accountsとattemptsのJOINから予約・usage・unknown/settledを導出。現在残高はbudget_accountsの原子的な累積値を使う |
+| attempt_accounts | One attribution row per distinct reserved account, including the Run account, selected shared accounts, and all their ancestors. The composite primary key and foreign keys preserve the association, and the account index supports account-level lookup. |
+| budget_entries (view) | Joins attribution rows with attempts to report reserved amounts, usage, and settlement state. Read current balances from `budget_accounts`. |
+
+Unreleased attempts carry their reservation generation and fixed preparation
+limit in `attempts.body_admission`. The first body release and zero-usage
+settlement use the same Run and attempt locks. An expiry sweep rechecks eligible
+rows under those locks before returning account reservations and slot permits.
+Claim takeover and service handoff also settle unreleased attempts under the
+Run lock.
 | slots | 保持key/kind/tenant/Run。key unique、Run/kind検索index |
 | capacity_slots | scope/ordinalごとの有限permitとholder。global・tenant・Runのkind別、queueのglobal・tenant別。空きpermitの部分index、holder検索index |
 | queue_entries | 安定key、挿入順sequence、tenant、優先度、deadline。tenant/優先度/順序とdeadlineのindex |
@@ -197,14 +212,22 @@ connect自体に必要な権限は次の2つだけで、CREATE・ALTER・ownersh
 
 単一の`records(kind,key,data)`台帳は廃止する。revision、generation、sequence、時刻、状態などをentityごとの列に分け、spec・checkpoint・message・request・result・Amountなどの構造化値にはJSONBを使う。tenant、受付key、session、親、ownerの検索列は同じ正本からのgenerated列であり、二重書込みしない。
 
-通常の更新は対象Runだけを読む。mark_sent/observe_result/proven_unsentは対象attempt、beginは対象論理操作のattempt群、recordは対象attemptと同Runの未精算attempt、finalize/listは対象Runのattempt群を読む。予算処理は対象口座と全祖先、session検査は当該sessionと先行未完了Runを最大1件読む。取消伝播は対象部分木だけを読む。queue全体の配列復元はしない。`queue_len`/`slot_count`の集計と`recovery_candidates`は明示的な管理用検索である。
+Updates are scoped to the target Run. Dispatch and observation read the target
+attempt. Reservation reads the attempts for the logical operation. Recording
+results reads the target and the Run's unsettled attempts. Finalization and
+listing read the Run's attempts. Budget updates read the accounts participating
+in the transition. Session checks read the session and at most one earlier
+unfinished Run. Cancellation propagation reads the target subtree.
+`queue_len`, `slot_count`, and `recovery_candidates` explicitly query across Runs.
 
 ## lock順序
 
 1. 受付identityだけのadvisory lock（start/admit_child）。
 2. 該当session行（sessionの新規業務/確定）。子受付は親/子のsessionをID昇順で先にlockする。
 3. 対象Run行を`FOR UPDATE`。取消・期限/予算終端およびフェーズ付き親の非成功終端の伝播は親から子へlockし、各親のlock取得後に子を検索する。子受付も親行をlockするので、検索中に子孫が抜け落ちない。
-4. 対象口座と全祖先のIDを不変の親参照から取得し、**口座ID昇順**の一つのSELECTで`FOR UPDATE`。階層の深さによらず全呼出しが同じ順序を使う。
+4. Lock the participating budget accounts with one `SELECT … FOR UPDATE` in
+   ascending account ID order. New reservations expand account chains through
+   immutable parent links. Settlement uses the account IDs stored on the attempts.
 5. 更新対象slot/queue、容量permit。slotの直接操作はslot keyだけのadvisory lockも使う。
 
 checkpoint/renewは口座・容量のlockを取らない。全Run共通の更新lockは存在しない。schemaのadvisory lockは`initialize`のDDL初期化時だけ使う。connectはlockしない。
@@ -230,7 +253,7 @@ queueの期限切れentryと通常entryは`FOR UPDATE SKIP LOCKED`で選ぶ。�
 | claim | owner/generation/lease、Run revision、active slotとqueue除去 |
 | renew | Run行のlock下で現行owner/generation/expiryを検査し、ownerのlease_untilだけを延長。同じclaimのphase sealによる解放を確認できれば`Released`を返す。いずれもRun revisionを維持 |
 | begin | 現owner/取消/期限/session、全祖先予約、attempt intent、帰属参照、kind別slot |
-| mark_sent | 現ownerと新規業務のfence、送信世代/回数、再送保証の世代/scope/期限 |
+| mark_pending_send | 現ownerと新規業務のfence、送信世代/回数、再送保証の世代/scope/期限 |
 | 結果 | 同値二重精算no-op/異値拒否、result/usage、全祖先の精算・unknown、slot解放、配送状態 |
 | wait | Waitingの保存と親の実行用Run slot/permit解放。ChildRun/有料operationのslot・未精算予約は保持 |
 | checkpoint | schema検査、Run revision CAS、履歴/cursor |
@@ -249,9 +272,24 @@ external APIs remain outside the storage contract.
 
 古いownerのrecord/observe_resultは`late_results`へ耐久保存した後OwnershipLostを返し、残高・slot・成功状態に反映しない。現ownerが照合する。終端Runも残存slot・未完了cleanup/精算から再発見する。
 
-`observe_result`で現ownerのfenceとRun/attempt帰属を検証して保存した完全なApplied/Failedは、driverのdispatch/reconcileがlookupより先に再利用する。十分性は保存されたrequestのprice・quantityとusageから判定し、欠測を0とはしない。不正なusage観測も精算根拠にはせず保持し、後から正しいlookup結果で補える。完全な保存結果は異値observe/recordで置換できず、proven_unsent/mark_sentによる再送も拒否する。現在のclaimと認可を再検証したrecordだけが全祖先を一回精算する。旧ownerのlate_resultsはこの経路に含めない。DBとControlStoreは信頼境界内であり、DB管理者の直接改ざんの検出は保証しない。
+`observe_result`で現ownerのfenceとRun/attempt帰属を検証して保存した完全なApplied/Failedは、driverのdispatch/reconcileがlookupより先に再利用する。十分性は保存されたrequestのprice・quantityとusageから判定し、欠測を0とはしない。不正なusage観測も精算根拠にはせず保持し、後から正しいlookup結果で補える。完全な保存結果は異値observe/recordで置換できず、proven_unsent/mark_pending_sendによる再送も拒否する。現在のclaimと認可を再検証したrecordだけが全祖先を一回精算する。旧ownerのlate_resultsはこの経路に含めない。DBとControlStoreは信頼境界内であり、DB管理者の直接改ざんの検出は保証しない。
 
-精算後はresultを正本とし、usage_observationsとunsettled_resultの重複を解放する。未精算の部分usage/結果は維持し、Unknown/Acceptedによる後続観測では上書きしない。late_resultsの保持期限・GCは決めない。attempt_accountsのFKにより、未精算・精算済みattemptと帰属先口座の削除制限を維持する。attemptsのRun FKと口座parentのFKも維持する。帰属参照はbeginの同じtransactionで全祖先分を一度だけ挿入し、送信・観測・精算では更新しない。完全導出だけでは失うattempt削除制限をこの小さい参照で守る。APIはRunの口座と口座parentを変更せず、GC APIは提供しない。口座別view照会には口座indexを使えるが、現在残高取得にはaccount/lock_account_inを使う。
+The settled result is authoritative. Settlement clears redundant usage
+observations and unsettled results. Pending attempts retain partial evidence
+across later unknown or accepted observations. The host controls late-result
+retention. The `attempt_accounts` rows are inserted in the reservation transaction
+for the effective account set and remain through send, recovery, and settlement.
+Only the admission of an attempt that its worker released unsent may replace
+them, when the shared account selection differs; workers need DELETE on
+`attempt_accounts` for that.
+Their foreign keys prevent removing referenced attempts or accounts. The Run
+and parent-account foreign keys also remain in force. The API keeps the Run
+account and account parents fixed. Use `account` or `lock_account_in` for
+current balances.
+`budget_entries` can report `settled = true` with SQL `NULL` usage for an
+unconfirmed attempt settled at its reservation. For reconciliation, attribute
+the original reserved tokens, cost, and quantities to each saved account as
+used. The view records the absence of a provider usage receipt.
 
 ## 検証と性能計測
 
@@ -294,11 +332,15 @@ Memory/Pgに同一6件の契約suiteを適用する（固定入力/identity、CA
 ## 予算・受付方針
 
 PostgreSQL stores account policy, extra quantity reservations and usage, and
-delivered warnings in JSONB columns on `budget_accounts`. It updates the
-accounts in the same transaction and follows the existing ancestor lock order.
+delivered warnings in JSONB columns on `budget_accounts`. A new reservation
+locks the Run and selected shared account chains in account ID order, then
+saves the effective set in `attempt_accounts` with the intent and balances.
+It checks any selection window after acquiring account and capacity locks and
+commits the checked timestamp with the attempt. Release and settlement lock the stored accounts in the same order. Successful
+replacement settlement can also lock the original attempt's accounts.
 Run policy lives in the spec. Priority and fairness weight live in
 `queue_entries.scheduling`. The scheduler uses the same `budget::queue_index`
-as the memory store. Provision schema 11 in an empty namespace.
+as the memory store. Provision schema 12 in an empty namespace.
 
 ## Host-owned transaction
 

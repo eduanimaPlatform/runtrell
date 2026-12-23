@@ -393,7 +393,7 @@ fn text(request: ModelRequest) -> PreparedModelRequest {
 #[tokio::test]
 async fn provider_http_error_exposes_safe_typed_diagnostic() {
     let _outcomes = runtrell::test_outcomes::guard();
-    let secret = "sk-SYNTHETIC-NEVER-EXPOSE";
+    let secret: &str = "sk-SYNTHETIC-NEVER-EXPOSE";
     let (url, server) = server(
         400,
         "",
@@ -912,7 +912,7 @@ async fn repeated_overload_http_stops_after_three_attempts_with_all_unknowns_hel
 #[tokio::test]
 async fn provider_diagnostic_rejects_hostile_fields_and_non_json_body() {
     let _outcomes = runtrell::test_outcomes::guard();
-    let secret = "sk-SYNTHETIC-NEVER-EXPOSE";
+    let secret: &str = "sk-SYNTHETIC-NEVER-EXPOSE";
     let (url, server) = server(
         401,
         "",
@@ -3730,7 +3730,7 @@ async fn responses_worker_stop(stop_after_body: bool) {
     }));
     let mut replies = vec![count.clone()];
     if !stop_after_body {
-        // The replacement counts tokens again for the saved intent.
+        // The attempt admitted again counts tokens again.
         replies.push(count);
     }
     replies.push(answer);
@@ -3813,10 +3813,17 @@ async fn responses_worker_stop(stop_after_body: bool) {
         assert!(original.settled && original.send_count == 1);
         assert_eq!(balance.used.tokens, 15);
     } else {
-        assert!(original.is_unsent_intent(), "{original:?}");
-        assert_eq!(balance.reserved, original.request.reserve);
+        assert!(original.settled, "{original:?}");
+        assert_eq!(balance.reserved, Amount::default());
         assert_eq!(balance.used, Amount::default());
         assert!(record.completion.is_none());
+    }
+    if !stop_after_body {
+        assert!(original.released_by_worker(), "{original:?}");
+        assert!(matches!(
+            &original.result,
+            Some(ExternalResult::Failed { code, .. }) if code == "WORKER_STOPPED_BEFORE_SEND"
+        ));
     }
     if record.state != RunState::Terminal(Terminal::Succeeded) {
         runtime.clock.set(claim.lease_until);

@@ -1,5 +1,6 @@
 use runtrell::test_outcomes::{OutcomeException, expect_operations};
 use runtrell::{memory::MemoryStore, *};
+use runtrell_testkit::SendBody;
 use runtrell_testkit::*;
 use serde_json::json;
 use std::sync::{

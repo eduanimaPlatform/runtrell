@@ -3,8 +3,8 @@
 use crate::{
     ApprovalDecision, ApprovalRequest, ApprovalRoute, CancellationStatus, Claim, Clock,
     ControlStore, Event, EventKind, Finalizer, ItemUpdate, ModelPort, ObservationStream, Operation,
-    OperationKind, Policy, Progress, Result, RunHandle, RunRecord, RunState, Runtime, Terminal,
-    TerminalStatus, Tool, Validator, committed_observations,
+    OperationKind, Policy, Progress, Result, RunHandle, RunRecord, RunState, Runtime,
+    SharedBudgetSelection, Terminal, TerminalStatus, Tool, Validator, committed_observations,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -139,6 +139,15 @@ impl<P: Policy> Policy for AcpPolicy<P> {
         request: &crate::DispatchRequest,
     ) -> Result<Option<String>> {
         self.inner.provider_quota_group(run, request)
+    }
+
+    async fn shared_budget_accounts(
+        &self,
+        run: &RunRecord,
+        request: &crate::DispatchRequest,
+        now: u64,
+    ) -> Result<SharedBudgetSelection> {
+        self.inner.shared_budget_accounts(run, request, now).await
     }
 
     fn allow_model_outcome_retry(&self, run: &RunRecord, request: &crate::DispatchRequest) -> bool {

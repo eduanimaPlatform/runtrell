@@ -20,6 +20,27 @@ account creation. Unknown reservations remain held until settlement. Recording a
 send releases its concurrency permits independently of its reservation. Finalization still requires settled operations,
 current owner, current revisions, and a trusted receipt.
 
+For each new dispatch attempt, the host can select shared accounts through
+`Policy::shared_budget_accounts`. Hosts using the operation store directly
+can supply the IDs in `DispatchRequest::shared_budget_accounts`. A host can
+attach a half-open validity window in Unix milliseconds using its runtime Clock.
+The store checks the window against the recorded reservation time while holding
+the admission locks. On a mismatch, it rolls back admission and returns
+`SelectBudgetAgain`. The driver makes at most three selections for one dispatch.
+Under `Shrink`, a model request awaiting a quote carries a provisional reserve
+and output limit during account selection. The final amounts depend on the
+locked balances of the selected and Run account chains.
+The host defines the windows and account IDs. The store atomically reserves
+against the Run account, the selected accounts, and their ancestors. Each distinct account is charged once.
+Selected accounts must belong to the Run tenant or be global.
+
+The reservation stores the effective account set. Dispatch recovery, release,
+unknown usage, and settlement use that set even after the host changes its
+selection. A separately billed attempt selects again and still draws from the
+same Run account. Run admission and the standalone remaining-budget query
+use the Run account chain. Attempt admission also checks the selected shared
+accounts and their ancestors.
+
 For a bundled provider, the driver records the catalog revision, digest,
 binding, usage rules and price snapshots with the reservation. A binding with
 several reachable OpenRouter endpoints pins each price, reserves the highest
@@ -97,7 +118,7 @@ a shared priority streak, preserving the existing bounded priority burst. Equal 
 burst the oldest lower priority entry is selected. No business purpose string is
 interpreted by the scheduler.
 
-Every unknown retains its full reservation. An Accepted operation with an
+Unknown attempts retain their full reservation by default. An Accepted operation with an
 explicit zero upper bound and no reserved quantities need not block the account.
 Its receipt must still be confirmed before Run finalization. Send permits are
 released when the acceptance is recorded. A resource lifetime slot, such as a
@@ -107,15 +128,14 @@ the incomplete result and usage observation are saved; malformed subsets return
 Invalid. Memory and Postgres implement this same contract.
 
 
-The driver computes the final model max_output and reservation once as one quote.
-A competing Run cannot replace just the reserved amount with a smaller quote.
-If atomic admission loses a race under Shrink, the driver returns Waiting("budget
-requote") without sending, releases its active Run slot, and recomputes both values
-on resume. No operation intent was admitted. Other denial policies retain their
-ordinary refusal/wait behavior. Input estimation is performed before this final
-quote and must bound the finalized request. The shared Memory/Postgres
-`model_quote_race` contract inserts a reservation by another Run between quoting
-and admission, then checks the resumed request and reservation together.
+For Shrink, the store computes the model output cap and reservation together
+under the admission locks. Each balance dimension uses the lowest remaining
+amount across the effective accounts. Input estimation precedes admission and
+bounds the finalized request. The driver sends the stored output cap. If the
+cap would fall below the minimum, or an unchanged charge such as a quantity
+exceeds a limit, the store refuses the reservation and the driver ends the Run
+under Shrink. A separately billed model outcome replacement retains the original
+quote and must reserve the full amount.
 
 Persisted complete results are recovered through the original attempt before a
 provider lookup. The store fences observations at write time and checks the
@@ -157,7 +177,7 @@ ID in `ExternalResult::Applied.external_id` and its confirmed absolute expiry
 in `Usage.resource_expires_at_ms`. `DispatchRequest::extend_resource` makes one
 distinct extension attempt per settled source lease. Admission checks the source
 receipt, Run, provider target and account binding, then reserves the incremental
-charge across all ancestor accounts. The adapter sends one operation for that
+charge across the accounts pinned by the reservation. The adapter sends one operation for that
 resource with the pinned absolute expiry and a provider-enforceable bound for
 the newly billable work. Driver dispatch applies the normal send fence; a lease
 that expired before the first send can be aborted and its unused reservation
@@ -173,11 +193,12 @@ The bundled provider adapters currently have no verified mutable cache,
 container or session binding.
 [OpenAI container expiration](https://developers.openai.com/api/docs/guides/tools-code-interpreter#expiration).
 
-After cancellation, reconciliation releases a never-sent model or compaction Intent under the
-worker claim before calling any adapter. The failed audit record has zero
-usage, and the transaction releases the attempt's slot and reservations in
-every ancestor account. A sent or observed attempt retains its ordinary
-settlement path.
+The store closes an attempt with zero usage when preparation fails or its
+deadline or claim ends before body release. The same transaction writes the
+failed audit record and returns the slot and every account reservation. The
+store also checks for expired attempts at claim transitions and before admitting
+a reservation, so a dropped driver cannot strand the accounting. A committed
+body release retains ordinary settlement and recovery.
 
 ## Price lines and owner settlement recovery
 
@@ -210,7 +231,19 @@ keeps the original reservation. An additional model send, when eligible, uses
 its own reservation. Tool results are the saved receipt itself, so a saved tool
 result is complete.
 
-**Settling never resumes execution.** `settle_recovered` also leaves the Run under an operator hold: for a non-terminal Run it sets `Waiting(OPERATOR_ACTION_WAIT)` and clears the owner, so an old claim holder's next fence fails (`OwnershipLost`). While the hold stands, `claim` keeps the state, every new-work fence (`check(.., true)`, `begin`, `mark_sent`, `checkpoint`) returns `Closed`, `wait` cannot overwrite it, and `drive` returns the record without a lookup or send. Only the separate owner action `OperationStore::resume_held(run, expected_revision, command, now)` lifts it; the Run becomes `Queued` and a worker must claim it. A terminal Run is left as it is. The transactional checks and immutable retry contract are defined in [api.md](api.md#owner-command-receipts).
+All accounts on the original reservation must opt in via
+`AccountPolicy::settle_superseded_model_at_reservation` for reservation settlement.
+When the separately reserved model or compaction attempt is durably Applied
+with settled usage, its
+original `RecoveryUnconfirmed / DispatchRecorded` attempt moves from reserved
+to used at its original token, cost and quantity reservation. Both settlements
+commit together, including when the replacement's saved result requires owner
+settlement. The original outcome remains Unknown and is eligible for
+transcript purge. Provider allowances are independent: only verified billing
+evidence consumes an allowance. Late delivery cannot replace this settlement.
+A failed or ambiguous replacement leaves the original reservation intact.
+
+**Settling never resumes execution.** `settle_recovered` also leaves the Run under an operator hold: for a non-terminal Run it sets `Waiting(OPERATOR_ACTION_WAIT)` and clears the owner, so an old claim holder's next fence fails (`OwnershipLost`). While the hold stands, `claim` keeps the state, every new-work fence (`check(.., true)`, `begin`, `mark_pending_send`, `checkpoint`) returns `Closed`, `wait` cannot overwrite it, and `drive` returns the record without a lookup or send. Only the separate owner action `OperationStore::resume_held(run, expected_revision, command, now)` lifts it; the Run becomes `Queued` and a worker must claim it. A terminal Run is left as it is. The transactional checks and immutable retry contract are defined in [api.md](api.md#owner-command-receipts).
 
 A fresh resume checks every ancestor account under its accounting lock. Unknown
 usage obeys `continue_with_unknown`; exhaustion or reached used limits refuse it.
@@ -229,7 +262,7 @@ every measured counter and model identity. A custom metering operation
 supplies its evidence-based `Price` and preserves any known component amounts.
 The original usage remains in the audit.
 It then settles the original operation in one transaction: releases the reservation
-and unknown mark, charges the corrected amount to every ancestor account, replaces the saved
+and unknown mark, charges the corrected amount to every account on the reservation, replaces the saved
 result's usage, and stores `Operation.recovery` with the old usage, price basis, new usage,
 amount and Unix-millisecond time. It makes no provider call and takes no Run claim, so callers
 authorize the operator first. Its result is an `OwnerReceipt` containing the settlement

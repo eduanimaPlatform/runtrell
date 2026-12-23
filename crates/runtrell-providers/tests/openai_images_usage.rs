@@ -198,9 +198,11 @@ fn img26_owner_recovery_prices_author_without_losing_known_image_cost() {
     assert_eq!(stored.micro_usd, Some(1870));
     assert_eq!(stored.amount(), Err(Error::UsageUnknown));
     let op = Operation {
+        budget_accounts: Vec::new(),
         approvals: Vec::new(),
         retired: false,
         superseded_by_outcome_retry: false,
+        releases: 0,
         id: "svg-op".into(),
         run: cfg.run.clone(),
         request: runtrell::DispatchRequest::new(
@@ -221,6 +223,7 @@ fn img26_owner_recovery_prices_author_without_losing_known_image_cost() {
         unknown_usage: true,
         send_generation: Some(1),
         send_count: 1,
+        body_admission: None,
         replay_proof_generation: None,
         created_at: 0,
         finished_at: Some(1),
@@ -336,9 +339,11 @@ fn img26_zero_cache_prices_image_and_author_evidence() {
     old.unknown_reason = Some(images_usage::REASON_CACHED_UNREPORTED.into());
     old.price_evidence = None; // owner derives evidence from the verified price
     let op = Operation {
+        budget_accounts: Vec::new(),
         approvals: Vec::new(),
         retired: false,
         superseded_by_outcome_retry: false,
+        releases: 0,
         id: "img26".into(),
         run: cfg.run.clone(),
         request: runtrell::DispatchRequest::new(
@@ -359,6 +364,7 @@ fn img26_zero_cache_prices_image_and_author_evidence() {
         unknown_usage: true,
         send_generation: Some(1),
         send_count: 1,
+        body_admission: None,
         replay_proof_generation: None,
         created_at: 0,
         finished_at: Some(1),

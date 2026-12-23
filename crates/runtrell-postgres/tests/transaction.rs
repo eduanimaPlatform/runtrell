@@ -2,6 +2,7 @@
 use runtrell::test_outcomes::{OutcomeException, expect_operations};
 use runtrell::*;
 use runtrell_postgres::PgStore;
+use runtrell_testkit::SendBody;
 
 async fn open() -> (sqlx::PgPool, String, PgStore) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");

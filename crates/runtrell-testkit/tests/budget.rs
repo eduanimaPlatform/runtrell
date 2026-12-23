@@ -70,3 +70,53 @@ fn external_job_preparation() {
         std::sync::Arc::new(runtrell::memory::MemoryStore::default()),
     ));
 }
+
+#[test]
+fn shared_budget_race() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(budget_contracts::shared_budget_race(std::sync::Arc::new(
+        runtrell::memory::MemoryStore::default(),
+    )));
+}
+
+#[test]
+fn shared_budget_attempts() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let store = runtrell::memory::MemoryStore::default();
+    block_on(budget_contracts::shared_budget_attempts(
+        store.clone(),
+        async move || store,
+    ));
+}
+
+#[test]
+fn selected_account_shrink() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(budget_contracts::selected_account_shrink(
+        std::sync::Arc::new(runtrell::memory::MemoryStore::default()),
+    ));
+}
+
+#[test]
+fn slow_shared_account_selection() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(budget_contracts::slow_shared_account_selection(
+        std::sync::Arc::new(runtrell::memory::MemoryStore::default()),
+    ));
+}
+
+#[test]
+fn request_bound_recovery() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let mut capacity = runtrell::Capacity::default();
+    capacity.global.insert(runtrell::OperationKind::Model, 1);
+    capacity.global.insert(runtrell::OperationKind::Tool, 1);
+    capacity
+        .global
+        .insert(runtrell::OperationKind::Compaction, 1);
+    let store = std::sync::Arc::new(runtrell::memory::MemoryStore::new(capacity));
+    block_on(budget_contracts::request_bound_recovery(
+        store.clone(),
+        store,
+    ));
+}

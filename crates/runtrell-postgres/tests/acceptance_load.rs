@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use runtrell::*;
 use runtrell_postgres::{PgStore, WorkerResources};
+use runtrell_testkit::SendBody;
 use runtrell_testkit::*;
 use serde_json::json;
 use sqlx::PgPool;
@@ -758,7 +759,13 @@ async fn racing_takeover_dispatch_and_finalization_preserves_cancelled_job_settl
             2
         }
         Err(Error::Closed | Error::OwnershipLost) => {
-            store.abort_unsent(&winner, &intent.id, now).await.unwrap();
+            let saved = store
+                .operation(&run, &intent.request.key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.id, intent.id);
+            assert!(saved.settled);
             0
         }
         Err(error) => panic!("unexpected dispatch outcome: {error}"),

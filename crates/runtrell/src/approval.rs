@@ -109,7 +109,9 @@ impl Operation {
                 if let Some(previous) = self.approvals.last_mut()
                     && previous.request.send_count == self.send_count
                 {
-                    if previous.request.generation != claim.generation {
+                    if previous.request.generation != claim.generation
+                        || previous.decision == Some(ApprovalDecision::Superseded)
+                    {
                         if rejected {
                             return Err(Error::Conflict);
                         }
@@ -229,6 +231,19 @@ impl Operation {
                 _ => false,
             }
         })
+    }
+
+    /// Resolve an outstanding approval when its attempt closes before dispatch.
+    #[doc(hidden)]
+    pub fn close_unsent_approval(&mut self, now: u64) {
+        if let Some(entry) = self.approvals.last_mut()
+            && entry.request.send_count == self.send_count
+            && entry.decision.is_none()
+            && now >= entry.request.deadline
+        {
+            entry.decision = Some(ApprovalDecision::Expired);
+        }
+        self.cancel_pending_approval();
     }
 
     #[doc(hidden)]

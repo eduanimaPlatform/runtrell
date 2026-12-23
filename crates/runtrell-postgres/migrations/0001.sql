@@ -1,7 +1,7 @@
 -- Schema 11 is a fresh schema; no upgrade of prior schemas.
 CREATE TABLE IF NOT EXISTS {{schema}}.schema_config (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-    version integer NOT NULL CHECK (version = 11), capacity jsonb NOT NULL
+    version integer NOT NULL CHECK (version = 12), capacity jsonb NOT NULL
 );
 CREATE TABLE IF NOT EXISTS {{schema}}.runs (
     handle jsonb NOT NULL,
@@ -58,11 +58,13 @@ CREATE TABLE IF NOT EXISTS {{schema}}.attempts (
     send_generation numeric(20,0), send_count bigint NOT NULL,
     replay_proof_generation numeric(20,0), created_at numeric(20,0) NOT NULL,
     finished_at numeric(20,0), usage_observations jsonb NOT NULL, unsettled_result jsonb, lookup_failure jsonb,
-    recovery jsonb,
+    recovery jsonb, body_admission jsonb, releases bigint NOT NULL DEFAULT 0,
     approvals jsonb NOT NULL DEFAULT '[]'::jsonb,
     UNIQUE(tenant,run_id,operation_key,attempt),
     FOREIGN KEY(tenant,run_id) REFERENCES {{schema}}.runs(tenant,id)
 );
+CREATE INDEX IF NOT EXISTS attempts_awaiting_body ON {{schema}}.attempts(tenant,run_id)
+    WHERE NOT settled AND NOT retired AND body_admission IS NOT NULL;
 -- Immutable attribution only: preserve referential integrity without copying
 -- reservation, usage or settlement state to every ancestor account.
 CREATE TABLE IF NOT EXISTS {{schema}}.attempt_accounts (

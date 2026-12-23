@@ -2,6 +2,7 @@
 //! Contracts for an Applied operation whose usage cannot settle: the Run reaches an
 //! explicit operator-action wait instead of re-asking forever, and the owner can settle
 //! the original operation once, idempotently and without a provider send.
+use crate::SendBody;
 use crate::image_contracts::{FakeImages, resolver};
 use crate::*;
 use runtrell::test_outcomes::{ExpectedOutcome, OutcomeException, expect, expect_operations};

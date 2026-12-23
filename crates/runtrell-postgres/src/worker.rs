@@ -185,9 +185,14 @@ async fn advance(
     let yielded = tokio::select! {
         biased;
         outcome = renew_until_released(&control, claim.clone(), clock.as_ref(), lease) => {
-            return outcome;
+            // The store settles expired bodies under the admission fence.
+            Err(outcome)
         }
-        outcome = handler.advance(claim.clone(), resources, stop) => outcome?,
+        outcome = handler.advance(claim.clone(), resources, stop) => Ok(outcome),
+    };
+    let yielded = match yielded {
+        Ok(outcome) => outcome?,
+        Err(outcome) => return outcome,
     };
     match control
         .handoff(&claim, &yielded.reason, yielded.ready_at, clock.now())
@@ -210,16 +215,20 @@ async fn renew_until_released(
     loop {
         let (started, outcome) = tokio::select! {
             biased;
-            _ = clock.wait_until(claim.lease_until) => return Err(Error::OwnershipLost),
+            _ = clock.wait_until(claim.lease_until) => {
+                let now = clock.now();
+                // The confirmed lease has elapsed. Allow a bounded read for a
+                // concurrent renewal, without holding a handler during a storage outage.
+                let run = tokio::time::timeout(heartbeat, control.check(&claim, now, false))
+                    .await.map_err(|_| Error::OwnershipLost)??;
+                claim = run.owner.ok_or(Error::OwnershipLost)?;
+                continue;
+            },
             result = async {
                 sleep_until(next).await;
                 let started = Instant::now();
                 let now = clock.now();
-                let result = if now < claim.lease_until {
-                    control.renew(&claim, now, lease).await
-                } else {
-                    Err(Error::OwnershipLost)
-                };
+                let result = control.renew(&claim, now, lease).await;
                 (started, result)
             } => result,
         };

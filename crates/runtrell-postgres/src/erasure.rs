@@ -152,16 +152,18 @@ impl PgStore {
                 ));
             }
             let attempts: Vec<Value> = sqlx::query_scalar(&format!(
-                "SELECT to_jsonb(a) FROM {}.attempts a WHERE tenant=$1 AND run_id=$2 ORDER BY id FOR UPDATE", self.schema
+                "SELECT {} FROM {}.attempts a WHERE tenant=$1 AND run_id=$2 ORDER BY id FOR UPDATE",
+                self.attempt_projection("a"),
+                self.schema
             ))
-            .bind(&record.handle.tenant).bind(&record.handle.id)
-            .fetch_all(&mut *tx).await.map_err(|e| storage("PgStore::erase_run", e))?;
+            .bind(&record.handle.tenant)
+            .bind(&record.handle.id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| storage("PgStore::erase_run", e))?;
             for value in attempts {
-                let op: Operation = decode(value)?;
-                if !op.settled
-                    || op.unknown_usage
-                    || !matches!(op.state, OperationState::Applied | OperationState::Failed)
-                {
+                let op = decode_operation(value)?;
+                if !op.transcript_purge_ready() {
                     return Err(Error::Pending("operation not settled".into()));
                 }
             }
@@ -221,16 +223,22 @@ impl PgStore {
                 .execute(&mut *tx).await.map_err(|e| storage("PgStore::erase_run", e))?;
             self.redact_owner_payloads(&mut tx, h).await?;
             let attempts: Vec<Value> = sqlx::query_scalar(&format!(
-                "SELECT to_jsonb(a) FROM {}.attempts a WHERE tenant=$1 AND run_id=$2 ORDER BY id FOR UPDATE", self.schema
+                "SELECT {} FROM {}.attempts a WHERE tenant=$1 AND run_id=$2 ORDER BY id FOR UPDATE",
+                self.attempt_projection("a"),
+                self.schema
             ))
-            .bind(&h.tenant).bind(&h.id)
-            .fetch_all(&mut *tx).await.map_err(|e| storage("PgStore::erase_run", e))?;
+            .bind(&h.tenant)
+            .bind(&h.id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| storage("PgStore::erase_run", e))?;
             for value in attempts {
-                let mut op: Operation = decode(value)?;
+                let mut op = decode_operation(value)?;
                 op.request.input = Value::Null;
                 op.request.target.clear();
                 op.request.version.clear();
                 op.request.account_binding.clear();
+                op.request.shared_budget_accounts.clear();
                 op.request.scope = None;
                 op.request.recovery_proof = None;
                 op.request.recovery_until = None;

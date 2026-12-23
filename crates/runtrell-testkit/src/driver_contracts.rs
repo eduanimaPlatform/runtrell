@@ -680,13 +680,13 @@ impl ModelPort for DispatchStopModel {
         if self.stop_at == StopAt::BeforeBody {
             self.stop.request();
             assert!(
-                !send.begin_body(),
+                send.begin_body().await.is_err(),
                 "a stopped worker released the request body"
             );
             // A transport can report an ordinary failure after the body gate closes.
             return Ok(ExternalResult::retryable_not_sent());
         }
-        assert!(send.begin_body());
+        send.begin_body().await?;
         self.sends.fetch_add(1, Ordering::SeqCst);
         if self.stop_at == StopAt::AfterBody {
             self.stop.request();
@@ -709,7 +709,8 @@ impl ModelPort for DispatchStopModel {
     }
 }
 
-/// A stopped worker hands off the same operation if its HTTP body has not begun.
+/// A stopped worker settles an unreleased body at zero usage, and its successor
+/// finishes the Run with the next attempt.
 pub async fn stop_at_dispatch_body<S: ControlStore>(first: Arc<S>, second: Arc<S>) {
     for stop_at in [StopAt::Pending, StopAt::BeforeBody, StopAt::AfterBody] {
         let stop_before_body = stop_at != StopAt::AfterBody;
@@ -755,12 +756,13 @@ pub async fn stop_at_dispatch_body<S: ControlStore>(first: Arc<S>, second: Arc<S
             panic!("expected one operation, got {operations:?}");
         };
         let balance = first.account(&account).await.unwrap();
+        assert!(original.settled, "{original:?}");
+        assert_eq!(original.send_count, 1);
+        assert_eq!(original.released_by_worker(), stop_before_body);
         if stop_before_body {
-            assert!(original.is_unsent_intent(), "{original:?}");
-            assert_eq!(balance.reserved, original.request.reserve);
+            assert_eq!(balance.reserved, Amount::default());
+            assert_eq!(balance.used, Amount::default());
         } else {
-            assert!(original.settled);
-            assert_eq!(original.send_count, 1);
             assert_eq!(balance.used.tokens, 4);
         }
         let successor = second.claim(&run, "second", 101, 100).await.unwrap();
@@ -776,9 +778,12 @@ pub async fn stop_at_dispatch_body<S: ControlStore>(first: Arc<S>, second: Arc<S
         );
         assert_eq!(sends.load(Ordering::SeqCst), 1);
         let operations = second.list_operations(&run).await.unwrap();
+        // A body stopped before release continues as the same attempt.
         assert_eq!(operations.len(), 1);
         assert_eq!(operations[0].id, original.id);
-        assert_eq!(operations[0].send_count, 1);
-        assert!(operations[0].settled);
+        assert!(operations.iter().all(|op| op.settled && op.send_count == 1));
+        let balance = second.account(&account).await.unwrap();
+        assert_eq!(balance.reserved, Amount::default());
+        assert_eq!(balance.used.tokens, 4);
     }
 }

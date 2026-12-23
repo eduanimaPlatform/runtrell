@@ -26,6 +26,8 @@ pub enum Error {
     BudgetAtLimit,
     #[error("cannot safely reserve next call")]
     ReservationDenied,
+    #[error("shared budget selection no longer covers the reservation time")]
+    SelectBudgetAgain,
     #[error("no progress: {0:?}")]
     NoProgress(ProgressStop),
     #[error("usage unavailable")]
@@ -61,6 +63,41 @@ pub enum Error {
     #[error("storage temporarily unavailable")]
     TransientStorage,
 }
+impl Error {
+    /// Whether this failure before the body says nothing final about the request
+    /// or the Run, so that the attempt is only released by its worker.
+    ///
+    /// Final are refusals, invalid input, cancellation, a terminal Run, and the
+    /// deadline, retry, budget and recovery proof limits.
+    #[must_use]
+    pub fn interrupts_dispatch(&self) -> bool {
+        match self {
+            Self::PermissionDenied
+            | Self::Invalid(_)
+            | Self::InvalidToolInput { .. }
+            | Self::Unsupported(_)
+            | Self::RequestByteLimit
+            | Self::Closed
+            | Self::Deadline
+            | Self::BudgetAtLimit
+            | Self::ReservationDenied
+            | Self::PriceNotConfigured
+            | Self::NoProgress(_)
+            | Self::UsageUnknown => false,
+            Self::Conflict
+            | Self::NotHeld
+            | Self::OwnershipLost
+            | Self::SelectBudgetAgain
+            | Self::Backpressure
+            | Self::QueueTimeout
+            | Self::Pending(_)
+            | Self::WorkerStopping
+            | Self::NotFound
+            | Self::Storage
+            | Self::TransientStorage => true,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Amount {
     pub tokens: u64,
@@ -81,7 +118,8 @@ impl Amount {
         ))
     }
     pub fn subtract(self, rhs: Self) -> Self {
-        Self::new(self.tokens - rhs.tokens, self.micro_usd - rhs.micro_usd)
+        let micro_usd = self.micro_usd - rhs.micro_usd;
+        Self::new(self.tokens - rhs.tokens, micro_usd)
     }
     pub fn reaches(self, limit: Self) -> bool {
         self.tokens >= limit.tokens || self.micro_usd >= limit.micro_usd
@@ -513,8 +551,8 @@ impl ModelLimits {
     fn validated_price(&self) -> Result<&Price> {
         if self.context == 0
             || self.min_max_output_tokens == 0
-            || self.min_max_output_tokens > self.max_output
-            || self.max_output > self.context
+            || self.max_output < self.min_max_output_tokens
+            || self.context < self.max_output
         {
             return Err(Error::Invalid("model request bounds".into()));
         }
@@ -996,8 +1034,90 @@ pub struct ResourceExtension {
     pub expires_at_ms: u64,
 }
 
+/// Host-selected shared accounts and their optional common validity window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedBudgetSelection {
+    pub accounts: Vec<String>,
+    /// Half-open interval in Unix milliseconds on the runtime Clock.
+    pub window: Option<std::ops::Range<u64>>,
+}
+
+pub(crate) struct ModelReservationQuote {
+    pub(crate) input_upper_bound: u64,
+    pub(crate) limits: ModelLimits,
+}
+
+/// Inputs used only when admitting a new reservation.
+pub struct ReservationOptions<'a> {
+    pub(crate) now: &'a (dyn Fn() -> u64 + Sync),
+    pub(crate) window: Option<std::ops::Range<u64>>,
+    pub(crate) model_quote: Option<&'a ModelReservationQuote>,
+    pub(crate) preparation_limit: Option<(u64, &'static str)>,
+}
+
+impl<'a> ReservationOptions<'a> {
+    /// Creates options for a reservation with a fixed quote.
+    pub fn new(now: &'a (dyn Fn() -> u64 + Sync), window: Option<std::ops::Range<u64>>) -> Self {
+        Self {
+            now,
+            window,
+            model_quote: None,
+            preparation_limit: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn body_admission(&self, claim: &Claim) -> BodyAdmission {
+        BodyAdmission {
+            generation: claim.generation,
+            limit: self
+                .preparation_limit
+                .map(|(at, code)| (at, code.to_owned())),
+        }
+    }
+
+    /// Samples the nonblocking runtime clock in Unix milliseconds.
+    pub fn now(&self) -> u64 {
+        (self.now)()
+    }
+
+    /// Checks a replay against the stored quote and account selection.
+    pub fn matches_admission(&self, operation: &Operation, request: DispatchRequest) -> bool {
+        operation.matches_admission(request, self.model_quote.is_some())
+    }
+
+    /// Finalizes a dynamic model quote against the locked reservation accounts.
+    pub fn quote_model(
+        &self,
+        accounts: &std::collections::BTreeMap<String, Account>,
+        ids: &[String],
+        policy: &ReservationPolicy,
+        request: &mut DispatchRequest,
+    ) -> Result<()> {
+        if let Some(quote) = self.model_quote {
+            crate::budget::quote_model_reservation(accounts, ids, policy, quote, request)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the reservation timestamp against the selection window.
+    pub fn validate_time(&self, now: u64) -> Result<()> {
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|window| !window.contains(&now))
+        {
+            return Err(Error::SelectBudgetAgain);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DispatchRequest {
+    /// Additional budget accounts selected by the host for this attempt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_budget_accounts: Vec<String>,
     /// Host-assigned, non-secret identifier for shared provider concurrency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_quota_group: Option<String>,
@@ -1027,6 +1147,15 @@ pub struct DispatchRequest {
     pub timeout: Option<u64>,
 }
 impl DispatchRequest {
+    pub(crate) fn set_recovery_proof(&mut self, proof: RecoveryProof, now: u64) -> Result<()> {
+        proof.validate(now)?;
+        self.recovery_until = Some(
+            self.recovery_until
+                .map_or(proof.expires_at, |old| old.min(proof.expires_at)),
+        );
+        self.recovery_proof = Some(proof);
+        Ok(())
+    }
     /// Prepared operations replay against the pinned proof generation. Tool scope
     /// remains the independently pinned descriptor digest.
     pub fn replay_scope(&self) -> Option<&str> {
@@ -1043,6 +1172,7 @@ impl DispatchRequest {
         reserve: Amount,
     ) -> Self {
         Self {
+            shared_budget_accounts: Vec::new(),
             provider_quota_group: None,
             recovery_proof: None,
             extension: None,
@@ -1182,6 +1312,69 @@ pub enum NonBillableReason {
     NotSent,
     RetryableNotSent,
     RejectedBeforeExecution,
+    /// Closed before the body for a reason of the worker, not of the request.
+    /// Only the store sets this. The next dispatch admits the same attempt
+    /// again.
+    WorkerReleased,
+}
+
+/// How often one attempt may be released by its worker and admitted again. The
+/// next such close is final, with the code `RELEASE_LIMIT`.
+pub const MAX_RELEASES: u32 = 32;
+
+/// Why an attempt is closed before its body is released.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseReason {
+    /// The worker is stopping.
+    WorkerStopped,
+    /// The claim that held the attempt expired or passed to another owner.
+    ClaimLost,
+    /// No send permit was free.
+    NoSendSlot,
+    /// Another failure around the worker stopped it before the send, such as a
+    /// temporary storage failure. See [`Error::interrupts_dispatch`].
+    Interrupted,
+    /// The Run was cancelled.
+    Cancelled,
+    /// A fixed limit of the Run or the attempt passed; carries its result code.
+    Limit(String),
+    /// The attempt is no longer permitted.
+    PermissionDenied,
+    /// The Run has ended.
+    RunEnded,
+    /// No specific cause: the result follows from the stored attempt and Run.
+    Abandoned,
+}
+impl CloseReason {
+    /// Whether the worker, not the request or the Run, caused the close.
+    pub fn belongs_to_worker(&self) -> bool {
+        match self {
+            Self::WorkerStopped | Self::ClaimLost | Self::NoSendSlot | Self::Interrupted => true,
+            Self::Cancelled
+            | Self::Limit(_)
+            | Self::PermissionDenied
+            | Self::RunEnded
+            | Self::Abandoned => false,
+        }
+    }
+
+    /// The error of a body gate that closed the attempt for this reason.
+    #[doc(hidden)]
+    pub fn gate_error(&self) -> Error {
+        match self {
+            Self::WorkerStopped => Error::WorkerStopping,
+            Self::ClaimLost => Error::OwnershipLost,
+            Self::NoSendSlot => Error::Backpressure,
+            Self::Interrupted => Error::TransientStorage,
+            Self::Cancelled => Error::Closed,
+            Self::Limit(code) if code == "DEADLINE_BEFORE_SEND" => Error::Deadline,
+            Self::Limit(code) => Error::Invalid(code.clone()),
+            Self::PermissionDenied => Error::PermissionDenied,
+            Self::RunEnded | Self::Abandoned => {
+                Error::Invalid("DISPATCH_PREPARATION_FAILED".into())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1293,6 +1486,19 @@ impl ExternalResult {
             _ => None,
         }
     }
+    /// Only a store writes the release of an attempt by its worker.
+    #[doc(hidden)]
+    pub fn validate_adapter_claims(&self) -> Result<()> {
+        match self {
+            Self::Applied { usage, .. } | Self::Failed { usage, .. }
+                if usage.non_billable == Some(NonBillableReason::WorkerReleased) =>
+            {
+                Err(Error::Invalid("reserved non-billable reason".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn validate_evidence(&self) -> Result<()> {
         match self {
             Self::Applied {
@@ -1307,6 +1513,13 @@ impl ExternalResult {
         }
     }
 }
+/// Ownership and fixed preparation limits of an attempt awaiting body release.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyAdmission {
+    pub generation: u64,
+    pub limit: Option<(u64, String)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Operation {
     #[serde(default)]
@@ -1320,13 +1533,20 @@ pub struct Operation {
     /// attempt still retains its reservation and may receive settlement evidence.
     #[serde(default)]
     pub superseded_by_outcome_retry: bool,
+    /// How often this attempt was released by its worker and admitted again.
+    #[serde(default)]
+    pub releases: u32,
     pub request: DispatchRequest,
+    /// The distinct account IDs charged by this reservation, in ID order.
+    pub budget_accounts: Vec<String>,
     pub state: OperationState,
     pub result: Option<ExternalResult>,
     pub settled: bool,
     pub unknown_usage: bool,
     pub send_generation: Option<u64>,
     pub send_count: u32,
+    #[serde(default)]
+    pub body_admission: Option<BodyAdmission>,
     pub replay_proof_generation: Option<u64>,
     /// Unix milliseconds (Clock epoch).
     pub created_at: u64,
@@ -1344,26 +1564,212 @@ pub struct Operation {
     pub recovery: Option<Box<SettlementRecord>>,
 }
 impl Operation {
-    /// Undo the current owner's dispatch record after the runtime withheld
-    /// this invocation's body. Earlier sends and their evidence remain intact.
+    /// Whether the body of the present send has not been released, so that the
+    /// attempt can be closed at zero usage. An intent has no present send: it
+    /// is new, or its earlier send was proven not to have run.
+    pub fn before_body(&self) -> bool {
+        !self.retired
+            && !self.settled
+            && self.request.kind != OperationKind::ChildRun
+            && matches!(self.saved_settlement_result(), Ok(None))
+            && match self.state {
+                OperationState::Intent => true,
+                OperationState::Sent => self.body_admission.is_some(),
+                _ => false,
+            }
+    }
+
     #[doc(hidden)]
-    pub fn defer_unsent(&mut self, claim: &Claim, prior_send_count: u32) -> Result<()> {
-        if self.run != claim.run {
-            return Err(Error::PermissionDenied);
+    pub fn preparation_limit(&self, run: &RunRecord) -> Option<(u64, &str)> {
+        [
+            run.spec.deadline.map(|at| (at, "DEADLINE_BEFORE_SEND")),
+            self.body_admission
+                .as_ref()
+                .and_then(|a| a.limit.as_ref())
+                .map(|(at, code)| (*at, code.as_str())),
+            self.request.timeout.map(|timeout| {
+                (
+                    self.created_at.saturating_add(timeout),
+                    if timeout == 0 {
+                        "REQUEST_NOT_SENT"
+                    } else {
+                        "dispatch preparation deadline"
+                    },
+                )
+            }),
+            self.request
+                .extension
+                .as_ref()
+                .map(|extension| (extension.previous_expiry_ms, "RESOURCE_LEASE_EXPIRED")),
+            // A saved proof, or a replay that rests on one, ends with its window.
+            self.request
+                .recovery_until
+                .filter(|_| {
+                    self.request.recovery_proof.is_some() || self.replay_proof_generation.is_some()
+                })
+                .map(|at| (at, "RECOVERY_PROOF_EXPIRED")),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(at, _)| *at)
+    }
+
+    #[doc(hidden)]
+    pub fn expired_before_body(&self, run: &RunRecord, now: u64) -> Option<CloseReason> {
+        if !self.before_body() {
+            return None;
         }
-        if self.retired
-            || self.settled
-            || self.state != OperationState::Sent
-            || self.send_generation != Some(claim.generation)
-            || self.send_count.checked_sub(1) != Some(prior_send_count)
-            || self.saved_settlement_result()?.is_some()
-        {
+        self.body_admission_failure(run, now)
+    }
+
+    /// Recheck the current Run and claim against the fixed attempt bounds.
+    #[doc(hidden)]
+    pub fn body_admission_failure(&self, run: &RunRecord, now: u64) -> Option<CloseReason> {
+        if run.cancel.is_some() {
+            return Some(CloseReason::Cancelled);
+        }
+        let claim_end = self.body_admission.as_ref().map(|admission| {
+            run.owner
+                .as_ref()
+                .filter(|owner| owner.generation == admission.generation)
+                .map_or(0, |owner| owner.lease_until)
+        });
+        let fixed = self.preparation_limit(run);
+        let reason = match (claim_end, fixed) {
+            (Some(end), _) if now >= end && fixed.is_none_or(|(at, _)| end < at) => {
+                Some(CloseReason::ClaimLost)
+            }
+            (_, Some((at, code))) if now >= at => Some(CloseReason::Limit(code.into())),
+            _ => None,
+        };
+        reason
+            .or_else(|| matches!(run.state, RunState::Terminal(_)).then_some(CloseReason::RunEnded))
+    }
+
+    /// Close the reservation and write a zero-usage outcome under the store's transaction.
+    #[doc(hidden)]
+    pub fn settle_before_body(
+        &mut self,
+        run: &RunRecord,
+        accounts: &mut std::collections::BTreeMap<String, Account>,
+        now: u64,
+        reason: &CloseReason,
+    ) -> Result<ExternalResult> {
+        let old = &*self;
+        let r = run;
+        let expired_extension = old.request.extension_expired(now);
+        let retry = old.request.attempt > 1
+            && matches!(
+                old.request.kind,
+                OperationKind::Model | OperationKind::Compaction
+            );
+        let cancelled_before_send = r.cancel.is_some();
+        let approval_rejected = old.approval_rejected()
+            || !old.approvals.is_empty() && r.spec.deadline.is_some_and(|end| now >= end);
+        let terminal_unprepared =
+            matches!(r.state, RunState::Terminal(_)) && old.is_unprepared_model_intent();
+        if !old.before_body() {
             return Err(Error::Conflict);
         }
-        self.state = OperationState::Intent;
-        self.send_count = prior_send_count;
-        self.send_generation = None;
-        Ok(())
+        let mut usage = Usage::measured(0, 0, 0);
+        usage.model = old
+            .request
+            .price
+            .as_ref()
+            .map_or_else(String::new, |p| p.model.clone());
+        usage.cached = Some(0);
+        usage.reasoning = Some(0);
+        usage.image_input = Some(0);
+        usage.image_output = Some(0);
+        usage.cached_image_input = Some(0);
+        usage.quantities = old
+            .request
+            .quantities
+            .keys()
+            .map(|k| (k.clone(), 0))
+            .collect();
+        // A rejected approval stays final whatever happens to the worker.
+        let reason = if reason.belongs_to_worker() && approval_rejected {
+            &CloseReason::Abandoned
+        } else {
+            reason
+        };
+        // A worker that keeps failing before the body must not repeat for ever.
+        let exhausted = CloseReason::Limit("RELEASE_LIMIT".into());
+        let reason = if reason.belongs_to_worker() && old.releases >= MAX_RELEASES {
+            &exhausted
+        } else {
+            reason
+        };
+        if reason.belongs_to_worker() && !cancelled_before_send {
+            usage.non_billable = Some(NonBillableReason::WorkerReleased);
+        }
+        let not_sent = matches!(reason, CloseReason::Limit(code) if code == "REQUEST_NOT_SENT");
+        let result = if not_sent && !cancelled_before_send {
+            ExternalResult::retryable_not_sent()
+        } else {
+            let code = match reason {
+                _ if cancelled_before_send => "CANCELLED_BEFORE_SEND",
+                CloseReason::WorkerStopped => "WORKER_STOPPED_BEFORE_SEND",
+                CloseReason::ClaimLost => "CLAIM_EXPIRED_BEFORE_SEND",
+                CloseReason::NoSendSlot => "NO_SEND_SLOT_BEFORE_SEND",
+                CloseReason::Interrupted => "INTERRUPTED_BEFORE_SEND",
+                CloseReason::Cancelled => "CANCELLED_BEFORE_SEND",
+                CloseReason::Limit(code) => code,
+                CloseReason::PermissionDenied => "PERMISSION_DENIED",
+                CloseReason::RunEnded => "DISPATCH_PREPARATION_FAILED",
+                CloseReason::Abandoned if approval_rejected => "PERMISSION_DENIED",
+                CloseReason::Abandoned if expired_extension => "RESOURCE_LEASE_EXPIRED",
+                CloseReason::Abandoned if terminal_unprepared => "RECOVERY_PROOF_NOT_PREPARED",
+                CloseReason::Abandoned if r.spec.deadline.is_some_and(|end| now >= end) => {
+                    "DEADLINE_BEFORE_SEND"
+                }
+                CloseReason::Abandoned if retry => "RETRY_EXHAUSTED: total elapsed",
+                CloseReason::Abandoned => "DISPATCH_PREPARATION_FAILED",
+            };
+            ExternalResult::Failed {
+                repair_hint: None,
+                physical_evidence: None,
+                code: code.into(),
+                usage,
+                retry_after: None,
+                provider_diagnostic: None,
+            }
+        };
+        for account in &old.budget_accounts {
+            let a = accounts.get_mut(account).ok_or(Error::NotFound)?;
+            a.reserved = a.reserved.subtract(old.request.reserve);
+            for (key, count) in &old.request.quantities {
+                let reserved = a.quantity_reserved.get_mut(key).ok_or(Error::Conflict)?;
+                *reserved = reserved.checked_sub(*count).ok_or(Error::Conflict)?;
+            }
+        }
+        if old.unknown_usage {
+            // The proof that the earlier send did not run also ends its unknown mark.
+            for account in &old.budget_accounts {
+                let a = accounts.get_mut(account).ok_or(Error::NotFound)?;
+                a.unknown = a.unknown.checked_sub(1).ok_or(Error::Conflict)?;
+            }
+        }
+        self.close_unsent_approval(now);
+        self.unknown_usage = false;
+        self.unsettled_result = None;
+        self.state = OperationState::Failed;
+        self.result = Some(result.clone());
+        self.settled = true;
+        self.finished_at = Some(now);
+        self.body_admission = None;
+        Ok(result)
+    }
+
+    /// Whether the store closed this attempt unsent for a reason of the worker.
+    pub fn released_by_worker(&self) -> bool {
+        self.settled
+            && matches!(
+                &self.result,
+                Some(ExternalResult::Failed { usage, .. })
+                    if usage.non_billable == Some(NonBillableReason::WorkerReleased)
+            )
     }
 
     pub(crate) fn accepted_remote_id(&self) -> Option<&str> {
@@ -1374,6 +1780,65 @@ impl Operation {
                 ExternalResult::Accepted { external_id } => Some(external_id.as_str()),
                 _ => None,
             })
+    }
+
+    /// Tests the identity of an existing reservation independently of a new account selection.
+    #[doc(hidden)]
+    pub fn matches_reservation(&self, mut request: DispatchRequest) -> bool {
+        if self.request.shared_budget_accounts != request.shared_budget_accounts {
+            request
+                .shared_budget_accounts
+                .clone_from(&self.request.shared_budget_accounts);
+        }
+        self.request == request
+    }
+
+    /// Matches an existing intent whose cap and reserve were computed during admission.
+    pub(crate) fn matches_admission(&self, mut request: DispatchRequest, quoted: bool) -> bool {
+        if quoted {
+            let Some(cap) = self.request.input.get("max_output") else {
+                return false;
+            };
+            let Some(input) = request.input.as_object_mut() else {
+                return false;
+            };
+            input.insert("max_output".into(), cap.clone());
+            request.reserve = self.request.reserve;
+        }
+        self.matches_reservation(request)
+    }
+
+    /// Whether `request` admits this attempt, released by its worker, again.
+    /// Only the recovery period, its proof and the shared accounts may differ.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn matches_readmission(&self, request: &DispatchRequest) -> bool {
+        let mut stored = self.request.clone();
+        stored.recovery_proof.clone_from(&request.recovery_proof);
+        stored.recovery_until = request.recovery_until;
+        stored
+            .shared_budget_accounts
+            .clone_from(&request.shared_budget_accounts);
+        stored == *request
+    }
+
+    /// Approval history of an attempt admitted again. What the release closed is
+    /// superseded, so a reviewer is asked afresh; refusals are never released.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn readmitted_approvals(&self) -> Vec<crate::ApprovalEntry> {
+        let mut approvals = self.approvals.clone();
+        if let Some(entry) = approvals.last_mut()
+            && (entry.invalidated
+                || matches!(
+                    entry.decision,
+                    Some(crate::ApprovalDecision::Cancelled | crate::ApprovalDecision::Expired)
+                ))
+        {
+            entry.decision = Some(crate::ApprovalDecision::Superseded);
+            entry.invalidated = false;
+        }
+        approvals
     }
 
     /// Validates the predecessor of a new attempt inside the reservation transaction.
@@ -1426,6 +1891,32 @@ impl Operation {
         Ok(())
     }
 
+    /// Saves recovery metadata without changing an admitted model input.
+    #[doc(hidden)]
+    pub fn set_model_recovery_proof(
+        &mut self,
+        claim: &Claim,
+        proof: RecoveryProof,
+        now: u64,
+    ) -> Result<()> {
+        if self.run != claim.run {
+            return Err(Error::PermissionDenied);
+        }
+        if self.retired
+            || !self.is_unsent_intent()
+            || !matches!(
+                self.request.kind,
+                OperationKind::Model | OperationKind::Compaction
+            )
+        {
+            return Err(Error::Conflict);
+        }
+        if self.request.recovery_proof.is_none() {
+            self.request.set_recovery_proof(proof, now)?;
+        }
+        Ok(())
+    }
+
     /// A reservation with no dispatch, replay or result evidence.
     pub fn is_unsent_intent(&self) -> bool {
         self.state == OperationState::Intent
@@ -1438,13 +1929,19 @@ impl Operation {
             && !self.settled
             && !self.unknown_usage
     }
-    /// Cancelled model, compaction and approval intents need no adapter cleanup.
-    pub fn abortable_on_cancel(&self) -> bool {
-        (matches!(
+    /// A model intent whose recovery proof has not been saved.
+    #[doc(hidden)]
+    pub fn is_unprepared_model_intent(&self) -> bool {
+        matches!(
             self.request.kind,
             OperationKind::Model | OperationKind::Compaction
-        ) || !self.approvals.is_empty())
+        ) && self.request.recovery_proof.is_none()
             && self.is_unsent_intent()
+    }
+
+    /// Cancelled external intents without dispatch evidence need no adapter cleanup.
+    pub fn abortable_on_cancel(&self) -> bool {
+        self.before_body()
     }
     /// Usage evidence in the context of the durable operation and its settlement.
     pub fn usage_outcome(&self) -> UsageOutcome<'_> {
@@ -1608,11 +2105,14 @@ impl DispatchStop {
         *self.0.borrow()
     }
 
-    async fn requested(&self) {
+    pub(crate) async fn requested(&self) {
         let mut receiver = self.0.subscribe();
         let _ = receiver.wait_for(|requested| *requested).await;
     }
 }
+
+type BodyReleaseRequest = tokio::sync::oneshot::Sender<Result<()>>;
+type BodyReleaseRequests = tokio::sync::mpsc::Sender<BodyReleaseRequest>;
 
 /// Authorization bound to a stored attempt and its pinned price.
 #[derive(Clone, Debug)]
@@ -1624,24 +2124,18 @@ pub struct ManagedSend {
     reserve: Amount,
     stage: std::sync::Arc<std::sync::atomic::AtomicU8>,
     poll_id: Option<String>,
-    stop: Option<DispatchStop>,
+    body_requests: Option<BodyReleaseRequests>,
 }
 
 impl ManagedSend {
     const UNUSED: u8 = 0;
-    const UNTRACKED_SEND: u8 = 1;
     const AWAITING_BODY: u8 = 2;
     const BODY_RELEASED: u8 = 3;
     const REVOKED: u8 = 4;
-    const STOPPED: u8 = 5;
 
     /// Revoke further use if the adapter has not released its request body.
     pub fn revoke_if_not_sent(&self) -> bool {
         use std::sync::atomic::Ordering;
-        let requested = self.stop.as_ref().map(|stop| stop.0.borrow());
-        if requested.as_deref() == Some(&true) {
-            return self.revoke_for_stop();
-        }
         self.stage
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {
                 matches!(stage, Self::UNUSED | Self::AWAITING_BODY).then_some(Self::REVOKED)
@@ -1649,52 +2143,33 @@ impl ManagedSend {
             .is_ok()
     }
 
-    /// Release a required request body to the HTTP transport, unless revoked.
-    /// Once released, cancellation cannot prove the request was never written.
-    pub fn begin_body(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        // Keep the watch read lock through the stage transition so a body
-        // admission and a shutdown request have a defined order.
-        let requested = self.stop.as_ref().map(|stop| stop.0.borrow());
-        if requested.as_deref() == Some(&true) {
-            self.revoke_for_stop();
-            return false;
+    /// An adapter that receives `managed_send` has priced usage and must release
+    /// its body here (or through `authorize`). A billed or accepted result
+    /// without that release is held as an ambiguous outcome.
+    /// Obtain durable admission before handing any required body bytes to the transport.
+    /// The one instant that decides is the time the store gate reads inside its
+    /// transaction: what it permits counts as sent, whatever happens until the first frame.
+    pub async fn begin_body(&self) -> Result<()> {
+        if self.stage.load(std::sync::atomic::Ordering::Acquire) != Self::AWAITING_BODY {
+            return Err(Error::Closed);
         }
+        let requests = self.body_requests.as_ref().ok_or(Error::Closed)?;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        requests.send(reply).await.map_err(|_| Error::Closed)?;
+        result.await.map_err(|_| Error::Closed)?
+    }
+
+    pub(crate) fn body_released(&self) {
         self.stage
-            .compare_exchange(
-                Self::AWAITING_BODY,
-                Self::BODY_RELEASED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+            .store(Self::BODY_RELEASED, std::sync::atomic::Ordering::Release);
     }
 
-    fn revoke_for_stop(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        self.stage
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |stage| {
-                matches!(stage, Self::UNUSED | Self::AWAITING_BODY | Self::STOPPED)
-                    .then_some(Self::STOPPED)
-            })
-            .is_ok()
+    pub(crate) fn with_body_requests(mut self, requests: BodyReleaseRequests) -> Self {
+        self.body_requests = Some(requests);
+        self
     }
 
-    pub(crate) fn stopped_before_body(&self) -> bool {
-        self.stage.load(std::sync::atomic::Ordering::Acquire) == Self::STOPPED
-    }
-
-    pub(crate) async fn wait_for_stop_before_body(&self) {
-        if let Some(stop) = &self.stop {
-            stop.requested().await;
-            if self.revoke_for_stop() {
-                return;
-            }
-        }
-        std::future::pending().await
-    }
-
-    pub(crate) fn new(claim: &Claim, op: &Operation, stop: Option<DispatchStop>) -> Option<Self> {
+    pub(crate) fn new(claim: &Claim, op: &Operation) -> Option<Self> {
         Some(Self {
             claim: claim.clone(),
             operation: op.id.clone(),
@@ -1703,7 +2178,7 @@ impl ManagedSend {
             reserve: op.request.reserve,
             stage: Default::default(),
             poll_id: None,
-            stop,
+            body_requests: None,
         })
     }
 
@@ -1718,7 +2193,7 @@ impl ManagedSend {
             }) => Some(id.as_str()),
             _ => op.accepted_remote_id(),
         }?;
-        let mut grant = Self::new(claim, op, None)?;
+        let mut grant = Self::new(claim, op)?;
         grant.poll_id = Some(id.to_owned());
         Some(grant)
     }
@@ -1742,13 +2217,14 @@ impl ManagedSend {
     }
 
     /// Consume the grant at the handoff of a prepared request for sending.
-    pub fn authorize(
+    pub async fn authorize(
         &self,
         context: &ToolContext,
         pricing: &crate::models::PricingSnapshot,
         required: Amount,
     ) -> Result<()> {
-        self.consume(context, pricing, required, Self::UNTRACKED_SEND)
+        self.authorize_tracked(context, pricing, required)?;
+        self.begin_body().await
     }
 
     /// Authorize an HTTP request whose required body calls `begin_body` before
@@ -1759,7 +2235,7 @@ impl ManagedSend {
         pricing: &crate::models::PricingSnapshot,
         required: Amount,
     ) -> Result<()> {
-        self.consume(context, pricing, required, Self::AWAITING_BODY)
+        self.consume(context, pricing, required)
     }
 
     /// Check the binding before doing local preparation, without consuming it.
@@ -1786,17 +2262,16 @@ impl ManagedSend {
         context: &ToolContext,
         pricing: &crate::models::PricingSnapshot,
         required: Amount,
-        stage: u8,
     ) -> Result<()> {
         use std::sync::atomic::Ordering;
         self.check(context, pricing, required)?;
-        let requested = self.stop.as_ref().map(|stop| stop.0.borrow());
-        if requested.as_deref() == Some(&true) {
-            self.revoke_for_stop();
-            return Err(Error::WorkerStopping);
-        }
         self.stage
-            .compare_exchange(Self::UNUSED, stage, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                Self::UNUSED,
+                Self::AWAITING_BODY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .map_err(|_| Error::ReservationDenied)?;
         Ok(())
     }
@@ -1952,7 +2427,8 @@ pub const CAPACITY_WAIT_MS: u64 = 60_000;
 /// `Duration::from_millis`. A persistent store shares one epoch across workers;
 /// a fake clock may start at 0.
 pub trait Clock: Send + Sync {
-    /// Current time in Unix milliseconds.
+    /// Current time in Unix milliseconds. This must be nonblocking and must
+    /// not call the store because admission can sample it under store locks.
     fn now(&self) -> u64;
     /// Completes once `now() >= deadline`; `deadline` is absolute Unix milliseconds.
     /// A deadline already in the past completes immediately.
@@ -1961,7 +2437,8 @@ pub trait Clock: Send + Sync {
 pub trait Policy: Send + Sync {
     fn authorize(&self, run: &RunRecord, target: &str, permission: &str) -> Result<()>;
     /// The worker's shutdown signal. Return a clone of the same signal for
-    /// each dispatch. The runtime will yield unstarted managed sends on stop.
+    /// each dispatch. On stop the runtime releases no further body and closes
+    /// each unsent attempt; the next dispatch admits it again.
     fn dispatch_stop(&self) -> Option<DispatchStop> {
         None
     }
@@ -1974,6 +2451,27 @@ pub trait Policy: Send + Sync {
         _request: &DispatchRequest,
     ) -> Result<Option<String>> {
         Ok(None)
+    }
+    /// Selects shared budget accounts just before a new dispatch reservation.
+    /// The timestamp is the host Clock's Unix milliseconds. The store checks
+    /// any returned window against the recorded reservation time. The driver
+    /// retries selection if that time falls outside the window. Replays use the
+    /// saved reservation. By default, this returns the accounts on the request
+    /// with no time restriction. For a dynamically quoted model request under
+    /// Shrink, the reserve and output limit are provisional. The store computes
+    /// both from the locked balances of the selected and Run account chains.
+    fn shared_budget_accounts(
+        &self,
+        _run: &RunRecord,
+        request: &DispatchRequest,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<SharedBudgetSelection>> + Send {
+        async {
+            Ok(SharedBudgetSelection {
+                accounts: request.shared_budget_accounts.clone(),
+                window: None,
+            })
+        }
     }
     /// Allows one separately charged replacement of an unqueryable model call.
     /// Opt in only for model requests without provider-side business effects.
@@ -2047,6 +2545,9 @@ pub trait ModelPort: Send + Sync {
     fn requires_recovery_preparation(&self) -> bool {
         false
     }
+    /// Receives the final model input. Invocation and lookup use the same input.
+    /// The driver saves the proof before sending, including when Shrink
+    /// finalizes the input at reservation time.
     fn prepare_recovery(
         &self,
         _context: &PreparationContext,
@@ -2468,17 +2969,6 @@ pub trait BudgetAuthority: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Vec<Warning>>> + Send;
 }
 pub trait OperationStore: Send + Sync {
-    /// Undo the current dispatch if the runtime prevented its invocation or
-    /// withheld its required body. Preserve the attempt and its reservation.
-    fn defer_unsent(
-        &self,
-        _claim: &Claim,
-        _id: &str,
-        _prior_send_count: u32,
-        _now: u64,
-    ) -> impl std::future::Future<Output = Result<()>> + Send {
-        async { Err(Error::Unsupported("worker dispatch stop".into())) }
-    }
     /// Atomic append or resolution under the operation and owner fence.
     fn approval(
         &self,
@@ -2516,26 +3006,60 @@ pub trait OperationStore: Send + Sync {
         scope: &str,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
-    /// Atomically settle a cancelled, never-sent model or compaction intent,
-    /// an unsent retry, an expired resource extension, or an unsent intent whose
-    /// review closed without a usable permit. Requires the current claim and
-    /// no result or usage evidence. Keeps
-    /// a failed no-send audit record and releases only this attempt's reservation
-    /// and slot; a sent or observed attempt can never be aborted this way.
+    /// Close a never-sent external attempt with zero usage. Atomically release
+    /// its reservation and dispatch slot, and keep a failed audit record.
+    /// Requires the current claim. A body-released attempt needs external
+    /// settlement evidence, even if it has no receipt yet.
     fn abort_unsent(
         &self,
         claim: &Claim,
         id: &str,
         now: u64,
     ) -> impl std::future::Future<Output = Result<ExternalResult>> + Send;
-    /// Atomic reservation across all ancestors plus external intent; no I/O before
-    /// success. ChildRun is rejected: internal children must use admit_child.
+    /// Close an unsent attempt at its admission limit. The same owner
+    /// generation may release its reservation even at lease expiry.
+    fn abort_unsent_at_limit(
+        &self,
+        claim: &Claim,
+        id: &str,
+        now: u64,
+        _reason: CloseReason,
+    ) -> impl std::future::Future<Output = Result<ExternalResult>> + Send {
+        self.abort_unsent(claim, id, now)
+    }
+    /// Atomically reserve the Run and selected shared account chains, pin the
+    /// distinct accounts, and save the external intent before sending.
+    /// ChildRun is rejected: internal children must use admit_child.
     /// A resource extension requires the matching settled lease and a single
     /// successor per source operation, checked in the admission transaction.
     fn begin(
         &self,
         claim: &Claim,
         request: DispatchRequest,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<Operation>> + Send {
+        async move {
+            self.begin_with(claim, request, ReservationOptions::new(&|| now, None))
+                .await
+        }
+    }
+    /// Samples the reservation timestamp with the admission locks held.
+    /// A window mismatch returns SelectBudgetAgain and rolls back admission.
+    /// An existing attempt uses its stored account set, timestamp and quote.
+    fn begin_with(
+        &self,
+        claim: &Claim,
+        request: DispatchRequest,
+        options: ReservationOptions<'_>,
+    ) -> impl std::future::Future<Output = Result<Operation>> + Send;
+    /// Saves a proof on an unsent model or compaction intent under the current
+    /// admission fence. Leave the reserved input and accounts unchanged. If a
+    /// proof was already saved, return that proof and its deadline unchanged.
+    fn save_model_recovery_proof(
+        &self,
+        claim: &Claim,
+        operation: &str,
+        proof: RecoveryProof,
         now: u64,
     ) -> impl std::future::Future<Output = Result<Operation>> + Send;
     fn list_operations(
@@ -2547,25 +3071,39 @@ pub trait OperationStore: Send + Sync {
         run: &RunHandle,
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<Operation>>> + Send;
-    /// Consumes this specific permit with the send fence and budget check.
-    fn mark_approved_sent(
-        &self,
-        _claim: &Claim,
-        _operation: &str,
-        _approval: &str,
-        _now: u64,
-    ) -> impl std::future::Future<Output = Result<()>> + Send {
-        async { Err(Error::Unsupported("approved operation dispatch".into())) }
-    }
+    /// Record dispatch while leaving body release to [`Self::begin_body`].
     /// Every send, including a proven-not-sent replay, requires a fresh fence.
     /// A replay acquires a send slot again if result recording released it.
     /// A resource extension may only be sent before the previous lease expires.
-    fn mark_sent(
+    /// An `approval` consumes that specific permit with the send fence and
+    /// budget check.
+    fn mark_pending_send(
         &self,
         claim: &Claim,
         id: &str,
+        approval: Option<&str>,
+        now: u64,
+        limit: Option<(u64, String)>,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// Commit body release under the same locks used to settle an expired attempt.
+    /// This is the only way to release a body. `now` is read inside that
+    /// transaction; that one instant decides, and what the gate permits counts
+    /// as sent, whatever happens until the first frame.
+    fn begin_body(
+        &self,
+        claim: &Claim,
+        id: &str,
+        now: &(dyn Fn() -> Result<u64> + Sync),
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// Settle expired unreleased attempts for a Run.
+    fn settle_expired(
+        &self,
+        run: &RunHandle,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+
     /// Owner recovery for an operation whose saved Applied/Failed result is complete but
     /// whose usage never settled. Idempotent for the same command key, digest and
     /// typed request; returns its immutable receipt. A new key cannot claim an

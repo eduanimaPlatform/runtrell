@@ -414,7 +414,7 @@ Sandbox profile, run the applicable target isolation and recovery fixtures
 identified by the [isolation workflow](../../.github/workflows/ci.yml).
 
 **Observe and pass.** Startup before initialization fails explicitly, the
-initializer creates schema 11 for this baseline, and both roles connect
+initializer creates schema 12 for this baseline, and both roles connect
 after it. The canary and its replay produce one durable admission and
 completion. Reinitialization preserves the canary. Incompatible startup
 does not serve against or change the older schema. Record the fixture

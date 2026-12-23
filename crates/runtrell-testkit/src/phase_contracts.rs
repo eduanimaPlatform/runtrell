@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use crate::SendBody;
 use crate::*;
 use runtrell::data::{Access, DataStore, StoragePolicy};
 use serde_json::{Value, json};
@@ -125,7 +126,7 @@ pub async fn intermediate_completion_reopens_only_after_purge<S: ControlStore>(
         FakeModel::calls(vec![ToolCall {
             id: "call".into(),
             name: FIRST_TOOL.into(),
-            arguments: json!({"effect_key":"phase-only-tool-input"}),
+            arguments: json!({"effect_key":"one phase"}),
         }]),
         FakeModel::decision(json!({"decision":"sealed"})),
         FakeModel::calls(vec![ToolCall {

@@ -12,6 +12,13 @@ fn model_outcome_recovery() {
             RecoveryCase::Disabled,
             RecoveryCase::Lookup,
             RecoveryCase::Replace,
+            RecoveryCase::ReplaceWithSharedBudgetSwitch,
+            RecoveryCase::ReplaceAndPurge,
+            RecoveryCase::ReplaceAndPurgeWithSharedBudgetSwitch,
+            RecoveryCase::ReplaceAndPurgeAfterOwnerSettlement,
+            RecoveryCase::PurgeWithoutConsent,
+            RecoveryCase::PurgeWithoutAncestorConsent,
+            RecoveryCase::FailedReplacement,
             RecoveryCase::DelayedTakeover,
             RecoveryCase::UnqueryableReceipt,
             RecoveryCase::Budget,
@@ -21,6 +28,8 @@ fn model_outcome_recovery() {
         ] {
             recover_model_outcome(store.clone(), store.clone(), case).await;
         }
+        superseded_reservation_accounting(store.as_ref(), || store.fail_next_write()).await;
+        tool_does_not_allow_outcome_replacement(store.as_ref()).await;
     });
 }
 

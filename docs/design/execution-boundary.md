@@ -6,21 +6,64 @@
 | 2 所有権移管 | generation+lease、Run revision | commit後claim返却、その後get。古い読取を再利用しない |
 | 3 照合 | 未完了operation・予約・失効・既存結果 | 新規判断前にlookup。結果不明を未実行とみなさない |
 | 4 実行許可 | 現在policy、descriptor/account版、期限、共有枠 | 不許可は新規I/Oなし。model/tool/compaction/子/retry共通 |
-| 5 I/O前intent | request全体、ID/digest、attempt、価格、全階層予約 | begin commit後のみmark_sent。mark_sent commit後のみI/O。送信と外部の原子transactionは仮定しない |
+| 5 Reserve and admit the body | Request, identity, attempt, price, and account reservations | Record dispatch after reservation. Release the body after the store gate commits. |
 | 6 Record result | Result, external ID, usage, settlement and slot state | Identical duplicates are no-ops. On recording failure, use lookup before replay. Unknown usage retains the reservation. Recording a completed provider send releases the concurrency permits. |
 | 7 checkpoint | protocol状態、公開履歴、operation cursor、context版 | CAS commit後次判断。結果保存済み/CP未保存なら台帳結果を再適用 |
 | 8 確定 | 検証hash/入力版/設定版、安定completion ID、Run終端 | Finalizer後CAS。Artifact seal、Run、業務反映・配送は別receipt |
 
+Host waits use the open attempt's earliest Run, retry, attempt, repair, or
+resource deadline. The attempt timeout starts at the saved reservation time.
+At claim expiry the waiter reads the current claim. A renewal of the same
+generation extends the wait. This applies to recovery proof preparation,
+approval, debugger stops including Run entry, resumed input authorization,
+compaction context reads, model request reconstruction, and adapter preparation.
+An approval route may expire independently and advance to the next reviewer.
+
+The store records dispatch before admitting the body. In the admission
+transaction it samples the clock, checks the current claim and fixed limits,
+then releases the body or closes the unreleased attempt. Tracked HTTP adapters
+call `authorize_tracked` and await `ManagedSend::begin_body` before handing the
+first required frame to the transport. The driver uses the same store gate
+before invoking an untracked adapter. The one instant that decides is the time
+the gate reads inside its transaction. Once the gate commits release, ordinary
+response, settlement, and recovery rules apply. An attempt is unsent while the
+body of its present send is not released, including a replay after proof that an
+earlier send did not run. The end of a recovery proof is one of the fixed limits.
+
 A worker can provide a shared `DispatchStop` through `Policy::dispatch_stop`.
-Request it when drain starts, and use the same signal for the
-`Runtime::drive_claimed` step predicate. When dispatch has committed and a stop
-wins before invocation or managed body release, the store reopens the intent
-under the current claim, preserves its reservation and frees its send slot.
-The next claim resumes from the saved intent under the ordinary send fence.
-For tracked HTTP, `ManagedSend::begin_body` orders first body release against
-the stop request. An already released body follows the existing grace and
-reconciliation path. Custom tracked adapters call `authorize_tracked` and
-withhold the required first body frame unless `begin_body` succeeds.
+A stop before body admission, also while the attempt waits on host code, closes
+the attempt at zero usage. On a dropped worker's claim loss or handoff, the
+store returns its reservation and dispatch slot together.
+
+A close caused by the worker is marked in its usage
+(`NonBillableReason::WorkerReleased`). Final are only refused permission or
+approval, invalid request or input, cancel or a terminal Run, and the deadline,
+retry, budget and recovery proof limits; every other failure before the body,
+unknown ones included, is such a release (`Error::interrupts_dispatch`). A
+temporary storage failure while polling for cancellation is polled again until
+the last lease seen ends.
+
+The next dispatch of a released attempt admits it again under the same number,
+in the reservation transaction and under the present claim: reservation,
+quantities, shared accounts and send permit are taken anew and the attempt is an
+unsent intent. The admission overwrites the zero-usage record of the release.
+Under Shrink a model attempt is sized again against what remains. An attempt
+with a proven replay is the exception: it keeps its stored request, send count,
+usage observations and recovery period, and is looked up again before it is
+sent. Other first attempts get their whole recovery period again, and a caller
+may then repeat its shorter one. The former owner is fenced by the claim
+generation. An approval that the release closed or that expired with it is marked
+superseded and requested again; a refused approval is never released.
+
+Preparation that runs before a reservation, such as a recovery proof under a
+fixed reservation, has no attempt to close; it also ends on a worker stop or a
+lost claim.
+Each release ends its drive. One attempt is admitted again at most
+`MAX_RELEASES` (32) times; the next such close is final with `RELEASE_LIMIT`.
+
+An adapter with priced usage receives `ToolContext::managed_send` and must
+release its body through it before it sends. A billed or accepted result
+without that release is recorded as ambiguous and keeps its reservation.
 
 NotFound再送は、同じscope・retention内の未実行保証がある場合だけ。同じrequest bytes、output cap、attempt、予約を再利用する。Lookup後に所有権・取消・deadline・認可を再検査する。古いowner更新はOwnershipLost。遅延外部応答は破棄せず現ownerのlookupへ収束させる。任意外部サービスのexactly-onceは保証しない。別Run間の効果key/digestは業務ownerが冪等処理し、runtimeの操作台帳とは別に検証する。
 
@@ -40,11 +83,12 @@ physical send for a model call without application side effects through
 `Policy::allow_model_outcome_retry`, which defaults to false. A compaction
 model call is eligible under the same policy. Use the same logical operation
 and resume from its saved checkpoint. The additional send
-requires a distinct attempt, an independent reservation against every ancestor
-account, available capacity, time remaining, and a current uncancelled claim.
-Every account in the chain must permit spending while the original attempt
-remains unknown through `AccountPolicy::continue_with_unknown`. The original
-attempt retains its reservation.
+requires a distinct attempt, a new reservation, available capacity, time
+remaining, and a current uncancelled claim. Each account on the new reservation
+with unknown usage must permit further spending through
+`AccountPolicy::continue_with_unknown`. The original attempt retains its
+reservation unless the replacement settles successfully and every account
+on the original reservation opted in to [settlement at reservation](budget.md).
 
 An outcome retry has a 120-second window measured from the first attempt,
 capped by the absolute run deadline and the per-send timeout. This allows
@@ -56,8 +100,8 @@ authorized by a received failure.
 Record the additional attempt and its send authorization durably so concurrent
 resumes or a worker handoff cannot exceed the send limit. Fence result
 application so the logical operation advances once. Late evidence for the
-original attempt may settle its reservation without changing the result already
-adopted for the logical operation.
+original attempt may settle its outstanding reservation without changing the
+result already adopted for the logical operation.
 
 Report a terminal outcome with the reason for stopping when the host has not
 authorized another send, a budget or deadline prevents dispatch, cancellation

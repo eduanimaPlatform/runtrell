@@ -6,6 +6,7 @@ use runtrell::{
     *,
 };
 use runtrell_postgres::{PgStore, RunErasureState};
+use runtrell_testkit::SendBody;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{
@@ -315,8 +316,8 @@ async fn active_reserved_unknown_and_live_owner_runs_are_unchanged_on_refusal() 
                 )
                 .await
                 .unwrap();
+            e.store.mark_sent(&c, &op.id, 2).await.unwrap();
             if mode == "unknown" {
-                e.store.mark_sent(&c, &op.id, 2).await.unwrap();
                 e.store
                     .record(&c, &op.id, runtrell_testkit::ambiguous_fixture(), 3)
                     .await
@@ -372,7 +373,7 @@ async fn active_reserved_unknown_and_live_owner_runs_are_unchanged_on_refusal() 
                 [OutcomeException::unsettled(
                     "pending",
                     OperationKind::Tool,
-                    OperationState::Intent,
+                    OperationState::Sent,
                 )],
             ),
             "unknown" => expect_operations(
@@ -609,7 +610,7 @@ async fn independent_scheduler_reservation_blocks_erasure() {
     finish(&e, &c).await;
     e.store
         .acquire(SlotRequest {
-            key: "sandbox-reservation".into(),
+            key: "sandbox".into(),
             tenant: h.tenant.clone(),
             run: h.id.clone(),
             kind: OperationKind::Sandbox,
@@ -622,7 +623,7 @@ async fn independent_scheduler_reservation_blocks_erasure() {
         Err(Error::Pending(_))
     ));
     assert_eq!(e.store.erasure_status(&h).await.unwrap(), None);
-    e.store.release_slot("sandbox-reservation").await.unwrap();
+    e.store.release_slot("sandbox").await.unwrap();
     e.store.erase_run(&h, &e.data, 200).await.unwrap();
     assert_eq!(
         e.store
@@ -826,7 +827,7 @@ async fn erases_raw_svg_usage_from_recovered_attempts_and_owner_receipts_only() 
                 price: Some(rates()),
             },
             OwnerCommand {
-                key: "svg-recovery-command".into(),
+                key: "svg".into(),
                 request_digest: "svg-request-digest".into(),
             },
             11,
@@ -854,16 +855,19 @@ async fn erases_raw_svg_usage_from_recovered_attempts_and_owner_receipts_only() 
     let saved_account = e.store.account(&account).await.unwrap();
     assert!(serde_json::to_string(&receipt).unwrap().contains(BODY));
     // Normal writes remain immutable even when an update would just remove raw JSON.
-    assert!(sqlx::query(&format!("UPDATE {}.owner_receipts SET receipt=jsonb_set(receipt,'{{at}}','99') WHERE key='svg-recovery-command'", e.schema)).execute(&e.pool).await.is_err());
+    assert!(
+        sqlx::query(&format!(
+            "UPDATE {}.owner_receipts SET receipt=jsonb_set(receipt,'{{at}}','99') WHERE key='svg'",
+            e.schema
+        ))
+        .execute(&e.pool)
+        .await
+        .is_err()
+    );
     e.store.cancel(&h, "deleted").await.unwrap();
     e.store.erase_run(&h, &e.data, 200).await.unwrap();
     assert_eq!(e.store.account(&account).await.unwrap(), saved_account);
-    let after = e
-        .store
-        .owner_receipt("svg-recovery-command")
-        .await
-        .unwrap()
-        .unwrap();
+    let after = e.store.owner_receipt("svg").await.unwrap().unwrap();
     assert_eq!(after.command, receipt.command);
     assert_eq!(after.at, receipt.at);
     let (OwnerResult::Settled(before), OwnerResult::Settled(after_result)) =
@@ -901,14 +905,210 @@ async fn erases_raw_svg_usage_from_recovered_attempts_and_owner_receipts_only() 
         Some(1)
     );
     assert!(scan(&e).await.iter().all(|v| !v.to_string().contains(BODY)));
-    assert!(sqlx::query(&format!("UPDATE {}.owner_receipts SET receipt=jsonb_set(receipt,'{{at}}','99') WHERE key='svg-recovery-command'", e.schema)).execute(&e.pool).await.is_err());
     assert!(
         sqlx::query(&format!(
-            "DELETE FROM {}.owner_receipts WHERE key='svg-recovery-command'",
+            "UPDATE {}.owner_receipts SET receipt=jsonb_set(receipt,'{{at}}','99') WHERE key='svg'",
             e.schema
         ))
         .execute(&e.pool)
         .await
         .is_err()
+    );
+    assert!(
+        sqlx::query(&format!(
+            "DELETE FROM {}.owner_receipts WHERE key='svg'",
+            e.schema
+        ))
+        .execute(&e.pool)
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn erasure_role_accepts_attempt_settled_at_reservation() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let e = env().await;
+    let account = e
+        .store
+        .create_account_with_policy(
+            "t",
+            Amount::new(100, 100),
+            None,
+            AccountPolicy {
+                continue_with_unknown: true,
+                settle_superseded_model_at_reservation: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run = e
+        .store
+        .start(RunSpec::new("t", "superseded", account.clone(), BODY))
+        .await
+        .unwrap();
+    let c = e.store.claim(&run, "worker", 0, 100).await.unwrap();
+    let mut request = DispatchRequest::new(
+        "model",
+        OperationKind::Model,
+        "fake",
+        json!({"body": BODY}),
+        Amount::new(10, 10),
+    );
+    let original = e.store.begin(&c, request.clone(), 0).await.unwrap();
+    e.store.mark_sent(&c, &original.id, 1).await.unwrap();
+    let ambiguity = ExternalResult::ambiguous(
+        AmbiguityEvidence::DispatchRecorded,
+        AmbiguityReason::RecoveryUnconfirmed,
+    );
+    e.store
+        .record(&c, &original.id, ambiguity, 2)
+        .await
+        .unwrap();
+    request.attempt = 2;
+    request.outcome_retry = true;
+    let replacement = e.store.begin(&c, request, 3).await.unwrap();
+    e.store.mark_sent(&c, &replacement.id, 4).await.unwrap();
+    e.store
+        .record(
+            &c,
+            &replacement.id,
+            ExternalResult::Applied {
+                output: json!(BODY),
+                usage: Usage::measured(2, 1, 3),
+                external_id: None,
+                physical_evidence: None,
+            },
+            5,
+        )
+        .await
+        .unwrap();
+    let operations = e.store.list_operations(&run).await.unwrap();
+    assert!(
+        operations
+            .iter()
+            .any(|op| op.id == original.id && op.settled && op.state == OperationState::Unknown)
+    );
+    let output = json!({"decision": BODY});
+    let current = e.store.get(&run).await.unwrap();
+    let receipt = runtrell_testkit::DecisionValidator::default()
+        .validate(&current, &output)
+        .unwrap();
+    let completion = runtrell_testkit::DecisionFinalizer
+        .finalize(&current, output, receipt)
+        .unwrap();
+    e.store.finalize(&c, completion, 6).await.unwrap();
+    expect_operations(
+        &run,
+        [OutcomeException {
+            unknown_usage: false,
+            unsettled: false,
+            ..OutcomeException::unresolved(
+                "model",
+                OperationKind::Model,
+                AmbiguityReason::RecoveryUnconfirmed,
+            )
+        }],
+    );
+    let balance = e.store.account(&account).await.unwrap();
+    let role = format!("{}_role", e.schema);
+    let schema = &e.schema;
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {role};
+         GRANT USAGE ON SCHEMA {schema} TO {role};
+         GRANT SELECT ON {schema}.schema_config, {schema}.attempt_accounts TO {role};
+         GRANT SELECT, UPDATE ON {schema}.runs, {schema}.attempts, {schema}.capacity_slots TO {role};
+         GRANT SELECT, DELETE ON {schema}.late_results, {schema}.executions, {schema}.slots, {schema}.queue_entries TO {role};
+         GRANT UPDATE (key) ON {schema}.slots TO {role};
+         GRANT SELECT, UPDATE (receipt) ON {schema}.owner_receipts TO {role};
+         GRANT EXECUTE ON FUNCTION {schema}.erase_receipt_payload(jsonb) TO {role};"
+    )).execute(&e.pool).await.unwrap();
+    let set_role = format!("SET ROLE {role}");
+    let role_pool = runtrell_postgres::pool_options()
+        .after_connect(move |conn, _| {
+            let set_role = set_role.clone();
+            Box::pin(async move { sqlx::query(&set_role).execute(conn).await.map(|_| ()) })
+        })
+        .connect_with((*e.pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let eraser = PgStore::connect(role_pool.clone(), schema, Capacity::default())
+        .await
+        .unwrap();
+    let erased = eraser.erase_run(&run, &e.data, 200).await;
+    role_pool.close().await;
+    sqlx::raw_sql(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(erased, Ok(()));
+    assert_eq!(
+        e.store.erasure_status(&run).await.unwrap(),
+        Some(RunErasureState::Done)
+    );
+    assert_eq!(e.store.account(&account).await.unwrap(), balance);
+    let settled_without_usage: bool = sqlx::query_scalar(&format!(
+        "SELECT settled AND usage IS NULL FROM {}.budget_entries WHERE attempt_id=$1 AND account_id=$2",
+        e.schema
+    )).bind(original.id).bind(account).fetch_one(&e.pool).await.unwrap();
+    assert!(settled_without_usage);
+}
+
+#[tokio::test]
+async fn account_lock_wait_invalidates_selection() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let e = env().await;
+    let (_, run, claim) = run(&e, "account-lock").await;
+    let account = e
+        .store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let mut lock = e.pool.begin().await.unwrap();
+    let lock_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    e.store
+        .lock_account_in(&mut lock, "t", &account)
+        .await
+        .unwrap();
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(9));
+    let now = clock.clone();
+    let store = e.store.clone();
+    let mut request = DispatchRequest::new(
+        "job",
+        OperationKind::Tool,
+        "job",
+        json!({}),
+        Amount::new(1, 1),
+    );
+    request.shared_budget_accounts = vec![account.clone()];
+    let reservation = tokio::spawn(async move {
+        store
+            .begin_with(
+                &claim,
+                request,
+                ReservationOptions::new(&|| now.load(Ordering::SeqCst), Some(0..10)),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%budget_accounts%')",
+            ).bind(lock_pid).fetch_one(&e.pool).await.unwrap();
+            if blocked { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    clock.store(10, Ordering::SeqCst);
+    lock.rollback().await.unwrap();
+    assert_eq!(reservation.await.unwrap(), Err(Error::SelectBudgetAgain));
+    assert!(e.store.list_operations(&run).await.unwrap().is_empty());
+    assert_eq!(
+        e.store.account(&account).await.unwrap().reserved,
+        Amount::default()
     );
 }
