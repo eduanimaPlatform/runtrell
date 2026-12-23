@@ -72,8 +72,8 @@ impl PgStore {
         scope: Scope<'_>,
         f: impl FnOnce(&mut Ledger) -> Result<R>,
     ) -> Result<R> {
-        self.tx_record(scope, |state| f(state).map(|value| (value, None)))
-            .await
+        // Boxed so that every store future stays small in its callers' frames.
+        Box::pin(self.tx_record(scope, |state| f(state).map(|value| (value, None)))).await
     }
     #[inline(never)]
     pub(crate) fn reserve_operation<'a>(
@@ -217,14 +217,14 @@ impl PgStore {
         scope: Scope<'_>,
         f: impl FnOnce(&mut Ledger) -> Result<(R, Option<models::AllowanceCharge>)>,
     ) -> Result<R> {
-        let mut state = self.load(conn, scope, true).await?;
+        let mut state = Box::pin(self.load(conn, scope, true)).await?;
         let before = state.clone();
         let (value, allowance) = f(&mut state)?;
         if let Some(charge) = allowance {
             let included = self.consume_allowance_in(conn, &charge.debit, true).await?;
             charge.check_included(included)?;
         }
-        self.save(conn, &before, &state).await?;
+        Box::pin(self.save(conn, &before, &state)).await?;
         match scope {
             Scope::Begin(run, _) => self.clear_capacity_wait(conn, run).await?,
             Scope::Attempt(run, id, _)

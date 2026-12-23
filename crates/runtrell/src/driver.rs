@@ -55,6 +55,14 @@ fn bx<'a, T, F: std::future::Future<Output = T> + Send + 'a>(
     Box::pin(f())
 }
 
+/// Boxes a future built outside the caller's frame, keeping its concrete type
+/// so that `Send` is inferred. Unoptimized builds otherwise hold large inline
+/// async blocks on the caller's stack.
+#[inline(never)]
+fn boxed<F: std::future::Future>(f: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(f())
+}
+
 /// Absolute admission limit and the error returned if it expires.
 #[derive(Clone)]
 struct DispatchLimit {
@@ -1032,7 +1040,7 @@ impl<
             return op.result.ok_or(Error::Conflict);
         }
         if let Some(result) = op.saved_settlement_result()? {
-            return self.persist_result(c, &op, result.clone()).await;
+            return boxed(|| self.persist_result(c, &op, result.clone())).await;
         }
         let mut limit = match resumed_limit
             .map_or_else(|| self.host_limit(&r, Some(&op), retry_deadline), Ok)
@@ -1053,121 +1061,138 @@ impl<
             return Err(Error::Pending("body admission".into()));
         }
         let recovery = op.state != OperationState::Intent || op.send_count > 0;
-        if recovery {
-            let ctx = self.context(c, &r, &op, permission);
-            let released;
-            let lookup_limit = if op.before_body() {
-                &limit
-            } else {
-                released = self.host_limit(&r, None, None)?;
-                &released
-            };
-            let found = self
-                .wait_to_send(c, lookup_limit, async {
-                    Ok(lookup(ctx.clone(), &op.request.input)
-                        .await
-                        .unwrap_or_else(Self::lookup_error))
-                })
-                .await;
-            let found = match found {
-                Ok(found) => found,
-                Err(error) => {
-                    return bx(|| self.fail_before_send(c, &op, lookup_limit, error)).await;
+        // The recovery phase has its own frame: this dispatcher is on every
+        // driver path and its stack use adds up in unoptimized builds.
+        if recovery
+            && let Some(result) = boxed(|| async {
+                let ctx = self.context(c, &r, &op, permission);
+                let released;
+                let lookup_limit = if op.before_body() {
+                    &limit
+                } else {
+                    released = self.host_limit(&r, None, None)?;
+                    &released
+                };
+                let found = self
+                    .wait_to_send(c, lookup_limit, async {
+                        Ok(lookup(ctx.clone(), &op.request.input)
+                            .await
+                            .unwrap_or_else(Self::lookup_error))
+                    })
+                    .await;
+                let found = match found {
+                    Ok(found) => found,
+                    Err(error) => {
+                        return bx(|| self.fail_before_send(c, &op, lookup_limit, error))
+                            .await
+                            .map(Some);
+                    }
+                };
+                // Fence after lookup even when no result was found.
+                let run = bx(|| self.store.check(c, self.clock.now(), false)).await?;
+                if op.request.kind == OperationKind::Sandbox {
+                    self.policy
+                        .authorize(&run, &op.request.target, permission)?;
                 }
-            };
-            // Fence after lookup even when no result was found.
-            let run = bx(|| self.store.check(c, self.clock.now(), false)).await?;
-            if op.request.kind == OperationKind::Sandbox {
-                self.policy
-                    .authorize(&run, &op.request.target, permission)?;
-            }
-            self.remember_lookup_failure(c, &op, &found).await?;
-            let accepted_model = matches!(
-                op.request.kind,
-                OperationKind::Model | OperationKind::Compaction
-            ) && op.accepted_remote_id().is_some();
-            if accepted_model
-                && matches!(
-                    found,
-                    Lookup::Unavailable(LookupFailure::Rejected(404 | 410))
-                )
-                && op.result.as_ref().is_some_and(|result| {
-                    matches!(
-                        result,
-                        ExternalResult::Accepted { .. } | ExternalResult::Ambiguous(_)
+                boxed(|| self.remember_lookup_failure(c, &op, &found)).await?;
+                let accepted_model = matches!(
+                    op.request.kind,
+                    OperationKind::Model | OperationKind::Compaction
+                ) && op.accepted_remote_id().is_some();
+                if accepted_model
+                    && matches!(
+                        found,
+                        Lookup::Unavailable(LookupFailure::Rejected(404 | 410))
                     )
-                })
-            {
-                self.persist_result(
-                    c,
-                    &op,
-                    ExternalResult::ambiguous(
-                        AmbiguityEvidence::ReceiptObserved,
-                        AmbiguityReason::RecoveryUnconfirmed,
-                    ),
-                )
-                .await?;
-                return Err(Error::UsageUnknown);
-            }
-            let known = [op.unsettled_result.as_ref(), op.result.as_ref()]
-                .into_iter()
-                .flatten()
-                .find(|result| {
-                    result.ambiguity().is_none()
-                        && !(accepted_model && matches!(result, ExternalResult::Accepted { .. }))
-                });
-            match (found, known) {
-                (Lookup::Found(result), _) if Self::can_adopt_lookup_result(&op, &result) => {
-                    return self.persist_result(c, &op, result).await;
-                }
-                (Lookup::Unavailable(LookupFailure::PermissionDenied), Some(_))
-                    if op.request.kind == OperationKind::Sandbox =>
+                    && op.result.as_ref().is_some_and(|result| {
+                        matches!(
+                            result,
+                            ExternalResult::Accepted { .. } | ExternalResult::Ambiguous(_)
+                        )
+                    })
                 {
+                    boxed(|| {
+                        self.persist_result(
+                            c,
+                            &op,
+                            ExternalResult::ambiguous(
+                                AmbiguityEvidence::ReceiptObserved,
+                                AmbiguityReason::RecoveryUnconfirmed,
+                            ),
+                        )
+                    })
+                    .await?;
                     return Err(Error::UsageUnknown);
                 }
-                (_, Some(result)) => {
-                    if op.result.as_ref() == Some(result) {
-                        return Ok(result.clone());
+                let known = [op.unsettled_result.as_ref(), op.result.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .find(|result| {
+                        result.ambiguity().is_none()
+                            && !(accepted_model
+                                && matches!(result, ExternalResult::Accepted { .. }))
+                    });
+                match (found, known) {
+                    (Lookup::Found(result), _) if Self::can_adopt_lookup_result(&op, &result) => {
+                        return boxed(|| self.persist_result(c, &op, result))
+                            .await
+                            .map(Some);
                     }
-                    return self.persist_result(c, &op, result.clone()).await;
-                }
-                (_, None) if accepted_model => {
-                    return Err(Error::Pending("external reconciliation".into()));
-                }
-                (Lookup::NotFound { scope }, None) => {
-                    let r = bx(|| self.store.check(c, self.clock.now(), true)).await?;
-                    self.policy.authorize(&r, &op.request.target, permission)?;
-                    if let Err(error) = bx(|| {
-                        self.store
-                            .proven_unsent(c, &op.id, &scope, self.clock.now())
-                    })
-                    .await
+                    (Lookup::Unavailable(LookupFailure::PermissionDenied), Some(_))
+                        if op.request.kind == OperationKind::Sandbox =>
                     {
-                        if error == Error::UsageUnknown {
-                            self.record_unconfirmed(c, &op).await?;
-                        }
-                        return Err(error);
+                        return Err(Error::UsageUnknown);
                     }
-                    // The attempt is unsent again; bind its bounds to the stored state.
-                    op = bx(|| self.store.operation(&c.run, &op.request.key))
-                        .await?
-                        .ok_or(Error::Conflict)?;
-                    limit = match self.host_limit(&run, Some(&op), retry_deadline) {
-                        Ok(limit) => limit,
-                        Err(error) => {
-                            bx(|| self.close_unsent(c, &op, &error)).await?;
+                    (_, Some(result)) => {
+                        if op.result.as_ref() == Some(result) {
+                            return Ok(Some(result.clone()));
+                        }
+                        return boxed(|| self.persist_result(c, &op, result.clone()))
+                            .await
+                            .map(Some);
+                    }
+                    (_, None) if accepted_model => {
+                        return Err(Error::Pending("external reconciliation".into()));
+                    }
+                    (Lookup::NotFound { scope }, None) => {
+                        let r = bx(|| self.store.check(c, self.clock.now(), true)).await?;
+                        self.policy.authorize(&r, &op.request.target, permission)?;
+                        if let Err(error) = bx(|| {
+                            self.store
+                                .proven_unsent(c, &op.id, &scope, self.clock.now())
+                        })
+                        .await
+                        {
+                            if error == Error::UsageUnknown {
+                                boxed(|| self.record_unconfirmed(c, &op)).await?;
+                            }
                             return Err(error);
                         }
-                    };
+                        // The attempt is unsent again; bind its bounds to the stored state.
+                        op = bx(|| self.store.operation(&c.run, &op.request.key))
+                            .await?
+                            .ok_or(Error::Conflict)?;
+                        limit = match self.host_limit(&run, Some(&op), retry_deadline) {
+                            Ok(limit) => limit,
+                            Err(error) => {
+                                bx(|| self.close_unsent(c, &op, &error)).await?;
+                                return Err(error);
+                            }
+                        };
+                    }
+                    (Lookup::Pending, None) => {
+                        return Err(Error::Pending("external reconciliation".into()));
+                    }
+                    (Lookup::Unknown | Lookup::Unavailable(_) | Lookup::Found(_), None) => {
+                        boxed(|| self.record_unconfirmed(c, &op)).await?;
+                        return Err(Error::UsageUnknown);
+                    }
                 }
-                (Lookup::Pending, None) => {
-                    return Err(Error::Pending("external reconciliation".into()));
-                }
-                (Lookup::Unknown | Lookup::Unavailable(_) | Lookup::Found(_), None) => {
-                    self.record_unconfirmed(c, &op).await?;
-                    return Err(Error::UsageUnknown);
-                }
-            }
+                Ok::<Option<ExternalResult>, Error>(None)
+            })
+            .await?
+        {
+            return Ok(result);
         }
         if debug
             && resumed
@@ -1175,7 +1200,7 @@ impl<
         {
             return bx(|| self.fail_before_send(c, &op, &limit, error)).await;
         }
-        let ready = async {
+        let ready = boxed(|| async {
             self.observe_start(&c.run);
             bx(|| self.observe_operation(&op)).await;
             let r = bx(|| self.store.check(c, self.clock.now(), true)).await?;
@@ -1232,8 +1257,8 @@ impl<
                 None
             };
             Ok(Some((ctx, approval, prepared)))
-        };
-        let ready = self.wait_to_send(c, &limit, Box::pin(ready)).await;
+        });
+        let ready = boxed(|| self.wait_to_send(c, &limit, ready)).await;
         let (mut ctx, approval, prepared) = match ready {
             Ok(Some(ready)) => ready,
             Ok(None) => return bx(|| self.release_rejected_review(c, &op)).await,
@@ -1274,7 +1299,7 @@ impl<
         };
         let gate = || self.store.begin_body(c, &op.id, &now);
         let mut started = false;
-        let invocation = async {
+        let invocation = boxed(|| async {
             if let Some(send) = &send {
                 let mut work = Box::pin(invoke(ctx, prepared));
                 let reply = self
@@ -1331,8 +1356,8 @@ impl<
                     result = Box::pin(invoke(ctx, prepared)) => Ok(result),
                 }
             }
-        };
-        let invocation = Box::pin(invocation).await;
+        });
+        let invocation = invocation.await;
         let invoked = match invocation {
             // The adapter gave up before the body for a reason that says nothing
             // final about the request.
@@ -2529,6 +2554,9 @@ impl<
         if descriptors.iter().any(|d| !catalog.contains(d)) {
             return Err(Error::Conflict);
         }
+        // The request is built in its own frame: it must not stay on the stack
+        // while the dispatch below runs in unoptimized builds.
+        let built = boxed(|| async {
         let mut quoted_reserve = None;
         let mut quoted_prepared = None;
         let request = if let Some(op) = &existing {
@@ -2556,7 +2584,7 @@ impl<
                     })
                     .await?;
                     *messages = cp.messages;
-                    return Ok(());
+                    return Ok(None);
                 }
                 true
             } else {
@@ -2693,7 +2721,7 @@ impl<
                     .ok_or(Error::Conflict)?
                     .messages;
                 // Re-prepare and re-quote from the committed summary on the next pass.
-                return Ok(());
+                return Ok(None);
             }
             let (prepared, input) = quoted.ok_or(Error::Conflict)?;
             let (cap, reserve) = bx(|| self.model_budget(c, input)).await?;
@@ -2752,6 +2780,12 @@ impl<
             dispatch.reserve = reserve;
             dispatch.input = serde_json::to_value(retry_request).unwrap();
         }
+            Ok::<_, Error>(Some((request, dispatch, quoted_prepared)))
+        })
+        .await?;
+        let Some((request, dispatch, quoted_prepared)) = built else {
+            return Ok(());
+        };
         let restricted = request.tools != descriptors || pending_ack(&current)?.is_some();
         let result =
             bx(|| self.dispatch_model(c, &current, dispatch, quoted_prepared, None)).await?;
@@ -2987,8 +3021,7 @@ impl<
             if op.before_body() {
                 bx(|| self.close_unsent(claim, &op, &Error::Closed)).await?;
             } else if op.request.kind == OperationKind::Sandbox {
-                self.request_revoked_tool_stop(claim, run, tool, &op)
-                    .await?;
+                boxed(|| self.request_revoked_tool_stop(claim, run, tool, &op)).await?;
             }
         }
         Ok(())
