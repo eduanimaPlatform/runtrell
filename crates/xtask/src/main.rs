@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+mod consumer_pin;
 mod isolation;
 #[cfg(test)]
 mod model_tests;
+mod round_trips;
 mod trace;
 use std::{collections::BTreeMap, fs, path::PathBuf};
 struct Requirement {
@@ -75,6 +77,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .canonicalize()?;
     match std::env::args().nth(1).as_deref() {
         Some("ambiguity") => ambiguity::check(&root)?,
+        Some("consumer-pin") => {
+            consumer_pin::run(&root, &std::env::args().skip(2).collect::<Vec<_>>())?;
+        }
+        Some("postgres-round-trips") => {
+            round_trips::run(&std::env::args().skip(2).collect::<Vec<_>>())?;
+        }
         Some("models") => {
             let mode = std::env::args().nth(2).ok_or("expected models generate or models check")?;
             let today = std::process::Command::new("date").arg("+%F").output()?;
@@ -245,7 +253,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Verified {checked} adopted-file provenance/license headers, {sources} Rig source hashes (set RIG_SNAPSHOT to check them), and the Rig MIT license; no manifests rewritten."
             );
         }
-        _ => return Err("usage: cargo run -p xtask -- trace|hashes|api-doc|isolation-tests <linux|macos> <default|python>|isolation-results <suite> <feature> <directory>".into()),
+        _ => return Err("usage: cargo run -p xtask -- trace|hashes|api-doc|consumer-pin|postgres-round-trips|isolation-tests <linux|macos> <default|python>|isolation-results <suite> <feature> <directory>".into()),
     }
     Ok(())
 }

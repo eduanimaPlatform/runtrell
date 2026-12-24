@@ -41,7 +41,7 @@ jobs:
       postgres:
         image: postgres:18
         env:
-          POSTGRES_PASSWORD: runtrell-ci-disposable
+          POSTGRES_PASSWORD: postgres
         ports:
           - 5432:5432
         options: >-
@@ -50,7 +50,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     env:
-      RUNTRELL_TEST_DATABASE_URL: postgres://postgres:runtrell-ci-disposable@127.0.0.1:5432/postgres
+      RUNTRELL_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
       RIG_SNAPSHOT: ${{ github.workspace }}/rig-snapshot
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -123,7 +123,7 @@ jobs:
         run: cargo package --workspace --list --locked
       - name: Consumer compatibility manifest and Git pin check
         if: matrix.feature == 'default'
-        run: python3 tools/test-check-consumer-pin.py
+        run: cargo test -p xtask --locked consumer_pin
 
   linux-isolation:
     name: Linux isolation (${{ matrix.feature }})

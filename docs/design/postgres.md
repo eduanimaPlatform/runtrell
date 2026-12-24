@@ -496,7 +496,7 @@ dispatch and settlement, completion, and worker handoff. The control pool has
 two connections and the handler pool has eight. Report several samples.
 
 To measure wire round trips, pass the emitted test executable to
-`python3 tools/postgres-service-round-trips.py /absolute/path/to/service_queue-HASH`.
+`cargo run -p xtask --locked -- postgres-round-trips /absolute/path/to/service_queue-HASH`.
 Use a disposable PostgreSQL URL with host `127.0.0.1`. This measures the
 server's `ReadyForQuery` replies for worker connections between counter
 snapshots. It includes driver exchanges such as prepares and checkout pings.
