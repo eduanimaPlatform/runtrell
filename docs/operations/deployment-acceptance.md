@@ -350,7 +350,7 @@ its frozen versions; the second records the new configuration.
 
 **Setup.** Prepare a release manifest mapping consumers and container roles
 to checked source revisions, package versions and expected immutable images.
-Use the [consumer pin checker](../../tools/check-consumer-pin.py) for
+Use the [consumer pin checker](../adoption/consumer-compatibility.md) for
 applicable Rust consumers.
 
 **Inject.** Roll out the test worker image using the command in OPS-06 and

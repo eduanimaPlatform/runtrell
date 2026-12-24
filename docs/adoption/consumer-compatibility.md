@@ -54,14 +54,14 @@ guarantee through the transport boundary.
    test "$(git -C "$RUNTRELL_CHECKOUT" rev-parse HEAD)" = "$RUNTRELL_COMMIT"
    test -z "$(git -C "$RUNTRELL_CHECKOUT" status --porcelain)"
    ```
-2. In each consumer workspace, use Python 3.11 or later to check its lockfile.
+2. In each consumer workspace, check its lockfile with the release checkout.
    List the Runtrell crates that workspace is expected to use. The URL must match
    the Git source URL form recorded by Cargo, without the `git+` prefix, query,
    or commit fragment.
 
    ```sh
-   python3 "$RUNTRELL_CHECKOUT/tools/check-consumer-pin.py" \
-     Cargo.lock "$RUNTRELL_GIT_URL" "$RUNTRELL_COMMIT" \
+   cargo run --manifest-path "$RUNTRELL_CHECKOUT/Cargo.toml" -p xtask --locked -- \
+     consumer-pin Cargo.lock "$RUNTRELL_GIT_URL" "$RUNTRELL_COMMIT" \
      runtrell runtrell-postgres
    ```
 
