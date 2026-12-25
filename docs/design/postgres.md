@@ -286,8 +286,8 @@ Their foreign keys prevent removing referenced attempts or accounts. The Run
 and parent-account foreign keys also remain in force. The API keeps the Run
 account and account parents fixed. Use `account` or `lock_account_in` for
 current balances.
-`budget_entries` can report `settled = true` with SQL `NULL` usage for an
-unconfirmed attempt settled at its reservation. For reconciliation, attribute
+`budget_entries` can report `settled = true` with SQL `NULL` usage for a
+replaced attempt settled at its reservation. For reconciliation, attribute
 the original reserved tokens, cost, and quantities to each saved account as
 used. The view records the absence of a provider usage receipt.
 
