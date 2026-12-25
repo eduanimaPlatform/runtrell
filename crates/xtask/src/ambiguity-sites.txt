@@ -38,3 +38,14 @@ crates/runtrell-testkit/src/model_outcome_contracts.rs tool_does_not_allow_outco
 crates/runtrell-postgres/tests/erasure.rs erasure_role_accepts_attempt_settled_at_reservation RecoveryUnconfirmed 1
 # The replay fixture records an unknown send before proving that it did not run.
 crates/runtrell-testkit/src/budget_contracts.rs replay_admission_contract RecoveryUnconfirmed 1
+# Superseded-settlement contracts enumerate every closed reason as the original's outcome.
+crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for RecoveryUnconfirmed 1
+crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for ReceiptCommitUnconfirmed 1
+crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for InteractiveInputRequired 1
+crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for InvocationInterrupted 1
+crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for TransportAfterPossibleWrite 1
+crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for ResponseLost 1
+crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for ResponseDecode 1
+crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for ResponseByteLimit 1
+crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for ResponseIdentityUnverified 1
+crates/runtrell-testkit/src/model_outcome_contracts.rs superseded_chain ResponseLost 1

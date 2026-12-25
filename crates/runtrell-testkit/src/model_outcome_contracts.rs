@@ -930,6 +930,479 @@ pub async fn superseded_reservation_accounting(
     );
 }
 
+/// What the ledger knows about the replaced attempt when its replacement settles.
+#[derive(Clone, Copy, Debug)]
+enum Original {
+    /// The adapter or recovery stored an unknown outcome.
+    Unknown(AmbiguityReason),
+    /// An accepted job that the provider no longer has.
+    LostJob,
+    /// An observation whose usage cannot settle.
+    PartialUsage,
+    /// An observation whose usage the engine can settle.
+    MeasuredUsage,
+    /// An account chain without consent, settled by its owner from a partial
+    /// observation.
+    OwnerSettled,
+}
+
+/// The reason after this one. The match is exhaustive, so a new reason cannot
+/// be left out of the contract.
+fn next_reason(reason: AmbiguityReason) -> Option<AmbiguityReason> {
+    use AmbiguityReason::*;
+    match reason {
+        InteractiveInputRequired => Some(TransportAfterPossibleWrite),
+        TransportAfterPossibleWrite => Some(ResponseLost),
+        ResponseLost => Some(ResponseDecode),
+        ResponseDecode => Some(ResponseByteLimit),
+        ResponseByteLimit => Some(ResponseIdentityUnverified),
+        ResponseIdentityUnverified => Some(InvocationInterrupted),
+        InvocationInterrupted => Some(ReceiptCommitUnconfirmed),
+        ReceiptCommitUnconfirmed => Some(RecoveryUnconfirmed),
+        RecoveryUnconfirmed => None,
+    }
+}
+
+/// The unknown outcome stored for a reason, with evidence that fits it.
+fn unknown_for(reason: AmbiguityReason) -> ExternalResult {
+    match reason {
+        AmbiguityReason::RecoveryUnconfirmed => ExternalResult::ambiguous(
+            AmbiguityEvidence::DispatchRecorded,
+            AmbiguityReason::RecoveryUnconfirmed,
+        ),
+        AmbiguityReason::ReceiptCommitUnconfirmed => ExternalResult::ambiguous(
+            AmbiguityEvidence::ReceiptWriteAttempted,
+            AmbiguityReason::ReceiptCommitUnconfirmed,
+        ),
+        AmbiguityReason::InteractiveInputRequired => ExternalResult::ambiguous(
+            AmbiguityEvidence::InvocationStarted,
+            AmbiguityReason::InteractiveInputRequired,
+        ),
+        AmbiguityReason::InvocationInterrupted => ExternalResult::ambiguous(
+            AmbiguityEvidence::InvocationStarted,
+            AmbiguityReason::InvocationInterrupted,
+        ),
+        AmbiguityReason::TransportAfterPossibleWrite => ExternalResult::ambiguous(
+            AmbiguityEvidence::ReceiptObserved,
+            AmbiguityReason::TransportAfterPossibleWrite,
+        ),
+        AmbiguityReason::ResponseLost => ExternalResult::ambiguous(
+            AmbiguityEvidence::ReceiptObserved,
+            AmbiguityReason::ResponseLost,
+        ),
+        AmbiguityReason::ResponseDecode => ExternalResult::ambiguous(
+            AmbiguityEvidence::ReceiptObserved,
+            AmbiguityReason::ResponseDecode,
+        ),
+        AmbiguityReason::ResponseByteLimit => ExternalResult::ambiguous(
+            AmbiguityEvidence::ReceiptObserved,
+            AmbiguityReason::ResponseByteLimit,
+        ),
+        AmbiguityReason::ResponseIdentityUnverified => ExternalResult::ambiguous(
+            AmbiguityEvidence::ReceiptObserved,
+            AmbiguityReason::ResponseIdentityUnverified,
+        ),
+    }
+}
+
+fn applied_with(input: u64, output: Option<u64>, requests: u64) -> ExternalResult {
+    ExternalResult::Applied {
+        output: json!({}),
+        usage: Usage {
+            model: "model".into(),
+            input: Some(input),
+            output,
+            micro_usd: output.map(|output| input + output),
+            quantities: [("requests".into(), requests)].into(),
+            ..Usage::default()
+        },
+        external_id: None,
+        physical_evidence: None,
+    }
+}
+
+/// An opted-in chain settles every replaced model attempt at its reservation,
+/// whatever made the outcome unknown, unless measured usage can still settle it.
+pub async fn superseded_unknown_settlement(store: &impl ControlStore, fail_next: impl Fn()) {
+    let mut reason = Some(AmbiguityReason::InteractiveInputRequired);
+    let mut originals = vec![
+        Original::LostJob,
+        Original::PartialUsage,
+        Original::MeasuredUsage,
+        Original::OwnerSettled,
+    ];
+    while let Some(current) = reason {
+        originals.push(Original::Unknown(current));
+        reason = next_reason(current);
+    }
+    for (index, original) in originals.into_iter().enumerate() {
+        let run = Box::pin(superseded_original(store, &fail_next, index, original)).await;
+        release_run_slot(store, &run).await;
+    }
+    let run = Box::pin(superseded_chain(store)).await;
+    release_run_slot(store, &run).await;
+}
+
+/// An unfinished Run must not keep its admission slot for later contracts.
+async fn release_run_slot(store: &impl ControlStore, run: &RunHandle) {
+    store
+        .release_slot(&format!("active:{}:{}", run.tenant, run.id))
+        .await
+        .unwrap();
+}
+
+async fn superseded_original(
+    store: &impl ControlStore,
+    fail_next: &impl Fn(),
+    index: usize,
+    case: Original,
+) -> RunHandle {
+    let tenant = format!("superseded-{index}");
+    let policy = AccountPolicy {
+        continue_with_unknown: true,
+        settle_superseded_model_at_reservation: !matches!(case, Original::OwnerSettled),
+        ..AccountPolicy::default()
+    };
+    let limit = Amount::new(10_000, 10_000);
+    let parent = store
+        .create_account_with_policy(&tenant, limit, None, policy.clone())
+        .await
+        .unwrap();
+    let account = store
+        .create_account_with_policy(&tenant, limit, Some(parent.clone()), policy)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new(&tenant, &tenant, account.clone(), ""))
+        .await
+        .unwrap();
+    let old_claim = store.claim(&run, "original", 1, 4).await.unwrap();
+    let reserve = Amount::new(100, 100);
+    let mut request = DispatchRequest::new(
+        "generation",
+        OperationKind::Model,
+        "model",
+        json!({}),
+        reserve,
+    );
+    request.quantities.insert("requests".into(), 3);
+    let original = store.begin(&old_claim, request.clone(), 2).await.unwrap();
+    store.mark_sent(&old_claim, &original.id, 3).await.unwrap();
+    let reason = match case {
+        Original::Unknown(reason) => reason,
+        Original::LostJob => AmbiguityReason::RecoveryUnconfirmed,
+        Original::PartialUsage | Original::MeasuredUsage | Original::OwnerSettled => {
+            AmbiguityReason::ResponseLost
+        }
+    };
+    let ambiguity = unknown_for(reason);
+    if matches!(case, Original::LostJob) {
+        let accepted = ExternalResult::Accepted {
+            external_id: "job".into(),
+        };
+        store
+            .record(&old_claim, &original.id, accepted, 3)
+            .await
+            .unwrap();
+    }
+    store
+        .record(&old_claim, &original.id, ambiguity.clone(), 3)
+        .await
+        .unwrap();
+    let observed = match case {
+        Original::PartialUsage | Original::OwnerSettled => Some(applied_with(5, None, 2)),
+        Original::MeasuredUsage => Some(applied_with(5, Some(5), 2)),
+        Original::Unknown(_) | Original::LostJob => None,
+    };
+    let claim = store.claim(&run, "replacement", 5, 100).await.unwrap();
+    request.attempt = 2;
+    request.outcome_retry = true;
+    let replacement = store.begin(&claim, request.clone(), 5).await.unwrap();
+    store.mark_sent(&claim, &replacement.id, 6).await.unwrap();
+    if let Some(observed) = &observed {
+        store
+            .observe_result(&claim, &original.id, observed.clone(), 6)
+            .await
+            .unwrap();
+    }
+    let applied = applied_with(20, Some(10), 1);
+    fail_next();
+    assert!(
+        store
+            .record(&claim, &replacement.id, applied.clone(), 7)
+            .await
+            .is_err(),
+        "{case:?}"
+    );
+    assert!(
+        store
+            .list_operations(&run)
+            .await
+            .unwrap()
+            .iter()
+            .all(|attempt| !attempt.settled),
+        "{case:?}"
+    );
+    // A new worker writes both settlements after the failed transaction.
+    let claim = store.claim(&run, "restarted", 200, 1000).await.unwrap();
+    for _ in 0..2 {
+        store
+            .record(&claim, &replacement.id, applied.clone(), 201)
+            .await
+            .unwrap();
+    }
+    let billed = Amount::new(30, 30);
+    if matches!(case, Original::MeasuredUsage) {
+        for id in [&account, &parent] {
+            let balance = store.account(id).await.unwrap();
+            assert_eq!(balance.used, billed, "{case:?}");
+            assert_eq!(balance.reserved, reserve, "{case:?}");
+            assert_eq!(balance.unknown, 1, "{case:?}");
+        }
+        store
+            .record(&claim, &original.id, observed.clone().unwrap(), 202)
+            .await
+            .unwrap();
+        for id in [&account, &parent] {
+            let balance = store.account(id).await.unwrap();
+            assert_eq!(balance.used, Amount::new(40, 40), "{case:?}");
+            assert_eq!(balance.reserved, Amount::default(), "{case:?}");
+            assert_eq!(balance.unknown, 0, "{case:?}");
+            assert_eq!(balance.quantity_used["requests"], 3, "{case:?}");
+        }
+        return run;
+    }
+    if matches!(case, Original::OwnerSettled) {
+        let rate = 1_000_000;
+        let price = Price {
+            model: "model".into(),
+            input: rate,
+            cached: rate,
+            output: rate,
+            reasoning: rate,
+            image_input: rate,
+            image_output: rate,
+            cached_image_input: rate,
+        };
+        store
+            .settle_recovered(
+                &run,
+                &original.id,
+                SettlementRecovery {
+                    basis: "verified-usage".into(),
+                    usage: Usage {
+                        model: "model".into(),
+                        input: Some(5),
+                        output: Some(5),
+                        quantities: [("requests".into(), 2)].into(),
+                        ..Usage::default()
+                    },
+                    price: Some(price),
+                },
+                crate::owner_contracts::command("superseded-usage"),
+                202,
+            )
+            .await
+            .unwrap();
+        let operations = store.list_operations(&run).await.unwrap();
+        assert!(operations.iter().all(Operation::transcript_purge_ready));
+        for id in [&account, &parent] {
+            let balance = store.account(id).await.unwrap();
+            assert_eq!(balance.used, Amount::new(40, 40), "{case:?}");
+            assert_eq!(balance.reserved, Amount::default(), "{case:?}");
+            assert_eq!(balance.unknown, 0, "{case:?}");
+        }
+        // Settling leaves the Run for its owner to resume.
+        expect(
+            &run,
+            ExpectedOutcome {
+                exceptions: vec![OutcomeException {
+                    unknown_usage: false,
+                    unsettled: false,
+                    ambiguity: None,
+                    usage_issue: None,
+                    ..OutcomeException::unresolved("generation", OperationKind::Model, reason)
+                }],
+                terminal_unknown: false,
+                operator_wait: true,
+            },
+        );
+        return run;
+    }
+    let late = applied_with(5, Some(5), 2);
+    assert_eq!(
+        store.record(&claim, &original.id, late.clone(), 202).await,
+        Err(Error::Conflict),
+        "{case:?}"
+    );
+    assert_eq!(
+        store.observe_result(&claim, &original.id, late, 202).await,
+        Err(Error::Conflict),
+        "{case:?}"
+    );
+    let saved = store
+        .list_operations(&run)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|attempt| attempt.id == original.id)
+        .unwrap();
+    assert_eq!(saved.state, OperationState::Unknown, "{case:?}");
+    assert_eq!(saved.result, Some(ambiguity), "{case:?}");
+    assert!(saved.settled && !saved.unknown_usage, "{case:?}");
+    assert!(saved.usage_observations.is_empty(), "{case:?}");
+    assert!(saved.transcript_purge_ready(), "{case:?}");
+    for id in [&account, &parent] {
+        let balance = store.account(id).await.unwrap();
+        assert_eq!(
+            balance.used,
+            reserve.checked_add(billed).unwrap(),
+            "{case:?}"
+        );
+        assert_eq!(balance.reserved, Amount::default(), "{case:?}");
+        assert_eq!(balance.unknown, 0, "{case:?}");
+        assert_eq!(balance.quantity_used["requests"], 4, "{case:?}");
+        assert_eq!(balance.quantity_reserved["requests"], 0, "{case:?}");
+    }
+    runtrell::test_outcomes::expect_operations(
+        &run,
+        [OutcomeException {
+            unknown_usage: false,
+            unsettled: false,
+            ..OutcomeException::unresolved("generation", OperationKind::Model, reason)
+        }],
+    );
+    run
+}
+
+/// A transient failure, its unknown retry and the replacement, then a second
+/// logical call in the same Run: each replaced attempt settles exactly once.
+async fn superseded_chain(store: &impl ControlStore) -> RunHandle {
+    let account = store
+        .create_account_with_policy(
+            "superseded-chain",
+            Amount::new(10_000, 10_000),
+            None,
+            AccountPolicy {
+                continue_with_unknown: true,
+                settle_superseded_model_at_reservation: true,
+                ..AccountPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new(
+            "superseded-chain",
+            "superseded",
+            account.clone(),
+            "",
+        ))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "worker", 1, 1000).await.unwrap();
+    let reserve = Amount::new(100, 100);
+    let lost = ExternalResult::ambiguous(
+        AmbiguityEvidence::ReceiptObserved,
+        AmbiguityReason::ResponseLost,
+    );
+    let request = |key: &str, attempt, outcome_retry| {
+        let mut request =
+            DispatchRequest::new(key, OperationKind::Model, "model", json!({}), reserve);
+        request.attempt = attempt;
+        request.outcome_retry = outcome_retry;
+        request
+    };
+
+    let first = store
+        .begin(&claim, request("generation", 1, false), 2)
+        .await
+        .unwrap();
+    store.mark_sent(&claim, &first.id, 2).await.unwrap();
+    let transient = ExternalResult::Failed {
+        physical_evidence: None,
+        code: "HTTP_503".into(),
+        usage: Usage::default(),
+        retry_after: Some(1),
+        repair_hint: None,
+        provider_diagnostic: None,
+    };
+    assert_eq!(
+        store.record(&claim, &first.id, transient, 3).await,
+        Err(Error::UsageUnknown)
+    );
+    let calls = [("generation", 2), ("judgement", 1)];
+    for (key, attempt) in calls {
+        let original = store
+            .begin(&claim, request(key, attempt, false), 4)
+            .await
+            .unwrap();
+        store.mark_sent(&claim, &original.id, 4).await.unwrap();
+        store
+            .record(&claim, &original.id, lost.clone(), 5)
+            .await
+            .unwrap();
+    }
+    for (settled, (key, attempt)) in (1..).zip(calls) {
+        let replacement = store
+            .begin(&claim, request(key, attempt + 1, true), 6)
+            .await
+            .unwrap();
+        store.mark_sent(&claim, &replacement.id, 6).await.unwrap();
+        for _ in 0..2 {
+            store
+                .record(&claim, &replacement.id, applied_with(20, Some(10), 1), 7)
+                .await
+                .unwrap();
+        }
+        let balance = store.account(&account).await.unwrap();
+        assert_eq!(balance.used, Amount::new(130 * settled, 130 * settled));
+    }
+    assert_eq!(
+        store
+            .begin(&claim, request("generation", 4, true), 8)
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    // Only the known transient failure still waits for its usage.
+    let balance = store.account(&account).await.unwrap();
+    assert_eq!(balance.reserved, reserve);
+    assert_eq!(balance.unknown, 1);
+    let unsettled: Vec<_> = store
+        .list_operations(&run)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|op| !op.settled)
+        .map(|op| op.id)
+        .collect();
+    assert_eq!(unsettled, [first.id]);
+    let settled = |key, attempt| OutcomeException {
+        attempt,
+        unknown_usage: false,
+        unsettled: false,
+        ..OutcomeException::unresolved(key, OperationKind::Model, AmbiguityReason::ResponseLost)
+    };
+    runtrell::test_outcomes::expect_operations(
+        &run,
+        [
+            OutcomeException {
+                unknown_usage: true,
+                usage_issue: Some(UsageIssue::Missing),
+                ..OutcomeException::unsettled(
+                    "generation",
+                    OperationKind::Model,
+                    OperationState::Failed,
+                )
+            },
+            settled("generation", 2),
+            settled("judgement", 1),
+        ],
+    );
+    run
+}
+
 pub async fn tool_does_not_allow_outcome_replacement(store: &impl ControlStore) {
     let account = store
         .create_account_with_policy(
