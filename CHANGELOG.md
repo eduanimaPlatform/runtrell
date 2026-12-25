@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.13.0-rc.19
+
+### Changed
+
+- With `settle_superseded_model_at_reservation`, a replaced model or compaction
+  attempt now settles at its reservation whatever made its outcome unknown,
+  including a lost or unreadable response, a lost accepted job and an
+  observation whose usage cannot settle. Previously only an unconfirmed
+  dispatch did. Saved measured usage that can still settle the attempt takes
+  precedence, and the setting remains off by default.
+
+### Fixed
+
+- A replaced attempt that its owner settled no longer blocks transcript purge.
+
 ## 0.13.0-rc.18
 
 - Select shared budget accounts when reserving each dispatch attempt. The Run

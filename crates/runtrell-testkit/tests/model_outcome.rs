@@ -29,6 +29,7 @@ fn model_outcome_recovery() {
             recover_model_outcome(store.clone(), store.clone(), case).await;
         }
         superseded_reservation_accounting(store.as_ref(), || store.fail_next_write()).await;
+        superseded_unknown_settlement(store.as_ref(), || store.fail_next_write()).await;
         tool_does_not_allow_outcome_replacement(store.as_ref()).await;
     });
 }

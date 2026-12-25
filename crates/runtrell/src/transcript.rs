@@ -79,7 +79,7 @@ impl Operation {
         self.settled
             && !self.unknown_usage
             && (matches!(self.state, OperationState::Applied | OperationState::Failed)
-                || self.is_superseded_unconfirmed_dispatch())
+                || self.is_superseded_unknown_model())
     }
 
     #[doc(hidden)]

@@ -44,6 +44,7 @@ async fn model_outcome_recovery() {
         recover_model_outcome(first.clone(), second.clone(), case).await;
     }
     superseded_reservation_accounting(first.as_ref(), || first.fail_next_write()).await;
+    superseded_unknown_settlement(first.as_ref(), || first.fail_next_write()).await;
     tool_does_not_allow_outcome_replacement(first.as_ref()).await;
     runtrell_testkit::driver_contracts::stop_at_dispatch_body(first.clone(), second).await;
     model_http_rejection(first).await;

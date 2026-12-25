@@ -233,15 +233,24 @@ result is complete.
 
 All accounts on the original reservation must opt in via
 `AccountPolicy::settle_superseded_model_at_reservation` for reservation settlement.
-When the separately reserved model or compaction attempt is durably Applied
-with settled usage, its
-original `RecoveryUnconfirmed / DispatchRecorded` attempt moves from reserved
-to used at its original token, cost and quantity reservation. Both settlements
-commit together, including when the replacement's saved result requires owner
-settlement. The original outcome remains Unknown and is eligible for
-transcript purge. Provider allowances are independent: only verified billing
-evidence consumes an allowance. Late delivery cannot replace this settlement.
-A failed or ambiguous replacement leaves the original reservation intact.
+The setting is off by default. When the separately reserved model or compaction
+attempt is durably Applied with settled usage, the attempt it replaced moves from
+reserved to used at its original token, cost and quantity reservation, whatever
+made its outcome unknown: the recorded `AmbiguityReason` does not matter, and
+neither does an earlier acceptance of a job that was later lost or an
+observation whose usage cannot settle. Both settlements commit together,
+including when the replacement's saved result requires owner settlement, and
+each replaced attempt is charged once. The original outcome remains Unknown, is
+never replayed and becomes eligible for transcript purge. Provider allowances
+are independent: only verified billing evidence consumes an allowance.
+
+Measured usage takes precedence. If a saved observation of the original can
+still settle it, the replacement leaves the original reserved and reconciliation
+records the measured amount. An original that a later lookup moved out of
+Unknown (Accepted, Applied or Failed) also keeps its ordinary settlement. After
+a reservation settlement, a later receipt for the original is refused and
+balances do not change. A failed or ambiguous replacement leaves the original
+reservation intact.
 
 **Settling never resumes execution.** `settle_recovered` also leaves the Run under an operator hold: for a non-terminal Run it sets `Waiting(OPERATOR_ACTION_WAIT)` and clears the owner, so an old claim holder's next fence fails (`OwnershipLost`). While the hold stands, `claim` keeps the state, every new-work fence (`check(.., true)`, `begin`, `mark_pending_send`, `checkpoint`) returns `Closed`, `wait` cannot overwrite it, and `drive` returns the record without a lookup or send. Only the separate owner action `OperationStore::resume_held(run, expected_revision, command, now)` lifts it; the Run becomes `Queued` and a worker must claim it. A terminal Run is left as it is. The transactional checks and immutable retry contract are defined in [api.md](api.md#owner-command-receipts).
 

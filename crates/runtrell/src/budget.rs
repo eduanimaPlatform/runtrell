@@ -29,7 +29,10 @@ pub struct AccountPolicy {
     pub warning_percentages: Vec<u8>,
     pub continue_with_unknown: bool,
     pub finalize_after_stop: bool,
-    /// Charge an unconfirmed model dispatch at its reservation when its replacement settles successfully.
+    /// Charge a replaced Model or Compaction attempt at its reservation when its
+    /// separately reserved replacement settles successfully, whatever made its
+    /// outcome unknown. Every account on the original reservation must opt in.
+    /// Saved measured usage that can still settle the attempt takes precedence.
     #[serde(default)]
     pub settle_superseded_model_at_reservation: bool,
 }
@@ -320,16 +323,16 @@ pub fn settle_superseded_model(
         op.run == replacement.run
             && op.request.key == *replaced_key
             && op.request.attempt.checked_add(1) == Some(replacement.request.attempt)
-            && op.is_superseded_unconfirmed_dispatch()
+            && op.is_superseded_unknown_model()
             && !op.settled
             && op.unknown_usage
-            && op
-                .unsettled_result
-                .as_ref()
-                .is_none_or(|result| result.ambiguity().is_some())
     }) else {
         return Ok(());
     };
+    // Measured usage is never replaced by the reservation; reconciliation records it.
+    if original.saved_settlement_result()?.is_some() {
+        return Ok(());
+    }
 
     for id in &original.budget_accounts {
         if !accounts
@@ -372,21 +375,15 @@ pub fn settle_superseded_model(
 }
 
 impl Operation {
-    pub(crate) fn is_superseded_unconfirmed_dispatch(&self) -> bool {
+    /// A Model or Compaction attempt with an unknown outcome and a separately
+    /// reserved replacement.
+    pub(crate) fn is_superseded_unknown_model(&self) -> bool {
         self.superseded_by_outcome_retry
             && self.state == OperationState::Unknown
             && matches!(
                 self.request.kind,
                 OperationKind::Model | OperationKind::Compaction
             )
-            && self
-                .result
-                .as_ref()
-                .and_then(ExternalResult::ambiguity)
-                .is_some_and(|outcome| {
-                    outcome.reason() == AmbiguityReason::RecoveryUnconfirmed
-                        && *outcome.evidence() == AmbiguityEvidence::DispatchRecorded
-                })
     }
 }
 
