@@ -1050,11 +1050,15 @@ pub async fn selected_account_shrink<S: ControlStore + 'static>(store: std::sync
     );
 }
 
-pub async fn slow_shared_account_selection<S: ControlStore + 'static>(store: std::sync::Arc<S>) {
+pub async fn slow_shared_account_selection<S: ControlStore + 'static>(
+    store: std::sync::Arc<S>,
+    valid_window: std::ops::Range<u64>,
+) {
     struct Select {
         clock: crate::TestClock,
         prior: String,
         current: String,
+        valid_window: std::ops::Range<u64>,
     }
     impl Policy for Select {
         fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
@@ -1076,7 +1080,7 @@ pub async fn slow_shared_account_selection<S: ControlStore + 'static>(store: std
             } else {
                 Ok(SharedBudgetSelection {
                     accounts: vec![self.current.clone()],
-                    window: Some(10..20),
+                    window: Some(self.valid_window.clone()),
                 })
             }
         }
@@ -1106,6 +1110,7 @@ pub async fn slow_shared_account_selection<S: ControlStore + 'static>(store: std
             clock,
             prior: prior.clone(),
             current: current.clone(),
+            valid_window,
         },
         model: crate::FakeModel::scripted(vec![crate::FakeModel::decision(
             json!({"decision":"done"}),
@@ -1137,6 +1142,7 @@ fn boxed<F: std::future::Future>(contract: impl FnOnce() -> F) -> std::pin::Pin<
 pub async fn request_bound_recovery<S: ControlStore + 'static>(
     store: std::sync::Arc<S>,
     successor: std::sync::Arc<S>,
+    valid_window: std::ops::Range<u64>,
 ) {
     use std::sync::{Arc, atomic::Ordering};
 
@@ -1144,6 +1150,7 @@ pub async fn request_bound_recovery<S: ControlStore + 'static>(
         clock: crate::TestClock,
         prior: String,
         current: String,
+        valid_window: std::ops::Range<u64>,
     }
     impl Policy for Select {
         fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
@@ -1160,7 +1167,7 @@ pub async fn request_bound_recovery<S: ControlStore + 'static>(
                 self.clock.0.store(10, Ordering::SeqCst);
                 (&self.prior, 0..10)
             } else {
-                (&self.current, 10..20)
+                (&self.current, self.valid_window.clone())
             };
             Ok(SharedBudgetSelection {
                 accounts: vec![account.clone()],
@@ -1346,6 +1353,7 @@ pub async fn request_bound_recovery<S: ControlStore + 'static>(
                     clock: clock.clone(),
                     prior: prior.clone(),
                     current: current.clone(),
+                    valid_window: valid_window.clone(),
                 },
                 clock: clock.clone(),
                 validator: Arc::new(crate::DecisionValidator::default()),
@@ -1407,6 +1415,7 @@ pub async fn request_bound_recovery<S: ControlStore + 'static>(
                 clock: clock.clone(),
                 prior: current,
                 current: prior,
+                valid_window: valid_window.clone(),
             },
             clock,
             validator: Arc::new(crate::DecisionValidator::default()),
@@ -1459,6 +1468,7 @@ pub async fn request_bound_recovery<S: ControlStore + 'static>(
                 clock: clock.clone(),
                 prior: account.clone(),
                 current: account.clone(),
+                valid_window: valid_window.clone(),
             },
             clock: clock.clone(),
             validator: Arc::new(crate::DecisionValidator::default()),

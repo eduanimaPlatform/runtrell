@@ -57,7 +57,9 @@ Schema 10 applies `0007_capacity_wait.sql` to add
 `service_runs.capacity_scopes`. The service remembers the operation's
 required permit scopes when an intent fails for capacity. The claim query
 checks these scopes before ordering eligible work, so workers do not restore
-blocked Runs on each scan. Permit allocation remains atomic and fences still
+blocked Runs on each scan. Migration `0010_capacity_deadline.sql` also lets
+a Run wake when a reservation or replay deadline expires while permits are
+still held. Rerun initialization to add this field before connecting workers. Permit allocation remains atomic and fences still
 check the claim generation. Admission and permit releases send PostgreSQL
 notifications on commit. Workers use a dedicated listener connection and
 recheck the durable queue on a timer. The notification connection needs
@@ -370,8 +372,11 @@ PostgreSQL stores account policy, extra quantity reservations and usage, and
 delivered warnings in JSONB columns on `budget_accounts`. A new reservation
 locks the Run and selected shared account chains in account ID order, then
 saves the effective set in `attempt_accounts` with the intent and balances.
-It checks any selection window after acquiring account and capacity locks and
-commits the checked timestamp with the attempt. Release and settlement lock the stored accounts in the same order. Successful
+It checks the selection window with PostgreSQL's wall clock after acquiring
+the account and capacity locks. An expired window rolls back the attempt and
+its permits so the host can select accounts again. Budget and capacity refusals
+also refresh the selection when its window has expired. Attempt and lease timestamps
+use the runtime clock. Release and settlement lock the stored accounts in the same order. Successful
 replacement settlement can also lock the original attempt's accounts.
 Run policy lives in the spec. Priority and fairness weight live in
 `queue_entries.scheduling`. The scheduler uses the same `budget::queue_index`

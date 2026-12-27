@@ -44,6 +44,9 @@ pub enum Error {
     QueueTimeout,
     #[error("machine wait: {0}")]
     Pending(String),
+    /// The next eligible retry time in Unix milliseconds.
+    #[error("retry backoff until {until}")]
+    RetryBackoff { until: u64 },
     #[error("worker is stopping")]
     WorkerStopping,
     #[error("request exceeds its byte limit")]
@@ -95,6 +98,7 @@ impl Error {
             | Self::Backpressure
             | Self::QueueTimeout
             | Self::Pending(_)
+            | Self::RetryBackoff { .. }
             | Self::WorkerStopping
             | Self::NotFound
             | Self::Storage
@@ -1057,7 +1061,7 @@ pub struct ResourceExtension {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SharedBudgetSelection {
     pub accounts: Vec<String>,
-    /// Half-open interval in Unix milliseconds on the runtime Clock.
+    /// Half-open interval in Unix milliseconds on the reservation store's clock.
     pub window: Option<std::ops::Range<u64>>,
 }
 
@@ -1117,6 +1121,11 @@ impl<'a> ReservationOptions<'a> {
             crate::budget::quote_model_reservation(accounts, ids, policy, quote, request)?;
         }
         Ok(())
+    }
+
+    /// Returns the half-open window for the selected shared budget accounts.
+    pub fn selection_window(&self) -> Option<&std::ops::Range<u64>> {
+        self.window.as_ref()
     }
 
     /// Checks the reservation timestamp against the selection window.
@@ -1383,6 +1392,8 @@ pub enum CloseReason {
     Cancelled,
     /// A fixed limit of the Run or the attempt passed; carries its result code.
     Limit(String),
+    /// A tool rejected its input during preparation.
+    ToolPreparationRejected(&'static str),
     /// The attempt is no longer permitted.
     PermissionDenied,
     /// The Run has ended.
@@ -1397,6 +1408,7 @@ impl CloseReason {
             Self::WorkerStopped | Self::ClaimLost | Self::NoSendSlot | Self::Interrupted => true,
             Self::Cancelled
             | Self::Limit(_)
+            | Self::ToolPreparationRejected(_)
             | Self::PermissionDenied
             | Self::RunEnded
             | Self::Abandoned => false,
@@ -1414,6 +1426,7 @@ impl CloseReason {
             Self::Cancelled => Error::Closed,
             Self::Limit(code) if code == "DEADLINE_BEFORE_SEND" => Error::Deadline,
             Self::Limit(code) => Error::Invalid(code.clone()),
+            Self::ToolPreparationRejected(code) => Error::Invalid((*code).into()),
             Self::PermissionDenied => Error::PermissionDenied,
             Self::RunEnded | Self::Abandoned => {
                 Error::Invalid("DISPATCH_PREPARATION_FAILED".into())
@@ -1473,6 +1486,17 @@ pub enum ExternalResult {
     Ambiguous(AmbiguousOutcome),
 }
 impl ExternalResult {
+    pub(crate) fn rejected_before_execution(code: &str, repair_hint: Option<String>) -> Self {
+        Self::Failed {
+            physical_evidence: None,
+            code: code.into(),
+            usage: Usage::non_billable(NonBillableReason::RejectedBeforeExecution),
+            retry_after: None,
+            repair_hint,
+            provider_diagnostic: None,
+        }
+    }
+
     fn evidence_rank(&self) -> u8 {
         match self {
             Self::Applied { .. } | Self::Failed { .. } => 5,
@@ -2011,6 +2035,16 @@ impl Operation {
         let not_sent = matches!(reason, CloseReason::Limit(code) if code == "REQUEST_NOT_SENT");
         let result = if not_sent && !cancelled_before_send {
             ExternalResult::retryable_not_sent()
+        } else if let CloseReason::ToolPreparationRejected(code) = reason
+            && !cancelled_before_send
+        {
+            if old.request.kind != OperationKind::Tool || old.send_count != 0 {
+                return Err(Error::Conflict);
+            }
+            ExternalResult::rejected_before_execution(
+                code,
+                Some("Choose a supported input within the tool's limits.".into()),
+            )
         } else {
             let code = match reason {
                 _ if cancelled_before_send => "CANCELLED_BEFORE_SEND",
@@ -2020,6 +2054,7 @@ impl Operation {
                 CloseReason::Interrupted => "INTERRUPTED_BEFORE_SEND",
                 CloseReason::Cancelled => "CANCELLED_BEFORE_SEND",
                 CloseReason::Limit(code) => code,
+                CloseReason::ToolPreparationRejected(code) => code,
                 CloseReason::PermissionDenied => "PERMISSION_DENIED",
                 CloseReason::RunEnded => "DISPATCH_PREPARATION_FAILED",
                 CloseReason::Abandoned if approval_rejected => "PERMISSION_DENIED",

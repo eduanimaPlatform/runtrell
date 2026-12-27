@@ -69,6 +69,10 @@ payload erasure and final markers are idempotent. Existing owner receipts are
 historical evidence only: returning an old resume receipt never resumes a marked
 run. New resume commands fail `Closed`.
 
+Explicit Run erasure removes approval targets, catalog revisions and free-form
+reasons in the same transaction as attempt payload erasure. Decision and send
+attribution remain available for audit.
+
 This is logical deletion from current runtime storage. PostgreSQL MVCC dead tuples,
 WAL, replicas/backups, filesystem snapshots and storage-provider version history
 require the host's storage retention/backup policy; SQL deletion is not a physical

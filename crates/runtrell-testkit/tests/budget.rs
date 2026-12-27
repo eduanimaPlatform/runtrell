@@ -102,6 +102,7 @@ fn slow_shared_account_selection() {
     let _outcomes = runtrell::test_outcomes::guard();
     block_on(budget_contracts::slow_shared_account_selection(
         std::sync::Arc::new(runtrell::memory::MemoryStore::default()),
+        10..20,
     ));
 }
 
@@ -118,5 +119,6 @@ fn request_bound_recovery() {
     block_on(budget_contracts::request_bound_recovery(
         store.clone(),
         store,
+        10..20,
     ));
 }

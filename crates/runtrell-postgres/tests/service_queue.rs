@@ -1426,7 +1426,16 @@ async fn worker_stops_on_permanent_claim_and_renewal_errors() {
 }
 
 #[tokio::test]
+async fn regression_capacity_wait_ends_at_recovery_deadline() {
+    verify_capacity_wait(Some(12)).await;
+}
+
+#[tokio::test]
 async fn capacity_wait_is_eligible_only_when_matching_permits_are_free() {
+    verify_capacity_wait(None).await;
+}
+
+async fn verify_capacity_wait(recovery_until: Option<u64>) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
     let pool = runtrell_postgres::pool_options()
         .connect(&url)
@@ -1493,6 +1502,7 @@ async fn capacity_wait_is_eligible_only_when_matching_permits_are_free() {
         Amount::new(1, 1),
     );
     dispatch.provider_quota_group = Some("shared".into());
+    dispatch.recovery_until = recovery_until;
     assert_eq!(
         store.begin(&claim, dispatch.clone(), 1).await.unwrap_err(),
         Error::Backpressure
@@ -1533,9 +1543,21 @@ async fn capacity_wait_is_eligible_only_when_matching_permits_are_free() {
         store.claim_next("worker", 11, 100).await.unwrap().is_none(),
         "an unrelated release and elapsed retry time must not re-drive the run"
     );
-    store.release_slot(&blocker.key).await.unwrap();
-    // No listener was connected during release. A rescan must still find it.
-    let resumed = store.claim_next("worker", 11, 100).await.unwrap().unwrap();
+    let wake_at = if let Some(deadline) = recovery_until {
+        deadline
+    } else {
+        store.release_slot(&blocker.key).await.unwrap();
+        11
+    };
+    let resumed = store
+        .claim_next("worker", wake_at, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    if recovery_until.is_some() {
+        assert_eq!(resumed.run, run);
+        return;
+    }
     assert_eq!(resumed.run, run);
     assert!(resumed.generation > claim.generation);
     store.begin(&resumed, dispatch, 11).await.unwrap();

@@ -295,25 +295,39 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
         let input: DocumentViewInput = serde_json::from_value(input)
             .map_err(|_| Error::Invalid("DOCUMENT_VIEW_INPUT".into()))?;
         let target = input.attachment.declaration();
-        if target.bytes > self.limits.max_bytes as u64
-            || self.limits.max_bytes == 0
+        if self.limits.max_bytes == 0
             || self.limits.timeout == 0
             || self.limits.max_selected_pages == 0
         {
-            return Err(Error::Invalid("DOCUMENT_BYTES_LIMIT".into()));
+            return Err(Error::Invalid("DOCUMENT_VIEW_LIMIT_CONFIGURATION".into()));
+        }
+        if target.bytes > self.limits.max_bytes as u64
+            || (target.mime_type != "application/pdf"
+                && target.bytes > self.resolver.limits.max_image_bytes as u64)
+        {
+            return Err(Error::InvalidToolInput {
+                path: "/attachment".into(),
+                hint: "Choose a document within the tool's byte limit.".into(),
+            });
         }
         if !matches!(
             target.mime_type.as_str(),
             "application/pdf" | "image/png" | "image/jpeg" | "image/webp"
         ) {
-            return Err(Error::Unsupported("document_view_mime".into()));
+            return Err(Error::InvalidToolInput {
+                path: "/attachment".into(),
+                hint: "Choose a PDF, PNG, JPEG, or WebP document.".into(),
+            });
         }
         input.attachment.validate()?;
         if target.mime_type == "application/pdf"
             && pdf_weight(target.bytes)?.get()
                 > self.resolver.store.preparation_budget().capacity_bytes()
         {
-            return Err(Error::RequestByteLimit);
+            return Err(Error::InvalidToolInput {
+                path: "/attachment".into(),
+                hint: "Choose a PDF within the tool's preparation limit.".into(),
+            });
         }
         if matches!(
             input.attachment,
@@ -603,7 +617,18 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
                 selected.map(|bytes| preparation::PreparedBytes::new(bytes, reservation));
             (count, selected, hash)
         } else {
-            self.resolver.limits.inspect(&target.mime_type, &bytes)?;
+            self.resolver
+                .limits
+                .inspect(&target.mime_type, &bytes)
+                .map_err(|error| match &error {
+                    Error::Invalid(code) if code == "IMAGE_DIMENSIONS_LIMIT" => {
+                        Error::RequestByteLimit
+                    }
+                    Error::Invalid(code) if code == "IMAGE_MIME_UNSUPPORTED" => {
+                        Error::Unsupported("document raster format".into())
+                    }
+                    _ => error,
+                })?;
             if let Some(reference) = workspace_image {
                 return Ok(json!({"page_count":1,"source":parsed,"image_inputs":[reference]}));
             }

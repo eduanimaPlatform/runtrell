@@ -62,10 +62,15 @@ fn check(
             .and_then(|source| source.split_once('#'))
             .is_some_and(|(source, locked)| {
                 locked == commit
-                    && source.split('?').next().unwrap().strip_prefix("git+") == Some(url)
+                    && source
+                        .strip_prefix("git+")
+                        .and_then(|source| source.split_once("?rev="))
+                        == Some((url, commit))
             });
         if !matches {
-            errors.push(format!("{name}: expected the selected Git URL and commit"));
+            errors.push(format!(
+                "{name}: expected the selected Git URL, explicit rev and locked commit"
+            ));
         }
     }
     for (name, count) in &seen {
@@ -216,6 +221,16 @@ mod tests {
                 None,
             ),
             package("runtrell-postgres", &pinned(), Some("0.0.0")),
+            package(
+                "runtrell-postgres",
+                &format!("source = \"git+{URL}?branch=main#{commit}\""),
+                None,
+            ),
+            package(
+                "runtrell-postgres",
+                &format!("source = \"git+{URL}?rev={}#{commit}\"", "b".repeat(40)),
+                None,
+            ),
         ] {
             let lock = package("runtrell", &pinned(), None) + &peer;
             let error = check_pin(&lock, &["runtrell"]).unwrap_err();

@@ -261,9 +261,26 @@ impl PgStore {
                 op.usage_receipt = None;
                 op.lookup_failure = None;
                 op.accepted_external_id = None;
+                for entry in &mut op.approvals {
+                    // Keep decision, order and send attribution for audit. All
+                    // review context and free-form reasons belong to the Run.
+                    entry.request.id.clear();
+                    entry.request.target.clear();
+                    entry.request.input_digest.clear();
+                    entry.request.principal.clear();
+                    entry.request.catalog_revision.clear();
+                    entry.request.route.name.clear();
+                    entry.request.route.timeout_ms = 0;
+                    entry.request.route.escalate_on_timeout = false;
+                    entry.request.has_next = false;
+                    entry.request.deadline = 0;
+                    if let Some(ApprovalDecision::Escalate { reason }) = &mut entry.decision {
+                        reason.clear();
+                    }
+                }
                 self.update_attempt(
                     &mut tx,
-                    "request,result,usage_observations,recovery,control_result,usage_receipt,unsettled_result,lookup_failure,accepted_external_id".split(','),
+                    "request,result,usage_observations,recovery,control_result,usage_receipt,unsettled_result,lookup_failure,accepted_external_id,approvals".split(','),
                     encode_operation(&op)?,
                 )
                 .await?;

@@ -226,9 +226,10 @@ fn selected_account_shrink() {
 fn slow_shared_account_selection() {
     let _outcomes = runtrell::test_outcomes::guard();
     support::block_on(
-        runtrell_testkit::budget_contracts::slow_shared_account_selection(std::sync::Arc::new(
-            support::TestPg::default(),
-        )),
+        runtrell_testkit::budget_contracts::slow_shared_account_selection(
+            std::sync::Arc::new(support::TestPg::default()),
+            10..u64::MAX,
+        ),
     );
 }
 
@@ -258,6 +259,7 @@ async fn request_bound_recovery() {
     runtrell_testkit::budget_contracts::request_bound_recovery(
         std::sync::Arc::new(first),
         std::sync::Arc::new(successor),
+        10..u64::MAX,
     )
     .await;
 }

@@ -54,7 +54,21 @@ guarantee through the transport boundary.
    test "$(git -C "$RUNTRELL_CHECKOUT" rev-parse HEAD)" = "$RUNTRELL_COMMIT"
    test -z "$(git -C "$RUNTRELL_CHECKOUT" status --porcelain)"
    ```
-2. In each consumer workspace, check its lockfile with the release checkout.
+2. Update the direct dependencies together. For a package that declares its
+   Runtrell crates in the same dependency table, let Cargo update their manifest
+   entries and resolve their lockfile in one command.
+
+   ```sh
+   cargo add --git "$RUNTRELL_GIT_URL" --rev "$RUNTRELL_COMMIT" \
+     runtrell runtrell-postgres
+   ```
+
+   Pass the exact list of crates declared by that package and review the resulting
+   manifest and lockfile diff together. With workspace-inherited dependencies,
+   update the pins in the workspace dependency table and run
+   `cargo update --workspace` from the workspace root.
+
+   In each consumer workspace, check its lockfile with the release checkout.
    List the Runtrell crates that workspace is expected to use. The URL must match
    the Git source URL form recorded by Cargo, without the `git+` prefix, query,
    or commit fragment.
@@ -66,7 +80,8 @@ guarantee through the transport boundary.
    ```
 
    The check takes the release version from the trusted checkout and checks the
-   version and exact Git commit of every Runtrell crate present in the lockfile.
+   version, explicit full `rev`, and resolved Git commit of every Runtrell crate
+   present in the lockfile.
    It fails if a required crate is missing, the lockfile has multiple copies, or
    a path, registry, or other source replaces a Runtrell Git dependency.
 3. Run `cargo build --workspace --locked` and `cargo test --workspace --locked`

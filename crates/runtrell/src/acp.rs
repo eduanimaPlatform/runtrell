@@ -2,9 +2,10 @@
 //! ACP v1 agent transport for an embedding host.
 use crate::{
     ApprovalDecision, ApprovalRequest, ApprovalRoute, CancellationStatus, Claim, Clock,
-    ControlStore, Event, EventKind, Finalizer, ItemUpdate, ModelPort, ObservationStream, Operation,
-    OperationKind, Policy, Progress, Result, RunHandle, RunRecord, RunState, Runtime,
-    SharedBudgetSelection, Terminal, TerminalStatus, Tool, Validator, committed_observations,
+    ControlStore, DispatchStop, Event, EventKind, Finalizer, ItemUpdate, ModelPort,
+    ObservationStream, Operation, OperationKind, Policy, Progress, Result, RunHandle, RunRecord,
+    RunState, Runtime, SharedBudgetSelection, Terminal, TerminalStatus, Tool, Validator,
+    committed_observations,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -52,6 +53,16 @@ pub trait SessionHost: Send + Sync + 'static {
 pub trait Turn: Send + Sync + 'static {
     fn run(&self) -> &RunHandle;
     fn drive(&self) -> impl Future<Output = Result<RunRecord>> + Send;
+
+    /// Drive the turn with a signal that can interrupt idle waits during shutdown.
+    /// A driver that is already executing must still drain its in-flight work.
+    fn drive_with_stop(
+        &self,
+        _stop: &DispatchStop,
+    ) -> impl Future<Output = Result<RunRecord>> + Send {
+        self.drive()
+    }
+
     fn cancel(&self) -> impl Future<Output = Result<RunRecord>> + Send;
     fn snapshot(&self) -> impl Future<Output = Result<Vec<Event>>> + Send;
 }
@@ -71,15 +82,48 @@ where
     }
 
     async fn drive(&self) -> Result<RunRecord> {
-        let result = Box::pin(self.0.drive(&self.1)).await;
-        if result.is_err() {
-            // A closed or interrupted drive can still have a committed terminal.
-            let record = self.0.store.get(self.run()).await?;
-            if matches!(record.state, RunState::Terminal(_)) {
-                return Ok(record);
+        self.drive_with_stop(&DispatchStop::default()).await
+    }
+
+    async fn drive_with_stop(&self, stop: &DispatchStop) -> Result<RunRecord> {
+        loop {
+            if stop.is_requested() {
+                return self.0.store.get(self.run()).await;
+            }
+            match Box::pin(self.0.drive_with_retry_schedule(&self.1)).await {
+                Ok((record, retry_at)) if matches!(&record.state, RunState::Waiting(reason) if reason == "retry backoff") =>
+                {
+                    // The pass that records a retryable receipt yields once to
+                    // compute its schedule from the committed attempt.
+                    if let Some(retry_at) = retry_at {
+                        let wake_at = [
+                            Some(retry_at),
+                            record.spec.deadline,
+                            record.owner.as_ref().map(|owner| owner.lease_until),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .unwrap_or(retry_at);
+                        tokio::select! {
+                            biased;
+                            () = stop.requested() => return Ok(record),
+                            () = self.0.clock.wait_until(wake_at) => {}
+                        }
+                    }
+                }
+                Ok((record, _)) => return Ok(record),
+                Err(error) => {
+                    // A closed or interrupted drive can still have a committed terminal.
+                    let record = self.0.store.get(self.run()).await?;
+                    return if matches!(record.state, RunState::Terminal(_)) {
+                        Ok(record)
+                    } else {
+                        Err(error)
+                    };
+                }
             }
         }
-        result
     }
 
     async fn cancel(&self) -> Result<RunRecord> {
@@ -375,9 +419,11 @@ async fn prompt<H: SessionHost>(
         )
         .await
         .map_err(runtime_error)?;
+    foreground.inhibit = true;
     let mut projection = Projection::new(connection, &request.session_id);
 
-    let drive = turn.drive();
+    let stop = DispatchStop::default();
+    let drive = turn.drive_with_stop(&stop);
     tokio::pin!(drive);
     let driven = {
         let cancelled = foreground.cancel.wait_for(|cancelled| *cancelled);
@@ -402,6 +448,7 @@ async fn prompt<H: SessionHost>(
     let Some(driven) = driven else {
         // Keep polling the driver so it can release its admission slot and
         // settle any receipt that arrives concurrently with cancellation.
+        stop.request();
         let (cancelled, finished) = tokio::join!(biased; turn.cancel(), drive);
         let status = [&cancelled, &finished]
             .iter()
@@ -413,12 +460,9 @@ async fn prompt<H: SessionHost>(
             })
             .max_by_key(|status| *status == CancellationStatus::StopConfirmed);
         foreground.inhibit = status != Some(CancellationStatus::StopConfirmed)
-            && [cancelled, finished].iter().all(|result| {
-                !result.as_ref().is_ok_and(|record| {
-                    matches!(record.state, RunState::Terminal(_))
-                        && matches!(record.stop, Progress::NotRequired | Progress::Confirmed)
-                })
-            });
+            && [cancelled, finished]
+                .iter()
+                .all(|result| !result.as_ref().is_ok_and(stop_confirmed));
         if !connection.is_incoming_closed() {
             projection.flush(&turn, &mut events).await?;
         }
@@ -427,18 +471,14 @@ async fn prompt<H: SessionHost>(
     let record = match driven {
         Ok(record) if matches!(record.state, RunState::Terminal(_)) => record,
         other => {
-            let status = turn
-                .cancel()
-                .await
-                .ok()
-                .and_then(|record| record.cancellation_status());
-            foreground.inhibit = status != Some(CancellationStatus::StopConfirmed);
+            foreground.inhibit = !turn.cancel().await.as_ref().is_ok_and(stop_confirmed);
             projection.flush(&turn, &mut events).await?;
             return Err(other
                 .err()
                 .map_or_else(Error::internal_error, runtime_error));
         }
     };
+    foreground.inhibit = !stop_confirmed(&record);
     projection.flush(&turn, &mut events).await?;
     match record.state {
         RunState::Terminal(Terminal::Succeeded) => {
@@ -455,11 +495,15 @@ async fn prompt<H: SessionHost>(
         }
         RunState::Terminal(Terminal::Cancelled(_)) => {
             let status = record.cancellation_status();
-            foreground.inhibit = status != Some(CancellationStatus::StopConfirmed);
             Ok(cancelled_response(status))
         }
         _ => Err(Error::internal_error().data(json!({"reason":"run_did_not_complete"}))),
     }
+}
+
+fn stop_confirmed(record: &RunRecord) -> bool {
+    matches!(record.state, RunState::Terminal(_))
+        && matches!(record.stop, Progress::NotRequired | Progress::Confirmed)
 }
 
 fn cancelled_response(status: Option<CancellationStatus>) -> PromptResponse {

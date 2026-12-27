@@ -88,14 +88,31 @@ impl PgStore {
         Box::pin(async move {
             let mut tx = self.execution_write().await?;
             let result = async {
-                let (mut op, bounds) = self
+                let staged = self
                     .write_reservation(&mut tx, Scope::Begin(&claim.run, request), stage)
-                    .await?;
+                    .await;
+                // Save acquires the slot permits before an intent can commit.
+                // A budget or capacity refusal can also reflect a stale selection.
+                if options.selection_window().is_some()
+                    && matches!(
+                        &staged,
+                        Ok((_, Some(_)))
+                            | Err(Error::BudgetAtLimit
+                                | Error::ReservationDenied
+                                | Error::Backpressure)
+                    )
+                {
+                    let wall_time: i64 = sqlx::query_scalar(
+                        "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint",
+                    )
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| storage("PgStore::reservation clock", e))?;
+                    options.validate_time(u64::try_from(wall_time).map_err(|_| Error::Storage)?)?;
+                }
+                let (mut op, bounds) = staged?;
                 if let Some(fence) = bounds {
-                    // Saving also acquires slot permits. Sample again with those
-                    // locks held, so time spent waiting for capacity counts.
                     let now = options.now();
-                    options.validate_time(now)?;
                     if now >= fence.lease_until {
                         return Err(Error::OwnershipLost);
                     }

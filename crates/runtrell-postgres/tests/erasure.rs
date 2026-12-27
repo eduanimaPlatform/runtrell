@@ -115,7 +115,83 @@ async fn erases_all_database_bodies_and_payloads_preserving_accounting_and_refus
         )
         .await
         .unwrap();
-    e.store.mark_sent(&c, &op.id, 3).await.unwrap();
+    let mut escalation = ApprovalRequest {
+        id: "erasure-approval".into(),
+        run: h.clone(),
+        operation: op.id.clone(),
+        target: BODY.into(),
+        input_digest: digest(&op.request.input),
+        principal: spec.principal.clone(),
+        catalog_revision: spec.config_version.clone(),
+        generation: c.generation,
+        send_count: 0,
+        route: ApprovalRoute {
+            name: "review".into(),
+            timeout_ms: 10,
+            escalate_on_timeout: false,
+        },
+        route_index: 0,
+        has_next: true,
+        deadline: 12,
+    };
+    e.store
+        .approval(
+            &c,
+            &op.id,
+            ApprovalUpdate::Request {
+                index: 0,
+                request: Box::new(escalation.clone()),
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    e.store
+        .approval(
+            &c,
+            &op.id,
+            ApprovalUpdate::Resolve {
+                id: escalation.id.clone(),
+                decision: ApprovalDecision::Escalate {
+                    reason: BODY.into(),
+                },
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    escalation.id = "erasure-approval-followup".into();
+    escalation.route_index = 1;
+    escalation.has_next = false;
+    e.store
+        .approval(
+            &c,
+            &op.id,
+            ApprovalUpdate::Request {
+                index: 1,
+                request: Box::new(escalation.clone()),
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    e.store
+        .approval(
+            &c,
+            &op.id,
+            ApprovalUpdate::Resolve {
+                id: escalation.id.clone(),
+                decision: ApprovalDecision::AllowOnce,
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    e.store
+        .mark_pending_send(&c, &op.id, Some(&escalation.id), 3, None)
+        .await
+        .unwrap();
+    e.store.begin_body(&c, &op.id, &|| Ok(3)).await.unwrap();
     e.store
         .record(
             &c,
@@ -211,6 +287,22 @@ async fn erases_all_database_bodies_and_payloads_preserving_accounting_and_refus
     );
     assert!(scan(&e).await.iter().all(|v| !v.to_string().contains(BODY)));
     assert_eq!(e.store.account(&spec.account).await.unwrap(), account);
+    let approvals: Value = sqlx::query_scalar(&format!(
+        "SELECT approvals FROM {}.attempts WHERE id=$1",
+        e.schema
+    ))
+    .bind(&op.id)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        approvals[0]["decision"],
+        json!({"Escalate": {"reason": ""}})
+    );
+    assert_eq!(approvals[1]["decision"], "AllowOnce");
+    assert_eq!(approvals[1]["request"]["generation"], c.generation);
+    assert_eq!(approvals[1]["request"]["target"], "");
+    assert_eq!(approvals[1]["request"]["catalog_revision"], "");
     let entries: Vec<Value> = sqlx::query_scalar(&format!(
         "SELECT to_jsonb(b) FROM {}.budget_entries b WHERE attempt_id=$1",
         e.schema
@@ -1074,8 +1166,12 @@ async fn account_lock_wait_invalidates_selection() {
         .lock_account_in(&mut lock, "t", &account)
         .await
         .unwrap();
-    let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(9));
-    let now = clock.clone();
+    let db_now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    let end = u64::try_from(db_now).unwrap() + 1_000;
     let store = e.store.clone();
     let mut request = DispatchRequest::new(
         "job",
@@ -1085,12 +1181,14 @@ async fn account_lock_wait_invalidates_selection() {
         Amount::new(1, 1),
     );
     request.shared_budget_accounts = vec![account.clone()];
+    let waiting_request = request.clone();
+    let waiting_claim = claim.clone();
     let reservation = tokio::spawn(async move {
         store
             .begin_with(
-                &claim,
-                request,
-                ReservationOptions::new(&|| now.load(Ordering::SeqCst), Some(0..10)),
+                &waiting_claim,
+                waiting_request,
+                ReservationOptions::new(&|| 9, Some(0..end)),
             )
             .await
     });
@@ -1103,7 +1201,11 @@ async fn account_lock_wait_invalidates_selection() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }).await.unwrap();
-    clock.store(10, Ordering::SeqCst);
+    sqlx::query("SELECT pg_sleep_until(to_timestamp($1::double precision / 1000))")
+        .bind(end as f64)
+        .execute(&e.pool)
+        .await
+        .unwrap();
     lock.rollback().await.unwrap();
     assert_eq!(reservation.await.unwrap(), Err(Error::SelectBudgetAgain));
     assert!(e.store.list_operations(&run).await.unwrap().is_empty());
@@ -1111,4 +1213,16 @@ async fn account_lock_wait_invalidates_selection() {
         e.store.account(&account).await.unwrap().reserved,
         Amount::default()
     );
+
+    let op = e
+        .store
+        .begin_with(
+            &claim,
+            request,
+            ReservationOptions::new(&|| 9, Some(end..u64::MAX)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(op.created_at, 9);
+    e.store.abort_unsent(&claim, &op.id, 9).await.unwrap();
 }

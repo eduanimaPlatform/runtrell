@@ -1442,7 +1442,14 @@ impl OperationStore for MemoryStore {
         now: u64,
     ) -> Result<()> {
         self.tx(|s| {
-            fence(s, c, now, false)?;
+            let op = s.operations.get(id).ok_or(Error::NotFound)?;
+            // The worker can save accounting evidence from its released send
+            // after lease expiry. It still cannot settle or act after takeover.
+            if op.send_generation == Some(c.generation) {
+                settlement_owner(s, c)?;
+            } else {
+                fence(s, c, now, false)?;
+            }
             let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
             if op.run != c.run {
                 return Err(Error::PermissionDenied);
@@ -1518,7 +1525,10 @@ impl OperationStore for MemoryStore {
         reason: CloseReason,
     ) -> Result<ExternalResult> {
         self.tx(|s| {
-            let r = if reason == CloseReason::Abandoned {
+            let r = if matches!(
+                reason,
+                CloseReason::Abandoned | CloseReason::ToolPreparationRejected(_)
+            ) {
                 fence(s, c, now, false)?
             } else {
                 settlement_owner(s, c)?

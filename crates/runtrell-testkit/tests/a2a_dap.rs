@@ -13,7 +13,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tower::ServiceExt;
 
-struct Host(String);
+struct Host(String, TranscriptPolicy);
 
 impl a2a::Host for Host {
     async fn authenticate(&self, bearer: &str) -> Option<a2a::Identity> {
@@ -31,6 +31,7 @@ impl a2a::Host for Host {
     fn configure(&self, identity: &a2a::Identity, _: &str, text: &str) -> Result<RunSpec> {
         let mut spec = RunSpec::new(&identity.tenant, "configured", self.0.clone(), text);
         spec.deadline = Some(4_000_000_000_000);
+        spec.transcript = self.1;
         Ok(spec)
     }
 }
@@ -78,12 +79,42 @@ async fn sse(body: &mut Body) -> Value {
 }
 
 #[tokio::test]
+async fn regression_a2a_rejects_purging_successful_output() {
+    let (store, account) = account().await;
+    for policy in [
+        TranscriptPolicy::PurgeOnSuccess,
+        TranscriptPolicy::PurgeOnTerminal,
+    ] {
+        let router = a2a::router(
+            store.clone(),
+            Host(account.clone(), policy),
+            Arc::new(ObservationStream::new(8)),
+            "https://agent.example/a2a",
+        );
+        let response = payload(
+            rpc(
+                &router,
+                "alice",
+                "SendMessage",
+                json!({
+                    "message":{"messageId":"purge","role":"ROLE_USER","parts":[{"text":"hello"}]},
+                    "configuration":{"returnImmediately":true}
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert!(response["error"].is_object(), "{response}");
+    }
+}
+
+#[tokio::test]
 async fn a2a_authenticated_duplicate_reconnect_and_cancel_transcript() {
     let (store, account) = account().await;
     let new_router = || {
         a2a::router(
             store.clone(),
-            Host(account.clone()),
+            Host(account.clone(), TranscriptPolicy::default()),
             Arc::new(ObservationStream::new(8)),
             "https://agent.example/a2a",
         )

@@ -10,7 +10,9 @@ policies, then commits the [budget reservation](budget.md) and intent atomically
 The driver uses `begin_with` to supply a nonblocking runtime clock, an optional
 selection window, and model quote inputs for Shrink. A host selection is returned
 as `SharedBudgetSelection` and applies to a new attempt. The store samples the
-clock with admission locks held and saves the timestamp with the attempt.
+runtime clock with admission locks held and saves that timestamp with the
+attempt. PostgreSQL checks the selection window against its database clock.
+Memory uses the runtime clock for both checks.
 `record` commits the operation result and any settlement against the saved
 accounts atomically. When a storage byte limit rejects the response body,
 `settle_storage_limit` records the storage-limit cause and settles from the
