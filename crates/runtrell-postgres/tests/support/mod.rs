@@ -178,6 +178,10 @@ impl BudgetAuthority for TestPg {
     }
 }
 impl OperationStore for TestPg {
+    async fn budget_selection_time(&self) -> Result<u64> {
+        self.0.budget_selection_time().await
+    }
+
     async fn record_lookup_failure(
         &self,
         claim: &Claim,

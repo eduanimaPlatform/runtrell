@@ -22,7 +22,7 @@ impl PdfPages {
     /// The same byte limit applies to the input and each serialized selection.
     pub fn parse(bytes: &[u8], max_bytes: usize) -> Result<Self> {
         if bytes.len() > max_bytes {
-            return Err(Error::Invalid("DOCUMENT_BYTES_LIMIT".into()));
+            return Err(Error::RequestByteLimit);
         }
         let decode_limit = bytes.len().saturating_mul(4).max(MIN_PDF_DECODE_BYTES);
         let remaining = pdf_scan::preflight(bytes, decode_limit as u64)?;

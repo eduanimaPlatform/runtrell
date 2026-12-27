@@ -67,9 +67,11 @@ Send `session/cancel` for the session that owns the active prompt. The
 notification has no reply. The eventual prompt response reports
 `stopReason: "cancelled"`. Two optional fields in `_meta` distinguish store
 acceptance (`runtrell/cancellationAccepted`) from confirmed physical stop
-(`runtrell/stopConfirmed`). When work may still be running, prompt admission
-stays closed for that connection. The runtime host retains the Run for
-reconciliation.
+(`runtrell/stopConfirmed`). If a prompt finishes without confirmation that
+the work stopped, the agent closes the connection after the prompt response.
+The runtime host retains the Run for reconciliation.
+The built-in runtime turn keeps the prompt open during retry backoff and
+drives it again when the retry is due or a Run or claim deadline is reached.
 On a clean connection close the adapter cancels the active turn and drains the
 driver. Recovery after process loss uses the runtime's durable store.
 
@@ -129,7 +131,8 @@ advertises A2A 1.0 over JSON-RPC and one text skill, `run-text`.
 Implement `a2a::Host::authenticate` to verify bearer tokens and resolve each
 credential to a tenant and principal. In `configure`, choose an account,
 model configuration, policy and finite absolute deadline for that identity and
-message ID. Return the same configuration for a retransmission. Keep credentials,
+message ID. A2A admission requires a transcript policy that retains successful
+output so clients can retrieve the answer. Return the same configuration for a retransmission. Keep credentials,
 tool selection and execution permissions under host control. Run the usual
 scheduler and driver, renew their claims, and keep serving pending Run work and
 reconciliation after HTTP clients disconnect. Pass the workers' shared

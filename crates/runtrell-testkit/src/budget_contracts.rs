@@ -1050,11 +1050,15 @@ pub async fn selected_account_shrink<S: ControlStore + 'static>(store: std::sync
     );
 }
 
-pub async fn slow_shared_account_selection<S: ControlStore + 'static>(store: std::sync::Arc<S>) {
+/// Selection follows the store's month even when the worker is still in the prior month.
+pub async fn budget_selection_uses_store_month<S: ControlStore + 'static>(
+    store: std::sync::Arc<S>,
+    current_month: std::ops::Range<u64>,
+) {
+    use std::sync::Arc;
     struct Select {
-        clock: crate::TestClock,
-        prior: String,
-        current: String,
+        account: String,
+        month: std::ops::Range<u64>,
     }
     impl Policy for Select {
         fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
@@ -1066,7 +1070,80 @@ pub async fn slow_shared_account_selection<S: ControlStore + 'static>(store: std
             _: &DispatchRequest,
             now: u64,
         ) -> Result<SharedBudgetSelection> {
-            if now < 10 {
+            assert!(
+                self.month.contains(&now),
+                "selection did not use the store month"
+            );
+            Ok(SharedBudgetSelection {
+                accounts: vec![self.account.clone()],
+                window: Some(self.month.clone()),
+            })
+        }
+    }
+    let local = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let monthly = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "store-month", local, "judge"))
+        .await
+        .unwrap();
+    let worker_now = current_month.start - 1;
+    let claim = store.claim(&run, "worker", worker_now, 100).await.unwrap();
+    let clock = crate::TestClock::default();
+    clock
+        .0
+        .store(worker_now, std::sync::atomic::Ordering::SeqCst);
+    let runtime = Runtime {
+        store: store.clone(),
+        clock,
+        policy: Select {
+            account: monthly.clone(),
+            month: current_month,
+        },
+        model: crate::FakeModel::scripted(vec![crate::FakeModel::decision(
+            json!({"decision":"done"}),
+        )]),
+        tools: Vec::<crate::BusinessTool>::new(),
+        validator: Arc::new(crate::DecisionValidator::default()),
+        finalizer: Arc::new(crate::DecisionFinalizer),
+    };
+    assert_eq!(
+        runtime.drive(&claim).await.unwrap().state,
+        RunState::Terminal(Terminal::Succeeded)
+    );
+    let operations = store.list_operations(&run).await.unwrap();
+    assert_eq!(operations.len(), 1);
+    assert_eq!(operations[0].created_at, worker_now);
+    assert!(operations[0].budget_accounts.contains(&monthly));
+    assert!(store.account(&monthly).await.unwrap().used.tokens > 0);
+}
+
+pub async fn slow_shared_account_selection<S: ControlStore + 'static>(
+    store: std::sync::Arc<S>,
+    valid_window: std::ops::Range<u64>,
+) {
+    struct Select {
+        clock: crate::TestClock,
+        prior: String,
+        current: String,
+        valid_window: std::ops::Range<u64>,
+    }
+    impl Policy for Select {
+        fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn shared_budget_accounts(
+            &self,
+            _: &RunRecord,
+            _: &DispatchRequest,
+            _: u64,
+        ) -> Result<SharedBudgetSelection> {
+            if self.clock.now() < 10 {
                 tokio::task::yield_now().await;
                 self.clock.0.store(10, std::sync::atomic::Ordering::SeqCst);
                 Ok(SharedBudgetSelection {
@@ -1076,7 +1153,7 @@ pub async fn slow_shared_account_selection<S: ControlStore + 'static>(store: std
             } else {
                 Ok(SharedBudgetSelection {
                     accounts: vec![self.current.clone()],
-                    window: Some(10..20),
+                    window: Some(self.valid_window.clone()),
                 })
             }
         }
@@ -1106,6 +1183,7 @@ pub async fn slow_shared_account_selection<S: ControlStore + 'static>(store: std
             clock,
             prior: prior.clone(),
             current: current.clone(),
+            valid_window,
         },
         model: crate::FakeModel::scripted(vec![crate::FakeModel::decision(
             json!({"decision":"done"}),
@@ -1137,6 +1215,7 @@ fn boxed<F: std::future::Future>(contract: impl FnOnce() -> F) -> std::pin::Pin<
 pub async fn request_bound_recovery<S: ControlStore + 'static>(
     store: std::sync::Arc<S>,
     successor: std::sync::Arc<S>,
+    valid_window: std::ops::Range<u64>,
 ) {
     use std::sync::{Arc, atomic::Ordering};
 
@@ -1144,6 +1223,7 @@ pub async fn request_bound_recovery<S: ControlStore + 'static>(
         clock: crate::TestClock,
         prior: String,
         current: String,
+        valid_window: std::ops::Range<u64>,
     }
     impl Policy for Select {
         fn authorize(&self, _: &RunRecord, _: &str, _: &str) -> Result<()> {
@@ -1154,13 +1234,13 @@ pub async fn request_bound_recovery<S: ControlStore + 'static>(
             &self,
             _: &RunRecord,
             _: &DispatchRequest,
-            now: u64,
+            _: u64,
         ) -> Result<SharedBudgetSelection> {
-            let (account, window) = if now == 0 {
+            let (account, window) = if self.clock.now() == 0 {
                 self.clock.0.store(10, Ordering::SeqCst);
                 (&self.prior, 0..10)
             } else {
-                (&self.current, 10..20)
+                (&self.current, self.valid_window.clone())
             };
             Ok(SharedBudgetSelection {
                 accounts: vec![account.clone()],
@@ -1346,6 +1426,7 @@ pub async fn request_bound_recovery<S: ControlStore + 'static>(
                     clock: clock.clone(),
                     prior: prior.clone(),
                     current: current.clone(),
+                    valid_window: valid_window.clone(),
                 },
                 clock: clock.clone(),
                 validator: Arc::new(crate::DecisionValidator::default()),
@@ -1407,6 +1488,7 @@ pub async fn request_bound_recovery<S: ControlStore + 'static>(
                 clock: clock.clone(),
                 prior: current,
                 current: prior,
+                valid_window: valid_window.clone(),
             },
             clock,
             validator: Arc::new(crate::DecisionValidator::default()),
@@ -1459,6 +1541,7 @@ pub async fn request_bound_recovery<S: ControlStore + 'static>(
                 clock: clock.clone(),
                 prior: account.clone(),
                 current: account.clone(),
+                valid_window: valid_window.clone(),
             },
             clock: clock.clone(),
             validator: Arc::new(crate::DecisionValidator::default()),

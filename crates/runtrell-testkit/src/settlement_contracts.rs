@@ -580,6 +580,13 @@ pub async fn image_storage_fault_matrix<S: ControlStore + 'static>(store: Arc<S>
             Some(Error::OwnershipLost),
             1,
         ),
+        (
+            "expired-response-at-image-limit",
+            None,
+            Some(DataClass::Intermediate),
+            Some(Error::OwnershipLost),
+            1,
+        ),
         ("image-body", None, Some(DataClass::Intermediate), None, 1),
         (
             "limit-after-usage-write-failure",

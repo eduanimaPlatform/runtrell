@@ -123,7 +123,7 @@ impl From<runtrell::Error> for Failure {
             Error::NotFound => Kind::NotFound,
             Error::Conflict => Kind::Conflict,
             Error::Backpressure => Kind::Full,
-            Error::Closed | Error::Pending(_) => Kind::Pending,
+            Error::Closed | Error::Pending(_) | Error::RetryBackoff { .. } => Kind::Pending,
             Error::Storage => Kind::StorageFailure,
             Error::StorageByteLimit => Kind::StorageByteLimit,
             Error::TransientStorage => Kind::Unavailable,

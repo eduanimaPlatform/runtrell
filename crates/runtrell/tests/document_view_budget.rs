@@ -146,6 +146,34 @@ fn external_image() -> (Arc<ExternalImage>, Value) {
 }
 
 #[tokio::test]
+async fn unsupported_and_oversized_documents_are_correctable_before_resolution() {
+    let budget = MemoryBudget::new(NonZeroUsize::MIN, NonZeroUsize::new(4096).unwrap()).unwrap();
+    let (source, input) = external_image();
+    let (mut tool, context) = view(budget, Some(source.clone())).await;
+    let run = tool.runs.get(&context.claim.run).await.unwrap();
+
+    let mut unsupported = input.clone();
+    unsupported["attachment"]["External"]["mime_type"] = json!("text/plain");
+    assert!(matches!(
+        tool.quote(&run, &unsupported).await,
+        Err(Error::InvalidToolInput { .. })
+    ));
+
+    tool.limits.max_bytes = source.bytes.len() - 1;
+    assert!(matches!(
+        tool.quote(&run, &input).await,
+        Err(Error::InvalidToolInput { .. })
+    ));
+    tool.limits.max_bytes = DocumentViewLimits::default().max_bytes;
+    tool.resolver.limits.max_image_bytes = source.bytes.len() - 1;
+    assert!(matches!(
+        tool.quote(&run, &input).await,
+        Err(Error::InvalidToolInput { .. })
+    ));
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn document_view_reclaims_memory_before_opening_external_image() {
     let (source, input) = external_image();
     let capacity = NonZeroUsize::new(3 * source.bytes.len()).unwrap();

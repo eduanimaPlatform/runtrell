@@ -40,12 +40,36 @@ fn pdf_rejects_malformed_data_and_invalid_ranges() {
 }
 
 fn pdf_with_nested_catalog_array(depth: usize) -> Vec<u8> {
+    let array = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    pdf_with_catalog_value(&array, "")
+}
+
+#[test]
+fn regression_accepts_pdf_with_encrypt_text_in_body() {
+    let pdf = pdf_with_catalog_value("(The example dictionary is << /Encrypt 1 0 R >>)", "");
+    assert!(select_pdf(&pdf, None, 1, pdf.len()).is_ok());
+}
+
+#[test]
+fn pdf_rejects_encrypt_in_active_cross_references() {
+    let expected = Err(Error::Unsupported("encrypted_pdf".into()));
+    let table = pdf_with_catalog_value("[]", "/Encrypt 1 0 R");
+    assert_eq!(select_pdf(&table, None, 1, table.len()), expected);
+
+    let mut doc = lopdf::Document::load_mem(&pdf_with_nested_catalog_array(1)).unwrap();
+    doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceStream;
+    doc.trailer.set("Encrypt", lopdf::Object::Reference((1, 0)));
+    let mut stream = Vec::new();
+    doc.save_to(&mut stream).unwrap();
+    assert_eq!(select_pdf(&stream, None, 1, stream.len()), expected);
+}
+
+fn pdf_with_catalog_value(value: &str, trailer_fields: &str) -> Vec<u8> {
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     offsets.push(pdf.len());
     pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /X ");
-    pdf.extend(std::iter::repeat_n(b'[', depth));
-    pdf.extend(std::iter::repeat_n(b']', depth));
+    pdf.extend_from_slice(value.as_bytes());
     pdf.extend_from_slice(b" >>\nendobj\n");
     offsets.push(pdf.len());
     pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
@@ -59,7 +83,8 @@ fn pdf_with_nested_catalog_array(depth: usize) -> Vec<u8> {
         pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
     }
     pdf.extend_from_slice(
-        format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+        format!("trailer\n<< /Size 4 /Root 1 0 R {trailer_fields} >>\nstartxref\n{xref}\n%%EOF\n")
+            .as_bytes(),
     );
     pdf
 }

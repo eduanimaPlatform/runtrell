@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 use runtrell::{
-    acp::{self, AcpPolicy, CLIENT_REVIEWER, SessionHost, TurnContext, schema::NewSessionRequest},
+    acp::{
+        self, AcpPolicy, CLIENT_REVIEWER, SessionHost, Turn, TurnContext, schema::NewSessionRequest,
+    },
     assembly::RegisteredTool,
     mcp::{ConnectError, McpClient},
     memory::MemoryStore,
@@ -56,7 +58,7 @@ impl Policy for ReviewPolicy {
     }
 }
 
-type RuntimeTurn = (
+type RuntimeClaim = (
     Arc<
         Runtime<
             MemoryStore,
@@ -71,8 +73,37 @@ type RuntimeTurn = (
     Claim,
 );
 
+struct RuntimeTurn(RuntimeClaim, bool);
+
+impl Turn for RuntimeTurn {
+    fn run(&self) -> &RunHandle {
+        self.0.run()
+    }
+
+    async fn drive(&self) -> Result<RunRecord> {
+        self.drive_with_stop(&DispatchStop::default()).await
+    }
+
+    async fn drive_with_stop(&self, stop: &DispatchStop) -> Result<RunRecord> {
+        let mut record = Box::pin(self.0.drive_with_stop(stop)).await?;
+        if self.1 && matches!(record.state, RunState::Terminal(_)) {
+            record.state = RunState::Terminal(Terminal::Failed("fixture".into()));
+            record.stop = Progress::Unknown;
+        }
+        Ok(record)
+    }
+
+    async fn cancel(&self) -> Result<RunRecord> {
+        Box::pin(self.0.cancel()).await
+    }
+    async fn snapshot(&self) -> Result<Vec<Event>> {
+        self.0.snapshot().await
+    }
+}
+
 enum ToolSetup {
     Local(RegisteredTool),
+    Unconfirmed(RegisteredTool),
     Mcp(&'static str),
     McpCancellation(SocketAddr),
 }
@@ -82,6 +113,7 @@ struct Host {
     store: Arc<MemoryStore>,
     runs: Mutex<Vec<RunHandle>>,
     reviews: bool,
+    clock: TestClock,
 }
 
 impl SessionHost for Host {
@@ -94,7 +126,7 @@ impl SessionHost for Host {
             return Err(Error::PermissionDenied);
         }
         match (&self.tool, request.mcp_servers.as_slice()) {
-            (ToolSetup::Local(tool), []) => Ok(tool.clone()),
+            (ToolSetup::Local(tool) | ToolSetup::Unconfirmed(tool), []) => Ok(tool.clone()),
             (setup, [McpServer::Stdio(server)])
                 if server.name == "approved-status"
                     && server.command == std::path::Path::new("/approved/status")
@@ -108,7 +140,9 @@ impl SessionHost for Host {
                     ToolSetup::McpCancellation(address) => {
                         connect_mcp(modern_server("cancel", Some(*address))).await
                     }
-                    ToolSetup::Local(_) => return Err(Error::PermissionDenied),
+                    ToolSetup::Local(_) | ToolSetup::Unconfirmed(_) => {
+                        return Err(Error::PermissionDenied);
+                    }
                 };
                 let tool = connection
                     .bind_tool("remote.status", status_descriptor())
@@ -151,11 +185,14 @@ impl SessionHost for Host {
             policy: context.policy(ReviewPolicy {
                 enabled: self.reviews,
             }),
-            clock: TestClock::default(),
+            clock: self.clock.clone(),
             validator: Arc::new(DecisionValidator::default()),
             finalizer: Arc::new(DecisionFinalizer),
         };
-        Ok((Arc::new(runtime), claim))
+        Ok(RuntimeTurn(
+            (Arc::new(runtime), claim),
+            matches!(self.tool, ToolSetup::Unconfirmed(_)),
+        ))
     }
 }
 
@@ -259,6 +296,17 @@ impl Transcript {
             updates.push(message["params"]["update"].clone());
         }
     }
+
+    async fn expect_closed(&mut self) {
+        let mut trailing = String::new();
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, self.0.read_line(&mut trailing))
+                .await
+                .expect("the server must close the connection")
+                .unwrap(),
+            0,
+        );
+    }
 }
 
 async fn start(
@@ -274,6 +322,7 @@ async fn start(
         store: Arc::new(MemoryStore::default()),
         runs: Mutex::default(),
         reviews,
+        clock: TestClock::default(),
     });
     let (client, agent) = tokio::io::duplex(16384);
     let (input, output) = tokio::io::split(agent);
@@ -332,6 +381,7 @@ async fn acp_v1_official_sdk_completes_approved_prompt() {
         store: Arc::new(MemoryStore::default()),
         runs: Mutex::default(),
         reviews: true,
+        clock: TestClock::default(),
     });
     let (client, agent) = tokio::io::duplex(16384);
     let (input, output) = tokio::io::split(agent);
@@ -694,8 +744,7 @@ async fn acp_cancellation_of_mcp_send_does_not_claim_physical_stop() {
         true
     );
     assert_eq!(done["result"]["_meta"]["runtrell/stopConfirmed"], false);
-    client.prompt(4, &session).await;
-    assert_eq!(client.next().await["error"]["data"]["reason"], "agent_busy");
+    client.expect_closed().await;
     let ops = operations(&host, 0).await;
     assert_eq!(
         ops.iter()
@@ -733,4 +782,136 @@ async fn mcp_list_change_invalidates_existing_catalog_binding() {
     .await
     .expect("tool list change must invalidate the catalog");
     close(client, agent).await;
+}
+
+struct DispatchFixture {
+    rejection: Option<Error>,
+}
+
+impl Tool for DispatchFixture {
+    fn descriptor(&self) -> ToolDescriptor {
+        BusinessTool::new("fixture").descriptor()
+    }
+
+    fn requires_dispatch_preparation(&self) -> bool {
+        self.rejection.is_some()
+    }
+
+    async fn prepare_dispatch(&self, _: &ToolContext, _: &Value) -> Result<()> {
+        Err(self
+            .rejection
+            .clone()
+            .expect("fixture preparation rejection"))
+    }
+
+    async fn invoke(&self, context: &ToolContext, _: Value) -> Result<ExternalResult> {
+        assert!(self.rejection.is_none());
+        if context.attempt == 1 {
+            Ok(ExternalResult::Failed {
+                code: "TRANSIENT".into(),
+                usage: Usage::measured(0, 0, 0),
+                retry_after: Some(2),
+                repair_hint: None,
+                physical_evidence: None,
+                provider_diagnostic: None,
+            })
+        } else {
+            Ok(ExternalResult::Applied {
+                physical_evidence: None,
+                output: json!({}),
+                usage: Usage::measured(0, 0, 0),
+                external_id: None,
+            })
+        }
+    }
+
+    async fn lookup(&self, _: &ToolContext, _: Value) -> Result<Lookup> {
+        Ok(Lookup::Unknown)
+    }
+}
+
+#[tokio::test]
+async fn regression_acp_keeps_prompt_during_retry_backoff() {
+    verify_acp_retry(false).await;
+}
+
+#[tokio::test]
+async fn acp_can_cancel_during_retry_backoff() {
+    verify_acp_retry(true).await;
+}
+
+async fn verify_acp_retry(cancel: bool) {
+    let tool = RegisteredTool::new(DispatchFixture { rejection: None });
+    let (host, mut client, agent) = start(ToolSetup::Local(tool), false).await;
+    let session = client.session(2).await;
+    client.prompt(3, &session).await;
+    let run = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let run = host.runs.lock().unwrap().first().cloned();
+            if let Some(run) = run {
+                let record = host.store.get(&run).await.unwrap();
+                if matches!(record.state, RunState::Waiting(_) | RunState::Terminal(_)) {
+                    break run;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let stop_reason = if cancel {
+        client.cancel(&session).await;
+        "cancelled"
+    } else {
+        host.clock.set(2);
+        "end_turn"
+    };
+    let (_, response) = client.until_response(3).await;
+    assert_eq!(response["result"]["stopReason"], stop_reason, "{response}");
+    assert_eq!(host.store.get(&run).await.unwrap().cancel.is_some(), cancel);
+    close(client, agent).await;
+}
+
+#[tokio::test]
+async fn regression_acp_closes_connection_after_unconfirmed_terminal() {
+    let tool = RegisteredTool::new(BusinessTool::new("fixture"));
+    let (_, mut client, agent) = start(ToolSetup::Unconfirmed(tool), false).await;
+    let session = client.session(2).await;
+    client.prompt(3, &session).await;
+    let (_, response) = client.until_response(3).await;
+    assert_eq!(response["error"]["data"]["reason"], "run_did_not_complete");
+    client.expect_closed().await;
+    close(client, agent).await;
+}
+
+#[tokio::test]
+async fn regression_tool_preparation_rejections_reach_the_model_without_sending() {
+    for (error, code) in [
+        (
+            Error::Unsupported("document format".into()),
+            "UNSUPPORTED_OPERATION",
+        ),
+        (Error::RequestByteLimit, "REQUEST_BYTE_LIMIT"),
+    ] {
+        let tool = RegisteredTool::new(DispatchFixture {
+            rejection: Some(error),
+        });
+        let (host, mut client, agent) = start(ToolSetup::Local(tool), false).await;
+        let session = client.session(2).await;
+        client.prompt(3, &session).await;
+        let (_, response) = client.until_response(3).await;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        let tool = operations(&host, 0)
+            .await
+            .into_iter()
+            .find(|op| op.request.kind == OperationKind::Tool)
+            .unwrap();
+        assert_eq!(tool.send_count, 0);
+        assert!(tool.settled);
+        assert!(
+            matches!(tool.result, Some(ExternalResult::Failed { code: actual, usage, .. })
+            if actual == code && usage.non_billable == Some(NonBillableReason::RejectedBeforeExecution))
+        );
+        close(client, agent).await;
+    }
 }

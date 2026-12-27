@@ -60,13 +60,16 @@ cross-reference and object streams with the same budget used by the
 document-graph checks. Structural streams require a direct length and either
 plain content or a single Flate filter without decode parameters. In PDFs
 with cross-reference streams, other streams also need direct lengths so
-resolving a length cannot trigger an unchecked container decode.
+resolving a length cannot trigger an unchecked container decode. Encryption
+is checked in the cross-reference trailers and streams reachable from the
+final cross-reference offset.
 
 The Runtime prepares the local result after applying its approval policy and
 before recording the send. It stores the metadata result as a single durable
 checkpoint receipt bound to the operation ID, attempt and input. A preparation
 timeout leaves an unsent intent, so retry can reuse the receipt or prepare
-again. Invocation and reconciliation read the receipt and check live
+again. Unsupported or over-limit inputs receive a correctable tool failure.
+Refusals during dispatch preparation settle the unsent attempt at zero. Invocation and reconciliation read the receipt and check live
 authorization before exposing its result. Keep checkpoint receipts available
 until the operation has settled.
 

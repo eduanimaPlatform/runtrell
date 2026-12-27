@@ -15,10 +15,12 @@ ceiling and can lower context when that ceiling and the allowed output fit.
 
 For OpenAI Responses, the adapter sizes the prepared input, including replayed
 provider items, function definitions and the structured output schema. The
-estimate uses serialized UTF-8 bytes and headroom for framing. For each media
-input it adds the Base64 length derived from the recorded byte size and an
-allowance for preprocessing. This estimate is capped by the effective prompt
-ceiling. Compaction uses both the prompt ceiling and the total context window.
+estimate uses serialized UTF-8 bytes and headroom for framing. For models with
+published raster sizing rules, it uses validated dimensions or the model's
+published maximum when dimensions are unavailable. For PDF inputs and media
+with unknown sizing rules, it uses the Base64 length derived from the recorded
+byte size plus preprocessing headroom. The effective prompt ceiling caps the
+estimate. Compaction uses both the prompt ceiling and the total context window.
 PDF extraction, page rendering and image tiling can exceed the estimate, so
 the provider's token count is required before inference.
 

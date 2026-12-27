@@ -53,6 +53,15 @@ pub(crate) struct ReservationFence {
     pub deadline: Option<u64>,
 }
 
+pub(crate) async fn reservation_clock<'e>(executor: impl sqlx::PgExecutor<'e>) -> Result<u64> {
+    let millis: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
+            .fetch_one(executor)
+            .await
+            .map_err(|error| storage("PgStore::reservation clock", error))?;
+    u64::try_from(millis).map_err(|_| Error::Storage)
+}
+
 impl PgStore {
     pub(crate) async fn read<R>(
         &self,
@@ -88,14 +97,26 @@ impl PgStore {
         Box::pin(async move {
             let mut tx = self.execution_write().await?;
             let result = async {
-                let (mut op, bounds) = self
+                let staged = self
                     .write_reservation(&mut tx, Scope::Begin(&claim.run, request), stage)
-                    .await?;
+                    .await;
+                // Save acquires the slot permits before an intent can commit.
+                // A budget or capacity refusal can also reflect a stale selection.
+                if options.selection_window().is_some()
+                    && matches!(
+                        &staged,
+                        Ok((_, Some(_)))
+                            | Err(Error::BudgetAtLimit
+                                | Error::ReservationDenied
+                                | Error::UsageUnknown
+                                | Error::Backpressure)
+                    )
+                {
+                    options.validate_time(reservation_clock(&mut *tx).await?)?;
+                }
+                let (mut op, bounds) = staged?;
                 if let Some(fence) = bounds {
-                    // Saving also acquires slot permits. Sample again with those
-                    // locks held, so time spent waiting for capacity counts.
                     let now = options.now();
-                    options.validate_time(now)?;
                     if now >= fence.lease_until {
                         return Err(Error::OwnershipLost);
                     }

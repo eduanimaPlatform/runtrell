@@ -915,7 +915,12 @@ impl<
         let now = || self.clock.now();
         let mut selections_left = 3;
         loop {
-            let selection = bx(|| self.policy.shared_budget_accounts(&r, &request, now())).await?;
+            let selection_time = bx(|| self.store.budget_selection_time()).await?;
+            let selection = bx(|| {
+                self.policy
+                    .shared_budget_accounts(&r, &request, selection_time)
+            })
+            .await?;
             if retry_deadline.is_some_and(|deadline| now() >= deadline) {
                 return Err(Error::Invalid("RETRY_EXHAUSTED: total elapsed".into()));
             }
@@ -1283,6 +1288,7 @@ impl<
         {
             return bx(|| self.fail_before_send(c, &op, &limit, error)).await;
         }
+        let mut preparation_rejection = None;
         let ready = boxed(|| async {
             self.observe_start(&c.run);
             bx(|| self.observe_operation(&op)).await;
@@ -1331,8 +1337,17 @@ impl<
             } else {
                 None
             };
-            if let Some(tool) = tool {
-                Box::pin(tool.prepare_dispatch(&ctx, &op.request.input)).await?;
+            if let Some(tool) = tool
+                && let Err(error) = Box::pin(tool.prepare_dispatch(&ctx, &op.request.input)).await
+            {
+                if op.request.kind == OperationKind::Tool && op.send_count == 0 {
+                    preparation_rejection = match &error {
+                        Error::Unsupported(_) => Some("UNSUPPORTED_OPERATION"),
+                        Error::RequestByteLimit => Some("REQUEST_BYTE_LIMIT"),
+                        _ => None,
+                    };
+                }
+                return Err(error);
             }
             let prepared = if let Some(preparation) = prepare(&op.request.input) {
                 Some(Box::pin(preparation).await?)
@@ -1346,6 +1361,19 @@ impl<
             Ok(Some(ready)) => ready,
             Ok(None) => return bx(|| self.release_rejected_review(c, &op)).await,
             Err(error) => {
+                if let Some(code) = preparation_rejection {
+                    let result = bx(|| {
+                        self.store.abort_unsent_at_limit(
+                            c,
+                            &op.id,
+                            self.clock.now(),
+                            CloseReason::ToolPreparationRejected(code),
+                        )
+                    })
+                    .await?;
+                    bx(|| self.observe_operation(&op)).await;
+                    return Ok(result);
+                }
                 if !matches!(&error, Error::Pending(reason) if reason == "operation approval") {
                     return bx(|| self.fail_before_send(c, &op, &limit, error)).await;
                 }
@@ -1471,19 +1499,22 @@ impl<
             }
             Some(Ok(result)) => result,
             Some(Err(Error::InvalidToolInput { path, hint })) if domain_error => {
-                Self::invocation_rejected("TOOL_INPUT_INVALID", Some(format!("{path}: {hint}")))
+                ExternalResult::rejected_before_execution(
+                    "TOOL_INPUT_INVALID",
+                    Some(format!("{path}: {hint}")),
+                )
             }
             Some(Err(Error::PermissionDenied)) if domain_error => {
-                Self::invocation_rejected("PERMISSION_DENIED", None)
+                ExternalResult::rejected_before_execution("PERMISSION_DENIED", None)
             }
             Some(Err(Error::NotFound)) if domain_error => {
-                Self::invocation_rejected("RESOURCE_NOT_FOUND", None)
+                ExternalResult::rejected_before_execution("RESOURCE_NOT_FOUND", None)
             }
             Some(Err(Error::RequestByteLimit)) if domain_error => {
-                Self::invocation_rejected("REQUEST_BYTE_LIMIT", None)
+                ExternalResult::rejected_before_execution("REQUEST_BYTE_LIMIT", None)
             }
             Some(Err(Error::Unsupported(_))) if domain_error => {
-                Self::invocation_rejected("UNSUPPORTED_OPERATION", None)
+                ExternalResult::rejected_before_execution("UNSUPPORTED_OPERATION", None)
             }
             _ if !started => ExternalResult::retryable_not_sent(),
             _ => ExternalResult::ambiguous(
@@ -1596,17 +1627,6 @@ impl<
             self.persist_result(claim, op, result).await?;
         }
         Ok(())
-    }
-
-    fn invocation_rejected(code: &str, repair_hint: Option<String>) -> ExternalResult {
-        ExternalResult::Failed {
-            physical_evidence: None,
-            code: code.into(),
-            usage: Usage::non_billable(NonBillableReason::RejectedBeforeExecution),
-            retry_after: None,
-            repair_hint,
-            provider_diagnostic: None,
-        }
     }
 
     async fn require_settlement(&self, claim: &Claim, key: &str, attempt: u32) -> Result<()> {
@@ -1733,7 +1753,7 @@ impl<
                 return Err(Error::Invalid(format!("RETRY_EXHAUSTED: {code}")));
             }
             if self.clock.now() < ready_at {
-                return Err(Error::Pending("retry backoff".into()));
+                return Err(Error::RetryBackoff { until: ready_at });
             }
             let mut req = old.request.clone();
             req.attempt = req.attempt.checked_add(1).ok_or(Error::Conflict)?;
@@ -1749,6 +1769,15 @@ impl<
     }
     /// Drives until a terminal result or machine wait. No runner/workspace is required.
     pub async fn drive(&self, c: &Claim) -> Result<RunRecord> {
+        Box::pin(self.drive_with_retry_schedule(c))
+            .await
+            .map(|(run, _)| run)
+    }
+
+    pub(crate) async fn drive_with_retry_schedule(
+        &self,
+        c: &Claim,
+    ) -> Result<(RunRecord, Option<u64>)> {
         let phased = bx(|| self.store.check(c, self.clock.now(), false))
             .await?
             .phase
@@ -1776,9 +1805,13 @@ impl<
         if !(sealed || phased && result == Err(Error::OwnershipLost)) {
             bx(|| self.store.release_slot(&slot_key)).await?;
         }
+        let retry_at = match result {
+            Err(Error::RetryBackoff { until }) => Some(until),
+            _ => None,
+        };
         let result = bx(|| self.finish_drive(c, result, true)).await?;
         bx(|| self.observe_run(&result)).await;
-        Ok(result)
+        Ok((result, retry_at))
     }
 
     /// Drive an already reserved Run through durable steps. The dispatcher owns
@@ -1955,7 +1988,12 @@ impl<
             if e == &Error::WorkerStopping {
                 return bx(|| self.store.get(&c.run)).await;
             }
-            if let Error::Pending(reason) = e {
+            let waiting = match e {
+                Error::Pending(reason) => Some(reason.as_str()),
+                Error::RetryBackoff { .. } => Some("retry backoff"),
+                _ => None,
+            };
+            if let Some(reason) = waiting {
                 bx(|| self.wait_pending(c, reason)).await?;
                 return bx(|| self.store.get(&c.run)).await;
             }
@@ -4029,7 +4067,10 @@ impl<
             Ok((base, d, quoted_prepared, resumed_limit))
         }).await;
         if let Err(error) = &result
-            && !matches!(error, Error::Pending(_) | Error::WorkerStopping)
+            && !matches!(
+                error,
+                Error::Pending(_) | Error::RetryBackoff { .. } | Error::WorkerStopping
+            )
             && let Some(op) = &existing
         {
             bx(|| self.close_unsent(c, op, error)).await?;

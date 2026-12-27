@@ -226,9 +226,10 @@ fn selected_account_shrink() {
 fn slow_shared_account_selection() {
     let _outcomes = runtrell::test_outcomes::guard();
     support::block_on(
-        runtrell_testkit::budget_contracts::slow_shared_account_selection(std::sync::Arc::new(
-            support::TestPg::default(),
-        )),
+        runtrell_testkit::budget_contracts::slow_shared_account_selection(
+            std::sync::Arc::new(support::TestPg::default()),
+            10..u64::MAX,
+        ),
     );
 }
 
@@ -258,6 +259,7 @@ async fn request_bound_recovery() {
     runtrell_testkit::budget_contracts::request_bound_recovery(
         std::sync::Arc::new(first),
         std::sync::Arc::new(successor),
+        10..u64::MAX,
     )
     .await;
 }
@@ -397,4 +399,31 @@ fn evidence_boundary_then_tool_acceptance() {
             support::TestPg::default(),
         )),
     );
+}
+
+#[tokio::test]
+async fn budget_selection_uses_store_month() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
+    let (start, end): (i64, i64) = sqlx::query_as(
+        "SELECT (extract(epoch FROM month_start) * 1000)::bigint,
+                (extract(epoch FROM month_start + interval '1 month') * 1000)::bigint
+         FROM (SELECT date_trunc('month', clock_timestamp() AT TIME ZONE 'UTC') AS month_start) period",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let schema = format!("store_month_{}", uuid::Uuid::new_v4().simple());
+    let store = runtrell_postgres::PgStore::initialize(pool, &schema, Default::default())
+        .await
+        .unwrap();
+    runtrell_testkit::budget_contracts::budget_selection_uses_store_month(
+        std::sync::Arc::new(store),
+        u64::try_from(start).unwrap()..u64::try_from(end).unwrap(),
+    )
+    .await;
 }

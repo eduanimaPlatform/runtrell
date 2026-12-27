@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::flate_size;
 use crate::{Error, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid_pdf() -> Error {
     Error::Invalid("DOCUMENT_PDF".into())
@@ -236,30 +236,57 @@ fn structural_size(bytes: &[u8], fields: &Fields<'_>, remaining: u64) -> Result<
     flate_size(content, remaining)
 }
 
-fn xref_target(bytes: &[u8], offset: usize, checked: &BTreeSet<usize>) -> Result<()> {
+fn xref_fields<'a>(
+    bytes: &'a [u8],
+    offset: usize,
+    streams: &'a BTreeMap<usize, Fields<'a>>,
+    work: &mut usize,
+) -> Result<(Option<usize>, Option<usize>)> {
     let input = bytes.get(offset..).ok_or_else(invalid_pdf)?;
-    if input.starts_with(b"xref") {
-        return Ok(());
-    }
-    // The offset must lead to an indirect object with a verified dictionary.
-    let header_bytes = &input[..input.len().min(1024)];
-    let mut header = Cursor(header_bytes);
-    for _ in 0..2 {
-        let digits = header.token().ok_or_else(invalid_pdf)?;
-        if !digits.iter().all(u8::is_ascii_digit) {
+    let limit = input.len().min(*work);
+    let mut cursor = Cursor(&input[..limit]);
+    let first = cursor.token().ok_or_else(invalid_pdf)?;
+    let table;
+    let fields = if first == b"xref" {
+        // Read the subsections before accepting a trailer dictionary. In
+        // particular, do not search for the word "trailer" in arbitrary bytes.
+        loop {
+            let token = cursor.token().ok_or_else(invalid_pdf)?;
+            if token == b"trailer" {
+                break;
+            }
+            integer(token).ok_or_else(invalid_pdf)?;
+            let count = cursor.token().and_then(integer).ok_or_else(invalid_pdf)?;
+            for _ in 0..count {
+                cursor.token().and_then(integer).ok_or_else(invalid_pdf)?;
+                cursor.token().and_then(integer).ok_or_else(invalid_pdf)?;
+                if !matches!(cursor.token(), Some(b"n" | b"f")) {
+                    return Err(invalid_pdf());
+                }
+            }
+        }
+        if cursor.token() != Some(b"<<") {
             return Err(invalid_pdf());
         }
-    }
-    let dict = skip_trivia(
-        skip_trivia(header.0)
-            .strip_prefix(b"obj")
-            .ok_or_else(invalid_pdf)?,
-    );
-    if dict.starts_with(b"<<") && checked.contains(&(offset + header_bytes.len() - dict.len())) {
-        Ok(())
+        table = dictionary(&mut cursor).ok_or_else(invalid_pdf)?;
+        &table
     } else {
-        Err(invalid_pdf())
+        if !first.iter().all(u8::is_ascii_digit)
+            || !cursor
+                .token()
+                .is_some_and(|token| token.iter().all(u8::is_ascii_digit))
+            || cursor.token() != Some(b"obj")
+        {
+            return Err(invalid_pdf());
+        }
+        let position = offset + limit - skip_trivia(cursor.0).len();
+        streams.get(&position).ok_or_else(invalid_pdf)?
+    };
+    *work -= limit - cursor.0.len();
+    if fields.encrypted {
+        return Err(Error::Unsupported("encrypted_pdf".into()));
     }
+    Ok((fields.prev, fields.hybrid))
 }
 
 pub(super) fn preflight(bytes: &[u8], mut remaining: u64) -> Result<u64> {
@@ -281,9 +308,8 @@ pub(super) fn preflight(bytes: &[u8], mut remaining: u64) -> Result<u64> {
         .map(|pos| start + pos + 9)
         .ok_or_else(invalid_pdf)?;
     let mut tail = Cursor(&bytes[startxref..eof]);
-    let mut xref_offsets =
-        BTreeSet::from([tail.token().and_then(integer).ok_or_else(invalid_pdf)?]);
-    let mut xref_streams = BTreeSet::new();
+    let mut xref_offsets = vec![tail.token().and_then(integer).ok_or_else(invalid_pdf)?];
+    let mut xref_streams = BTreeMap::new();
     let mut unresolved_stream_length = false;
 
     // Examine every dictionary opener, even inside another object or stream.
@@ -309,11 +335,6 @@ pub(super) fn preflight(bytes: &[u8], mut remaining: u64) -> Result<u64> {
             }
             continue;
         };
-        if fields.encrypted {
-            return Err(Error::Unsupported("encrypted_pdf".into()));
-        }
-        xref_offsets.extend(fields.prev);
-        xref_offsets.extend(fields.hybrid);
         let Some(content) = stream_start(&input[consumed..]) else {
             continue;
         };
@@ -322,7 +343,7 @@ pub(super) fn preflight(bytes: &[u8], mut remaining: u64) -> Result<u64> {
             let size = structural_size(content, &fields, remaining)?;
             remaining = remaining.checked_sub(size).ok_or(Error::RequestByteLimit)?;
             if is_xref {
-                xref_streams.insert(pos);
+                xref_streams.insert(pos, fields);
             }
         } else if fields.length.is_none() {
             unresolved_stream_length = true;
@@ -333,8 +354,13 @@ pub(super) fn preflight(bytes: &[u8], mut remaining: u64) -> Result<u64> {
     if unresolved_stream_length && !xref_streams.is_empty() {
         return Err(invalid_pdf());
     }
-    for offset in xref_offsets {
-        xref_target(bytes, offset, &xref_streams)?;
+    let mut visited = BTreeSet::new();
+    while let Some(offset) = xref_offsets.pop() {
+        if visited.insert(offset) {
+            let (prev, hybrid) = xref_fields(bytes, offset, &xref_streams, &mut work)?;
+            xref_offsets.extend(prev);
+            xref_offsets.extend(hybrid);
+        }
     }
     Ok(remaining)
 }

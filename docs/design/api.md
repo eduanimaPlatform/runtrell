@@ -9,8 +9,12 @@ The public Rust types and traits are defined in [api.rs](../../crates/runtrell/s
 policies, then commits the [budget reservation](budget.md) and intent atomically.
 The driver uses `begin_with` to supply a nonblocking runtime clock, an optional
 selection window, and model quote inputs for Shrink. A host selection is returned
-as `SharedBudgetSelection` and applies to a new attempt. The store samples the
-clock with admission locks held and saves the timestamp with the attempt.
+as `SharedBudgetSelection` and applies to a new attempt. The driver obtains the
+selection timestamp from `OperationStore::budget_selection_time`. The store
+checks the selection window with the same clock after acquiring admission
+locks. PostgreSQL uses its database wall clock. Memory uses its own wall clock,
+which can be supplied when constructing the store. The attempt timestamp and
+lease checks continue to use the runtime clock.
 `record` commits the operation result and any settlement against the saved
 accounts atomically. When a storage byte limit rejects the response body,
 `settle_storage_limit` records the storage-limit cause and settles from the

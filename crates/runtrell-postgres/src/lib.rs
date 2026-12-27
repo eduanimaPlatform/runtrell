@@ -283,6 +283,13 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| storage("PgStore::initialize", e))?;
+        sqlx::raw_sql(
+            &include_str!("../migrations/0010_capacity_deadline.sql")
+                .replace("{{schema}}", &store.schema),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| storage("PgStore::initialize", e))?;
         let config = capacity_value(&store.capacity);
         sqlx::query(&format!("INSERT INTO {}.schema_config(singleton,version,capacity) VALUES(true,{SCHEMA_VERSION},$1) ON CONFLICT DO NOTHING", store.schema))
             .bind(&config).execute(&mut *tx).await.map_err(|e| storage("PgStore::initialize", e))?;
@@ -308,7 +315,7 @@ impl PgStore {
             // Parked waits recorded the previous limits. Let them retry once
             // and record the new limits if they still encounter backpressure.
             sqlx::query(&format!(
-                "UPDATE {}.service_runs SET capacity_scopes=NULL, ready_at=0
+                "UPDATE {}.service_runs SET capacity_scopes=NULL, capacity_deadline=NULL, ready_at=0
                  WHERE capacity_scopes IS NOT NULL",
                 store.schema
             ))
@@ -396,8 +403,8 @@ impl PgStore {
             return Err(Error::NotFound);
         }
         let has_capacity_scopes: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname = 'capacity_scopes' AND NOT attisdropped)",
+            "SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = to_regclass($1) \
+             AND attname IN ('capacity_scopes', 'capacity_deadline') AND NOT attisdropped",
         )
         .bind(format!("{}.service_runs", store.schema))
         .fetch_one(&mut *tx)

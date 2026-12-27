@@ -223,6 +223,9 @@ impl<S: RunStore + 'static, H: Host> Server<S, H> {
         if spec.deadline.is_none() {
             return Err(Fault(-32603, "Host Run deadline is required"));
         }
+        if spec.transcript.purges_success() {
+            return Err(Fault(-32603, "A2A requires retained successful output"));
+        }
         Ok(self.store.start(spec).await?)
     }
 

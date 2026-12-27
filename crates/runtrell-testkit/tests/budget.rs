@@ -101,7 +101,11 @@ fn selected_account_shrink() {
 fn slow_shared_account_selection() {
     let _outcomes = runtrell::test_outcomes::guard();
     block_on(budget_contracts::slow_shared_account_selection(
-        std::sync::Arc::new(runtrell::memory::MemoryStore::default()),
+        std::sync::Arc::new(runtrell::memory::MemoryStore::with_budget_clock(
+            Default::default(),
+            || Ok(10),
+        )),
+        10..20,
     ));
 }
 
@@ -114,9 +118,25 @@ fn request_bound_recovery() {
     capacity
         .global
         .insert(runtrell::OperationKind::Compaction, 1);
-    let store = std::sync::Arc::new(runtrell::memory::MemoryStore::new(capacity));
+    let store = std::sync::Arc::new(runtrell::memory::MemoryStore::with_budget_clock(
+        capacity,
+        || Ok(10),
+    ));
     block_on(budget_contracts::request_bound_recovery(
         store.clone(),
         store,
+        10..20,
+    ));
+}
+
+#[test]
+fn budget_selection_uses_store_month() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(budget_contracts::budget_selection_uses_store_month(
+        std::sync::Arc::new(runtrell::memory::MemoryStore::with_budget_clock(
+            Default::default(),
+            || Ok(946_684_800_000),
+        )),
+        946_684_800_000..949_363_200_000,
     ));
 }

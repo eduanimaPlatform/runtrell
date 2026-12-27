@@ -21,7 +21,7 @@ pub(crate) const SERVICE_READY_CHANNEL: &str = "runtrell_service_ready";
 fn readiness(schema: &str) -> String {
     format!(
         "({SETTLEMENT_DUE} AND (CASE WHEN s.capacity_scopes IS NULL THEN s.ready_at <= $1::text::numeric
-         ELSE (COALESCE((r.spec->>'deadline')::numeric <= $1::text::numeric, false) OR NOT EXISTS (
+         ELSE (COALESCE(LEAST((r.spec->>'deadline')::numeric, s.capacity_deadline) <= $1::text::numeric, false) OR NOT EXISTS (
            SELECT 1 FROM jsonb_each_text(s.capacity_scopes) AS required(scope, capacity)
            WHERE required.capacity::bigint <=
              (SELECT count(*) FROM {schema}.capacity_slots slot
@@ -141,6 +141,7 @@ impl PgStore {
         claim: &Claim,
         kind: OperationKind,
         provider_quota_group: Option<&str>,
+        deadline: Option<u64>,
         now: u64,
     ) -> Result<()> {
         let mut tx = self.execution_write().await?;
@@ -166,12 +167,13 @@ impl PgStore {
                 .into_iter()
                 .collect::<std::collections::BTreeMap<_, _>>();
             sqlx::query(&format!(
-                "UPDATE {}.service_runs SET capacity_scopes=$3 WHERE tenant=$1 AND run_id=$2",
+                "UPDATE {}.service_runs SET capacity_scopes=$3, capacity_deadline=$4::text::numeric WHERE tenant=$1 AND run_id=$2",
                 self.schema,
             ))
             .bind(&claim.run.tenant)
             .bind(&claim.run.id)
             .bind(json!(scopes))
+            .bind(deadline.map(|at| at.to_string()))
             .execute(&mut *tx)
             .await
             .map_err(|e| storage("service capacity wait", e))?;
@@ -185,7 +187,7 @@ impl PgStore {
         run: &RunHandle,
     ) -> Result<()> {
         sqlx::query(&format!(
-            "UPDATE {}.service_runs SET capacity_scopes=NULL
+            "UPDATE {}.service_runs SET capacity_scopes=NULL, capacity_deadline=NULL
              WHERE tenant=$1 AND run_id=$2 AND capacity_scopes IS NOT NULL",
             self.schema,
         ))
@@ -390,7 +392,8 @@ impl PgStore {
              SET ready_at=CASE WHEN $5 AND capacity_scopes IS NOT NULL
                         THEN $6::text::numeric ELSE $3::text::numeric END,
                  yield_revision=$4::text::numeric,
-                 capacity_scopes=CASE WHEN $5 THEN capacity_scopes ELSE NULL END
+                 capacity_scopes=CASE WHEN $5 THEN capacity_scopes ELSE NULL END,
+                 capacity_deadline=CASE WHEN $5 THEN capacity_deadline ELSE NULL END
              WHERE tenant=$1 AND run_id=$2",
             self.schema
         ))

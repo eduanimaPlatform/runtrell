@@ -17,6 +17,67 @@ use std::{
     task::{Context, Poll},
 };
 
+// OpenAI Responses uses auto detail here. Documented raster dimensions bound
+// vision tokens independently of the encoded image length. Reserve the
+// model's maximum when a version-pinned URL exposes no verified dimensions.
+fn responses_media_tokens(
+    model: &str,
+    mime: &str,
+    dimensions: Option<(u32, u32)>,
+    bytes: u64,
+) -> u64 {
+    if matches!(mime, "image/png" | "image/jpeg" | "image/webp") {
+        let tiles = match model {
+            "gpt-4o" | "gpt-4.1" | "gpt-4.1-2025-04-14" => Some((85, 170)),
+            "gpt-4o-mini" | "gpt-4o-mini-2024-07-18" => Some((2833, 5667)),
+            "gpt-5.1" => Some((70, 140)),
+            _ => None,
+        };
+        if let Some((base, per_tile)) = tiles {
+            // An upper bound on both resizing steps. Keep fractional pixels
+            // until sizing tiles so provider rounding cannot raise the count.
+            let count = dimensions.map_or(8, |(width, height)| {
+                let long = u64::from(width.max(height));
+                let short = u64::from(width.min(height));
+                let short_limit = short.min(768);
+                let long_limit = long.min(2048).min((long * short_limit).div_ceil(short));
+                long_limit.div_ceil(512) * short_limit.div_ceil(512)
+            });
+            return base + per_tile * count + 32;
+        }
+        let patches = match model {
+            "gpt-6-astra" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => Some((30_000, 120)),
+            "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.4-nano" => Some((2500, 120)),
+            "gpt-5.2" => Some((6144, 120)),
+            "gpt-4.1-mini-2025-04-14" => Some((6144, 162)),
+            _ => None,
+        };
+        if let Some((limit, multiplier)) = patches {
+            let count = dimensions.map_or(limit, |(width, height)| {
+                (u64::from(width).div_ceil(32) * u64::from(height).div_ceil(32)).min(limit)
+            });
+            return (count * multiplier).div_ceil(100) + 32;
+        }
+    }
+    bytes.div_ceil(3).saturating_mul(4).saturating_add(4096)
+}
+
+#[cfg(test)]
+#[test]
+fn responses_image_quote_depends_on_dimensions() {
+    let quote = |width, height, bytes| {
+        responses_media_tokens("gpt-5.4", "image/png", Some((width, height)), bytes)
+    };
+    assert_eq!(quote(1024, 1024, 200_000), quote(1024, 1024, 20_000));
+    assert_eq!(quote(1024, 1024, 200_000), 1261);
+    assert_eq!(quote(8192, 8192, 200_000), 3032);
+    assert_eq!(
+        responses_media_tokens("gpt-5.4", "image/png", None, 200_000),
+        3032
+    );
+    assert!(responses_media_tokens("gpt-5.4", "application/pdf", None, 200_000) > 200_000);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Wire {
     Responses,
@@ -922,23 +983,41 @@ impl Adapter {
         let bytes = serde_json::to_vec(&Self::responses_input(body))
             .map_err(|_| invalid())?
             .len() as u64;
-        // The prototype preserves item framing but omits media transport. Use
-        // the fixed lengths with preprocessing headroom. This estimate is
-        // enforced against the provider's count before paid inference.
-        const PREPROCESSING_TOKENS_PER_MEDIA: u64 = 4096;
-        let media = request
-            .images
-            .iter()
-            .map(|image| image.bytes())
-            .chain(request.attachments().iter().map(|input| input.bytes()))
-            .fold(0u64, |total, bytes| {
-                total.saturating_add(
-                    bytes
-                        .div_ceil(3)
-                        .saturating_mul(4)
-                        .saturating_add(PREPROCESSING_TOKENS_PER_MEDIA),
-                )
-            });
+        // The prototype omits media transport. Budget raster inference from
+        // validated dimensions where the model's sizing rules are known.
+        // Paid inference still requires the provider's full input count to fit.
+        let model = self
+            .managed
+            .as_ref()
+            .ok_or(Error::Conflict)?
+            .model
+            .wire_model();
+        let images = request.resolved_images().iter().map(|image| {
+            responses_media_tokens(
+                model,
+                image.mime_type(),
+                image.raster_dimensions(),
+                image.reference().bytes(),
+            )
+        });
+        let mut prepared = request.prepared_attachments().iter();
+        let attachments = request.attachments().iter().map(|attachment| {
+            let (mime, dimensions) = match attachment {
+                attachments::Attachment::External(input) => (input.mime_type.as_str(), None),
+                attachments::Attachment::Stored(reference) => {
+                    let mime = reference.mime();
+                    let dimensions = prepared.next().and_then(|payload| match payload.data() {
+                        attachments::AttachmentData::Bytes(bytes) => {
+                            self.config.image_limits.inspect(mime, bytes).ok()
+                        }
+                        attachments::AttachmentData::Url(_) => None,
+                    });
+                    (mime, dimensions)
+                }
+            };
+            responses_media_tokens(model, mime, dimensions, attachment.bytes())
+        });
+        let media = images.chain(attachments).fold(0u64, u64::saturating_add);
         Ok(cap.min(
             bytes
                 .saturating_add(256)

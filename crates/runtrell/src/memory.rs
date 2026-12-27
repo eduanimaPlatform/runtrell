@@ -12,6 +12,7 @@ use std::{
 pub struct MemoryStore {
     inner: Arc<Mutex<Ledger>>,
     capacity: Capacity,
+    budget_clock: Arc<dyn Fn() -> Result<u64> + Send + Sync>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Ledger {
@@ -115,9 +116,24 @@ impl Default for MemoryStore {
 }
 impl MemoryStore {
     pub fn new(capacity: Capacity) -> Self {
+        Self::with_budget_clock(capacity, || {
+            let elapsed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Error::Storage)?;
+            u64::try_from(elapsed.as_millis()).map_err(|_| Error::Storage)
+        })
+    }
+
+    /// Supplies the clock for shared budget selection and validation.
+    /// The callback returns Unix milliseconds and must be nonblocking.
+    pub fn with_budget_clock(
+        capacity: Capacity,
+        budget_clock: impl Fn() -> Result<u64> + Send + Sync + 'static,
+    ) -> Self {
         let store = Self {
             inner: Arc::new(Mutex::new(Ledger::default())),
             capacity,
+            budget_clock: Arc::new(budget_clock),
         };
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -1411,6 +1427,10 @@ impl MemoryStore {
 }
 
 impl OperationStore for MemoryStore {
+    async fn budget_selection_time(&self) -> Result<u64> {
+        (self.budget_clock)()
+    }
+
     async fn record_lookup_failure(
         &self,
         c: &Claim,
@@ -1442,7 +1462,14 @@ impl OperationStore for MemoryStore {
         now: u64,
     ) -> Result<()> {
         self.tx(|s| {
-            fence(s, c, now, false)?;
+            let op = s.operations.get(id).ok_or(Error::NotFound)?;
+            // The worker can save accounting evidence from its released send
+            // after lease expiry. It still cannot settle or act after takeover.
+            if op.send_generation == Some(c.generation) {
+                settlement_owner(s, c)?;
+            } else {
+                fence(s, c, now, false)?;
+            }
             let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
             if op.run != c.run {
                 return Err(Error::PermissionDenied);
@@ -1518,7 +1545,10 @@ impl OperationStore for MemoryStore {
         reason: CloseReason,
     ) -> Result<ExternalResult> {
         self.tx(|s| {
-            let r = if reason == CloseReason::Abandoned {
+            let r = if matches!(
+                reason,
+                CloseReason::Abandoned | CloseReason::ToolPreparationRejected(_)
+            ) {
                 fence(s, c, now, false)?
             } else {
                 settlement_owner(s, c)?
@@ -1583,7 +1613,9 @@ impl OperationStore for MemoryStore {
                     }
                     None => None,
                 };
-                options.validate_time(now)?;
+                if options.selection_window().is_some() {
+                    options.validate_time((self.budget_clock)()?)?;
+                }
                 if let Some(proof) = &request.recovery_proof {
                     proof.validate(now)?;
                     if request
@@ -2029,7 +2061,14 @@ mod reservation_time_tests {
 
     #[tokio::test]
     async fn account_lock_wait_invalidates_selection() {
-        let store = MemoryStore::default();
+        let clock = Arc::new(AtomicU64::new(9));
+        let now = clock.clone();
+        let (sampled, sample) = mpsc::channel();
+        let store = MemoryStore::with_budget_clock(Capacity::default(), move || {
+            let time = now.load(Ordering::SeqCst);
+            let _ = sampled.send(time);
+            Ok(time)
+        });
         let account = store
             .create_account("t", Amount::new(100, 100), None)
             .await
@@ -2039,12 +2078,9 @@ mod reservation_time_tests {
             .await
             .unwrap();
         let claim = store.claim(&h, "worker", 0, 100).await.unwrap();
-        let clock = Arc::new(AtomicU64::new(9));
-        let now = clock.clone();
         let worker = store.clone();
         let ready = Arc::new(Barrier::new(2));
         let started = ready.clone();
-        let (sampled, sample) = mpsc::channel();
         let lock = store.inner.lock().unwrap();
         let reservation = std::thread::spawn(move || {
             let mut request = DispatchRequest::new(
@@ -2063,11 +2099,7 @@ mod reservation_time_tests {
                 &claim,
                 request,
                 ReservationOptions {
-                    now: &|| {
-                        let time = now.load(Ordering::SeqCst);
-                        let _ = sampled.send(time);
-                        time
-                    },
+                    now: &|| 9,
                     window: Some(0..10),
                     model_quote: None,
                     preparation_limit: None,

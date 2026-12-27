@@ -99,6 +99,33 @@ fn response(choice: Vec<AssistantContent>) -> CompletionResponse {
 
 #[test]
 fn excluded_stream_payload_is_absent_from_trace_events() {
+    const CHILD: &str = "RUNTRELL_STREAM_TRACE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Callsite interest is process-wide. Isolate this positive capture
+        // assertion from other tests installing and removing subscribers.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::excluded_stream_payload_is_absent_from_trace_events"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
     let markers = ["trace-credential-canary", "trace-private@example.invalid"];
     let items = items([vec![json!({
         "item": "unknown",
@@ -106,8 +133,6 @@ fn excluded_stream_payload_is_absent_from_trace_events() {
     })]]);
     let capture = crate::test_utils::TraceCapture::default();
     tracing::subscriber::with_default(capture.subscriber(), || {
-        // Other tests may have registered this callsite without a subscriber.
-        tracing::callsite::rebuild_interest_cache();
         let mut asm = assembler();
         ingest_all(&mut asm, &items);
         assert_eq!(asm.excluded_assistant_content(), 1);

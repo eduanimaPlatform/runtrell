@@ -1193,7 +1193,7 @@ async fn pg_document_view_selects_pages_and_attaches_fixed_workspace_and_artifac
             tool()
                 .quote(&store.get(&handle).await.unwrap(), &invalid)
                 .await,
-            Err(Error::Unsupported(_))
+            Err(Error::InvalidToolInput { path, .. }) if path == "/attachment"
         ));
         let denied = tool();
         denied.resolver.policy.revoked.store(true, Ordering::SeqCst);

@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.13.0-rc.22
+
+- Detect PDF encryption only at active cross-reference tables and streams.
+- Return unsupported document and byte-limit preparation refusals as settled,
+  non-billable tool failures before dispatch.
+- Wake PostgreSQL capacity waiters when an applicable attempt deadline expires.
+  A lookup-only recovery window does not wake a new reservation.
+  Reservation and send-slot acquisition refuse from the same instant that
+  wakes the waiter, so an expired Run is not reclaimed again and again.
+  Rerun initialization to add the capacity deadline column.
+- Use the reservation store's clock to select shared budget accounts and
+  recheck their validity after acquiring reservation locks. Retry expired
+  selections even when the old account has unknown usage.
+- Keep ACP prompts open through retry backoff. Close the connection after
+  responding to a prompt whose stop remains unconfirmed. Require retained
+  successful output for A2A admission.
+- Update custom `OperationStore` implementations to provide
+  `budget_selection_time` and check `ReservationOptions::validate_time` using
+  that clock. The driver passes the same clock's time to account selectors.
+  Include `Error::RetryBackoff { until }` and
+  `CloseReason::ToolPreparationRejected(code)` in exhaustive matches.
+  Pass a store-clock validity range to the testkit's
+  `slow_shared_account_selection` helper.
+- Remove approval context and free-form reasons in the Run erasure transaction.
+- Size supported OpenAI Responses raster inputs by dimensions and model rules.
+  Check the provider input count before paid inference.
+- Reject inconsistent explicit and resolved revisions in the consumer pin check.
+- Save image usage from the original send when its lease expires before the
+  image can be stored, so a successor can settle it.
+
 ## 0.13.0-rc.21
 
 - Treat a storage byte limit as `Error::StorageByteLimit`. PostgreSQL maps

@@ -476,6 +476,7 @@ pub struct ResolvedImage {
     reference: ImageReference,
     mime_type: String,
     data_base64: Arc<String>,
+    raster_dimensions: Option<(u32, u32)>,
     reservation: MemoryReservation,
 }
 impl std::fmt::Debug for ResolvedImage {
@@ -496,6 +497,11 @@ impl ResolvedImage {
     pub fn mime_type(&self) -> &str {
         &self.mime_type
     }
+    /// Dimensions established by raster container validation during preparation.
+    pub fn raster_dimensions(&self) -> Option<(u32, u32)> {
+        self.raster_dimensions
+    }
+
     pub fn data_base64(&self) -> &str {
         &self.data_base64
     }
@@ -770,16 +776,23 @@ impl<S: StandardToolStore, P: Policy> ImageResolver<S, P> {
             let limits = self.limits.clone();
             let mime_type: String = reference.mime().into();
             let mime = mime_type.clone();
-            let (reservation, encoded) = reservation
+            let (reservation, inspected) = reservation
                 .run_blocking(move || {
-                    limits.inspect_payload(&mime, &bytes)?;
-                    Ok::<_, Error>(STANDARD.encode(bytes))
+                    let dimensions = if mime == "image/svg+xml" {
+                        limits.inspect_payload(&mime, &bytes)?;
+                        None
+                    } else {
+                        Some(limits.inspect(&mime, &bytes)?)
+                    };
+                    Ok::<_, Error>((STANDARD.encode(bytes), dimensions))
                 })
                 .await;
+            let (encoded, raster_dimensions) = inspected?;
             images.push(ResolvedImage {
                 reference: reference.clone(),
                 mime_type,
-                data_base64: Arc::new(encoded?),
+                data_base64: Arc::new(encoded),
+                raster_dimensions,
                 reservation,
             });
         }
