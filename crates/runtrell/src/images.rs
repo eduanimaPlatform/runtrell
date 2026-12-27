@@ -1699,6 +1699,7 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock> Tool
                 .await;
                 match saved {
                     Ok(reference) => references.push(ImageReference::Artifact(reference)),
+                    Err(Error::StorageByteLimit) => return Err(Error::StorageByteLimit),
                     Err(_) => {
                         failure = Some("IMAGE_SAVE_FAILED".into());
                         break;

@@ -530,13 +530,18 @@ impl RunStore for PgStore {
         input: PhaseInput,
         now: u64,
     ) -> Result<RunRecord> {
-        self.tx(Scope::Run(&c.run, Mode::Bare), |s| {
-            fence(s, c, now, false)?;
-            let run = get_mut(s, &c.run)?;
-            run.open_phase(expected, input, now)?;
-            Ok(run.clone())
-        })
-        .await
+        let run = self
+            .tx(Scope::Run(&c.run, Mode::Bare), |s| {
+                fence(s, c, now, false)?;
+                let run = get_mut(s, &c.run)?;
+                run.open_phase(expected, input, now)?;
+                Ok(run.clone())
+            })
+            .await?;
+        if run.unsuccessful_purge_candidate() {
+            return self.get(&c.run).await;
+        }
+        Ok(run)
     }
 
     fn supports_transcript_purge(&self) -> bool {
@@ -639,6 +644,9 @@ impl RunStore for PgStore {
             let r = get_mut(s, &c.run)?;
             if cp.schema != 1 {
                 return Err(Error::Unsupported("checkpoint schema".into()));
+            }
+            if cp.payload.get("transcript_purge").is_some() {
+                return Err(Error::Invalid("reserved checkpoint field".into()));
             }
             if r.revision != expected {
                 return Err(Error::Conflict);
@@ -1736,8 +1744,13 @@ impl PgStore {
                     r.state = RunState::Terminal(t.clone());
                     r.revision += 1;
                 }
-                settle_run_before_body(s, &h, now)?;
-                let outstanding = s.operations.values().any(|op| op.run == h && !op.settled);
+                if t != Terminal::StorageByteLimit {
+                    settle_run_before_body(s, &h, now)?;
+                }
+                let outstanding = s
+                    .operations
+                    .values()
+                    .any(|op| op.run == h && !op.settled && !op.before_body());
                 let r = get_mut(s, &h)?;
                 if outstanding {
                     r.stop = Progress::Pending;
@@ -1797,7 +1810,7 @@ impl PgStore {
                 }
                 session.1 += 1;
             }
-            let request_digest = if r.spec.transcript == TranscriptPolicy::PurgeOnSuccess {
+            let request_digest = if r.spec.transcript.purges_success() {
                 for op in s.operations.values_mut().filter(|o| o.run == c.run) {
                     op.clear_transcript();
                 }

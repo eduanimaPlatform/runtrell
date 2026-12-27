@@ -1847,3 +1847,12 @@ fn recovered_partial_model_reply_is_charged_once_without_dispatch_or_completion(
         assert_eq!(balance.reserved, Amount::default());
     });
 }
+
+#[tokio::test]
+async fn unsuccessful_terminal_transcript_contract() {
+    let store = MemoryStore::default();
+    runtrell_testkit::transcript_contracts::unsuccessful_transcript_purge(&store).await;
+    runtrell_testkit::transcript_contracts::pending_work_retains_transcript(&store).await;
+    runtrell_testkit::transcript_contracts::body_storage_limits_end_run(std::sync::Arc::new(store))
+        .await;
+}

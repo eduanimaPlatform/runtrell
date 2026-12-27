@@ -32,6 +32,9 @@ impl Store {
         sqlx::raw_sql(&include_str!("storage.sql").replace("{{schema}}", &schema))
             .execute(&mut *transaction)
             .await?;
+        sqlx::raw_sql(&include_str!("storage_byte_limit.sql").replace("{{schema}}", &schema))
+            .execute(&mut *transaction)
+            .await?;
         transaction.commit().await?;
         Ok(Self {
             pool,

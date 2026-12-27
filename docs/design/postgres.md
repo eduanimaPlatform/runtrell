@@ -22,6 +22,22 @@ boundary. Host-supplied transactions retain an operation savepoint. Service
 dispatch retains a savepoint per candidate so a rejected candidate releases
 its locks and provisional writes before dispatch considers the next one.
 
+## Storage byte limits
+
+A PostgreSQL trigger or constraint enforcing a limit on stored bodies must
+raise SQLSTATE `53400` (`configuration_limit_exceeded`). The adapter's
+`storage_error` maps it to `Error::StorageByteLimit` for checkpoint, attempt
+and late observation writes. Host-provided PostgreSQL context, Workspace and
+artifact stores can use the same mapper. Propagate this error unchanged from
+storage and host callbacks. SQLSTATE `55P03` remains a transient lock failure.
+
+The rejected transaction rolls back. For an admitted Run, the driver records
+`Terminal::StorageByteLimit` in a separate fenced transition that only updates
+terminal metadata and leaves the previous checkpoint and attempts intact.
+Apply byte accounting to body changes and permit terminal metadata, queue
+cleanup and settlement records even when the limit is full. Keep charging
+retained bodies until they are removed. A rejected admission has no Run to end.
+
 ## Service capacity waits
 
 Schema 10 applies `0007_capacity_wait.sql` to add

@@ -403,7 +403,7 @@ impl<
         limit: &DispatchLimit,
         error: &Error,
     ) -> Result<Option<ExternalResult>> {
-        if !op.before_body() {
+        if !op.before_body() || *error == Error::StorageByteLimit {
             return Ok(None);
         }
         let reason = match error {
@@ -617,7 +617,7 @@ impl<
                 } else {
                     bx(|| self.model.lookup(&ctx, request))
                         .await
-                        .unwrap_or_else(Self::lookup_error)
+                        .or_else(Self::lookup_error)?
                 }
             } else if op.request.kind == OperationKind::Tool || registered_sandbox {
                 let tool = self
@@ -659,7 +659,7 @@ impl<
                 } else {
                     tool.lookup(&ctx, op.request.input.clone())
                         .await
-                        .unwrap_or_else(Self::lookup_error)
+                        .or_else(Self::lookup_error)?
                 }
             } else if let Some(result) = saved {
                 if op.request.kind == OperationKind::Sandbox {
@@ -718,21 +718,35 @@ impl<
     }
     /// The sole external invocation route for model, tool, compaction and retries.
     #[inline(never)]
-    pub fn dispatch<I, L, IF, LF>(
+    pub async fn dispatch<I, L, IF, LF>(
         &self,
         c: &Claim,
         request: DispatchRequest,
         permission: &str,
         invoke: I,
         lookup: L,
-    ) -> impl Future<Output = Result<ExternalResult>>
+    ) -> Result<ExternalResult>
     where
         I: FnOnce(ToolContext) -> IF,
         L: FnOnce(ToolContext) -> LF,
         IF: Future<Output = Result<ExternalResult>>,
         LF: Future<Output = Result<Lookup>>,
     {
-        self.dispatch_with_limit(c, request, permission, None, (invoke, lookup))
+        let result =
+            boxed(|| self.dispatch_with_limit(c, request, permission, None, (invoke, lookup)))
+                .await;
+        bx(|| self.end_on_storage_limit(c, result)).await
+    }
+
+    async fn end_on_storage_limit<U>(&self, c: &Claim, result: Result<U>) -> Result<U> {
+        if matches!(result, Err(Error::StorageByteLimit)) {
+            bx(|| {
+                self.store
+                    .terminate(c, Terminal::StorageByteLimit, self.clock.now())
+            })
+            .await?;
+        }
+        result
     }
 
     fn dispatch_with_limit<I, L, IF, LF>(
@@ -1100,9 +1114,9 @@ impl<
                 };
                 let found = self
                     .wait_to_send(c, lookup_limit, async {
-                        Ok(lookup(ctx.clone(), &op.request.input)
+                        lookup(ctx.clone(), &op.request.input)
                             .await
-                            .unwrap_or_else(Self::lookup_error))
+                            .or_else(Self::lookup_error)
                     })
                     .await;
                 let found = match found {
@@ -1388,6 +1402,9 @@ impl<
         });
         let invocation = invocation.await;
         let invoked = match invocation {
+            Ok(Err(Error::StorageByteLimit)) | Err(Error::StorageByteLimit) => {
+                return Err(Error::StorageByteLimit);
+            }
             // The adapter gave up before the body for a reason that says nothing
             // final about the request.
             Ok(Err(error))
@@ -1444,12 +1461,13 @@ impl<
         bx(|| self.persist_result(c, &op, result)).await
     }
 
-    fn lookup_error(error: Error) -> Lookup {
-        Lookup::Unavailable(match error {
+    fn lookup_error(error: Error) -> Result<Lookup> {
+        Ok(Lookup::Unavailable(match error {
+            Error::StorageByteLimit => return Err(error),
             Error::PermissionDenied => LookupFailure::PermissionDenied,
             Error::Invalid(_) | Error::Unsupported(_) => LookupFailure::Configuration,
             _ => LookupFailure::Transport,
-        })
+        }))
     }
 
     async fn remember_lookup_failure(
@@ -1850,6 +1868,28 @@ impl<
         result: Result<RunRecord>,
         enqueue_capacity_wait: bool,
     ) -> Result<RunRecord> {
+        let result = if result == Err(Error::StorageByteLimit) {
+            result
+        } else {
+            bx(|| self.finish_drive_inner(c, result, enqueue_capacity_wait)).await
+        };
+        if result == Err(Error::StorageByteLimit) {
+            bx(|| {
+                self.store
+                    .terminate(c, Terminal::StorageByteLimit, self.clock.now())
+            })
+            .await?;
+            return bx(|| self.store.get(&c.run)).await;
+        }
+        result
+    }
+
+    async fn finish_drive_inner(
+        &self,
+        c: &Claim,
+        result: Result<RunRecord>,
+        enqueue_capacity_wait: bool,
+    ) -> Result<RunRecord> {
         if let Err(e) = &result {
             if e == &Error::Closed {
                 let run = bx(|| self.store.get(&c.run)).await?;
@@ -1935,7 +1975,8 @@ impl<
         stopping: &(dyn Fn() -> bool + Sync),
     ) -> Result<RunRecord> {
         let mut r = bx(|| self.store.check(c, self.clock.now(), false)).await?;
-        if r.pending_phase().is_some() {
+        if r.pending_phase().is_some() && r.state != RunState::Terminal(Terminal::StorageByteLimit)
+        {
             r = bx(|| self.resume_phase(c, r)).await?;
         }
         if matches!(r.state, RunState::Terminal(_)) {
@@ -1998,9 +2039,7 @@ impl<
             let stop = serde_json::from_value(stop.clone()).map_err(|_| Error::Conflict)?;
             return Err(Error::NoProgress(stop));
         }
-        if r.spec.transcript == TranscriptPolicy::PurgeOnSuccess
-            && !self.store.supports_transcript_purge()
-        {
+        if r.spec.transcript.purges_success() && !self.store.supports_transcript_purge() {
             return Err(Error::Unsupported("control store transcript purge".into()));
         }
         if !r.spec.phases.is_empty() && !self.store.supports_phases() {
@@ -2151,8 +2190,7 @@ impl<
         let current = bx(|| self.store.check(c, self.clock.now(), true)).await?;
         self.policy.authorize(&current, "finalize", "finalize")?;
         bx(|| self.store.finalization_allowed(c, self.clock.now())).await?;
-        let purge = current.spec.transcript == TranscriptPolicy::PurgeOnSuccess
-            || current.next_phase().is_some();
+        let purge = current.spec.transcript.purges_success() || current.next_phase().is_some();
         if purge || current.phase.is_some() {
             let operations = bx(|| self.store.list_operations(&c.run)).await?;
             if (purge && operations.iter().any(|op| !op.transcript_purge_ready()))
@@ -2327,8 +2365,10 @@ impl<
             Ok::<_, Error>((output, receipt))
         })
         .await;
-        let Ok(Ok((output, receipt))) = confirmation else {
-            return Err(Error::Pending("phase completion receipt".into()));
+        let (output, receipt) = match confirmation {
+            Ok(Ok(confirmed)) => confirmed,
+            Ok(Err(Error::StorageByteLimit)) => return Err(Error::StorageByteLimit),
+            _ => return Err(Error::Pending("phase completion receipt".into())),
         };
         bx(|| {
             self.store
@@ -3822,6 +3862,17 @@ impl<
 {
     /// Our own summary request. All paid work goes through the ordinary dispatcher.
     pub async fn compact_context(
+        &self,
+        c: &Claim,
+        data: &impl data::ContextStore,
+        access: &data::Access,
+        key: &str,
+    ) -> Result<data::ContextState> {
+        let result = bx(|| self.compact_context_inner(c, data, access, key)).await;
+        bx(|| self.end_on_storage_limit(c, result)).await
+    }
+
+    async fn compact_context_inner(
         &self,
         c: &Claim,
         data: &impl data::ContextStore,

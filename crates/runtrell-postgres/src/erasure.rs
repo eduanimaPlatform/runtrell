@@ -9,22 +9,29 @@ pub enum RunErasureState {
 }
 
 impl PgStore {
-    /// Runs under the same locked transaction as the completion marker.
-    pub(crate) async fn purge_transcript_copies(
+    pub(crate) async fn has_unreclaimed_executions(
         &self,
         conn: &mut PgConnection,
         run: &RunHandle,
-    ) -> Result<()> {
-        let active: bool = sqlx::query_scalar(&format!(
+    ) -> Result<bool> {
+        sqlx::query_scalar(&format!(
             "SELECT EXISTS(SELECT 1 FROM {}.executions WHERE tenant=$1 AND run_id=$2 AND NOT reclaimed)",
             self.schema,
         ))
         .bind(&run.tenant)
         .bind(&run.id)
-        .fetch_one(&mut *conn)
+        .fetch_one(conn)
         .await
-        .map_err(|e| storage("transcript purge", e))?;
-        if active {
+        .map_err(|e| storage("transcript purge", e))
+    }
+
+    /// Runs under the same locked transaction as the purge marker.
+    pub(crate) async fn purge_transcript_copies(
+        &self,
+        conn: &mut PgConnection,
+        run: &RunHandle,
+    ) -> Result<()> {
+        if self.has_unreclaimed_executions(conn, run).await? {
             return Err(Error::Pending("execution not reclaimed".into()));
         }
         sqlx::query(&format!(

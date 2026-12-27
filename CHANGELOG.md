@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.0-rc.21
+
+- Treat a storage byte limit as `Error::StorageByteLimit`. PostgreSQL maps
+  SQLSTATE `53400` to that error. A rejected body write ends the Run with
+  `Terminal::StorageByteLimit` and preserves its last committed checkpoint
+  and attempts.
+- Add `TranscriptPolicy::PurgeOnTerminal` to purge eligible unsuccessful
+  Runs in the terminal transaction while retaining their state, reason, usage
+  and accounting. Pending recovery and storage-limit failures retain bodies.
+- Execution service admission reports a storage byte limit without a retry
+  hint (HTTP 507 or gRPC `RESOURCE_EXHAUSTED`). PostgreSQL schema remains 13.
+
 ## 0.13.0-rc.20
 
 - Recheck the Run account and its ancestors immediately before starting the

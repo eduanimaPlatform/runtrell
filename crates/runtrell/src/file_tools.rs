@@ -469,6 +469,7 @@ impl<S: StandardToolStore> Tool for FileTool<S> {
                 retry_after: None,
                 provider_diagnostic: None,
             },
+            Err(Error::StorageByteLimit) => return Err(Error::StorageByteLimit),
             Err(e) => {
                 let (code, repair_hint) =
                     if matches!(self.action, FileAction::ExactReplace) && e == Error::Conflict {

@@ -25,7 +25,7 @@ impl Failure {
             Kind::NotFound => Code::NotFound,
             Kind::Conflict => Code::AlreadyExists,
             Kind::Pending | Kind::Cursor => Code::FailedPrecondition,
-            Kind::Full => Code::ResourceExhausted,
+            Kind::Full | Kind::StorageByteLimit => Code::ResourceExhausted,
             Kind::Unavailable => Code::Unavailable,
             Kind::StorageFailure => Code::Internal,
         };
@@ -50,6 +50,7 @@ impl IntoResponse for Failure {
             Kind::Full => StatusCode::TOO_MANY_REQUESTS,
             Kind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Kind::StorageFailure => StatusCode::INTERNAL_SERVER_ERROR,
+            Kind::StorageByteLimit => StatusCode::INSUFFICIENT_STORAGE,
         };
         let detail = self.detail();
         let retry = detail.retry_after.is_some();

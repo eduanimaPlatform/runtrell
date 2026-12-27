@@ -232,7 +232,7 @@ async fn text_capacity_and_aggregate_edit_bytes_are_not_character_counts() {
     }
 }
 
-async fn invoke(tool: &FileTool, mut input: Value) -> ExternalResult {
+async fn invoke(tool: &FileTool, mut input: Value) -> Result<ExternalResult> {
     let control = memory::MemoryStore::default();
     let account = control
         .create_account("t", Amount::new(100, 100), None)
@@ -274,7 +274,7 @@ async fn invoke(tool: &FileTool, mut input: Value) -> ExternalResult {
         additional_permissions: vec![],
         account_binding: d.account,
     };
-    tool.invoke(&context, input).await.unwrap()
+    tool.invoke(&context, input).await
 }
 
 #[tokio::test]
@@ -329,7 +329,7 @@ async fn runtime_argument_bounds_have_safe_policy_hints() {
             code: actual,
             repair_hint: Some(hint),
             ..
-        } = invoke(&tool(&store, action), input).await
+        } = invoke(&tool(&store, action), input).await.unwrap()
         else {
             panic!("expected repairable {code}")
         };
@@ -351,28 +351,29 @@ async fn storage_capacity_and_output_limits_remain_fatal() {
         .unwrap()
         .max_bytes = 5;
     let store = DataStore::memory(policy);
-    let cases = [
-        (
-            FileAction::Write,
-            json!({"path":"b","expected_revision":null,"text":"x"}),
-            "CAPACITY",
-        ),
-        (
-            FileAction::Write,
-            json!({"path":"b","expected_revision":null,"text":"x".repeat(store.policy().max_edit_bytes)}),
-            "INPUT_LIMIT",
-        ),
-    ];
-    for (action, input, code) in cases {
-        let ExternalResult::Failed {
-            code: actual,
-            repair_hint,
-            ..
-        } = invoke(&tool(&store, action), input).await
-        else {
-            panic!("expected fatal {code}")
-        };
-        assert!(actual.contains(code));
-        assert!(repair_hint.is_none());
-    }
+    let tool = tool(&store, FileAction::Write);
+    assert_eq!(
+        invoke(
+            &tool,
+            json!({"path":"b","expected_revision":null,"text":"x"})
+        )
+        .await,
+        Err(Error::StorageByteLimit)
+    );
+    let result = invoke(
+        &tool,
+        json!({
+            "path":"b","expected_revision":null,"text":"x".repeat(store.policy().max_edit_bytes)
+        }),
+    )
+    .await
+    .unwrap();
+    let ExternalResult::Failed {
+        code, repair_hint, ..
+    } = result
+    else {
+        panic!("expected fatal serialized input limit")
+    };
+    assert_eq!(code, "INPUT_LIMIT");
+    assert!(repair_hint.is_none());
 }

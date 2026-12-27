@@ -47,6 +47,37 @@ impl AllowanceLedger for MemoryStore {
 }
 
 impl Ledger {
+    fn purge_unsuccessful_transcripts(&mut self, before: &Self) -> Result<()> {
+        for (run_key, run) in &mut self.runs {
+            if !run.unsuccessful_purge_candidate()
+                || before
+                    .runs
+                    .get(run_key)
+                    .is_some_and(|old| matches!(old.state, RunState::Terminal(_)))
+                || descendants_pending(before, &run.handle)
+                || self
+                    .operations
+                    .values()
+                    .any(|op| op.run == run.handle && !op.transcript_purge_ready())
+            {
+                continue;
+            }
+            for op in self
+                .operations
+                .values_mut()
+                .filter(|op| op.run == run.handle)
+            {
+                op.clear_transcript();
+            }
+            let fingerprint = self
+                .transcript_requests
+                .remove(run_key)
+                .ok_or(Error::Conflict)?;
+            run.purge_transcript(fingerprint, None);
+        }
+        Ok(())
+    }
+
     fn consume_allowance(&mut self, debit: &AllowanceDebit, require_new: bool) -> Result<u64> {
         debit.validate()?;
         let key = serde_json::to_string(&(&debit.allowance, &debit.scope, &debit.period))
@@ -135,6 +166,7 @@ impl MemoryStore {
         }
         let mut staged = state.clone();
         let result = f(&mut staged)?;
+        staged.purge_unsuccessful_transcripts(&state)?;
         *state = staged;
         Ok(result)
     }
@@ -375,8 +407,8 @@ fn start(
     {
         return Err(Error::Invalid("phased children require admit_child".into()));
     }
-    let original_digest = (spec.transcript == TranscriptPolicy::PurgeOnSuccess)
-        .then(|| digest(&serde_json::json!(spec)));
+    let original_digest =
+        (spec.transcript.purges_success()).then(|| digest(&serde_json::json!(spec)));
     if spec.scheduling.weight == 0
         || matches!(
             spec.budget,
@@ -480,21 +512,26 @@ fn start(
     );
     Ok(h)
 }
-fn check_phase_children(s: &Ledger, run: &RunRecord) -> Result<()> {
-    if run.phase.is_some() {
-        let mut parents = vec![&run.handle];
-        while let Some(parent) = parents.pop() {
-            for child in s
-                .runs
-                .values()
-                .filter(|r| r.spec.parent.as_ref() == Some(parent))
-            {
-                if !child.child_ready() {
-                    return Err(Error::Pending("external reconciliation".into()));
-                }
-                parents.push(&child.handle);
+fn descendants_pending(s: &Ledger, run: &RunHandle) -> bool {
+    let mut parents = vec![run];
+    while let Some(parent) = parents.pop() {
+        for child in s
+            .runs
+            .values()
+            .filter(|r| r.spec.parent.as_ref() == Some(parent))
+        {
+            if !child.child_ready() {
+                return true;
             }
+            parents.push(&child.handle);
         }
+    }
+    false
+}
+
+fn check_phase_children(s: &Ledger, run: &RunRecord) -> Result<()> {
+    if run.phase.is_some() && descendants_pending(s, &run.handle) {
+        return Err(Error::Pending("external reconciliation".into()));
     }
     Ok(())
 }
@@ -719,12 +756,16 @@ impl RunStore for MemoryStore {
         input: PhaseInput,
         now: u64,
     ) -> Result<RunRecord> {
-        self.tx(|s| {
+        let run = self.tx(|s| {
             fence(s, c, now, false)?;
             let run = get_mut(s, &c.run)?;
             run.open_phase(expected, input, now)?;
             Ok(run.clone())
-        })
+        })?;
+        if run.unsuccessful_purge_candidate() {
+            return self.get(&c.run).await;
+        }
+        Ok(run)
     }
 
     fn supports_transcript_purge(&self) -> bool {
@@ -833,6 +874,9 @@ impl RunStore for MemoryStore {
             if cp.schema != 1 {
                 return Err(Error::Unsupported("checkpoint schema".into()));
             }
+            if cp.payload.get("transcript_purge").is_some() {
+                return Err(Error::Invalid("reserved checkpoint field".into()));
+            }
             if r.revision != expected {
                 return Err(Error::Conflict);
             }
@@ -874,8 +918,13 @@ impl RunStore for MemoryStore {
                     r.state = RunState::Terminal(t.clone());
                     r.revision += 1;
                 }
-                settle_run_before_body(s, &h, now)?;
-                let outstanding = s.operations.values().any(|op| op.run == h && !op.settled);
+                if t != Terminal::StorageByteLimit {
+                    settle_run_before_body(s, &h, now)?;
+                }
+                let outstanding = s
+                    .operations
+                    .values()
+                    .any(|op| op.run == h && !op.settled && !op.before_body());
                 let r = get_mut(s, &h)?;
                 if outstanding {
                     r.stop = Progress::Pending;
@@ -924,7 +973,7 @@ impl RunStore for MemoryStore {
                 }
                 session.1 += 1;
             }
-            let request_digest = if r.spec.transcript == TranscriptPolicy::PurgeOnSuccess {
+            let request_digest = if r.spec.transcript.purges_success() {
                 for op in s.operations.values_mut().filter(|o| o.run == c.run) {
                     op.clear_transcript();
                 }

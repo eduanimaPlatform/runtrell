@@ -287,7 +287,7 @@ pub fn check_completion_operations(
             });
         let unresolved = (!op.settled && !superseded_model_retry)
             || matches!(op.state, OperationState::Unknown | OperationState::Accepted);
-        if (run.spec.transcript == TranscriptPolicy::PurgeOnSuccess && !op.transcript_purge_ready())
+        if (run.spec.transcript.purges_success() && !op.transcript_purge_ready())
             || (unresolved && !recovered_model_outcome)
         {
             return Err(Error::UsageUnknown);

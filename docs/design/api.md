@@ -903,7 +903,7 @@ pub trait RunStore: Send + Sync {
     ) -> impl std::future::Future<Output = Result<RunRecord>> + Send {
         async { Err(Error::Unsupported("intermediate finalization".into())) }
     }
-    /// True when successful finalization atomically clears the run's transcript
+    /// True when the store atomically applies the requested transcript policy
     /// and preserves account, attempt and completion metadata.
     fn supports_transcript_purge(&self) -> bool {
         false

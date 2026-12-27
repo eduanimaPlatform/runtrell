@@ -73,7 +73,7 @@ provider envelopes are omitted from the summary model request. The latest
 paired tool exchange remains available in the normal model request. The
 original history and results remain recoverable until the transcript is purged.
 
-## Purge on successful finalization
+## Purge on terminal transitions
 
 Set `RunSpec.transcript = TranscriptPolicy::PurgeOnSuccess` to remove the run's
 persisted input, messages, media references, tool arguments/results, final
@@ -87,15 +87,26 @@ available. A custom ControlStore advertises support through
 `RunStore::supports_transcript_purge`. Retained identifiers contain host
 metadata only.
 
-The store admits purge after all attempts have settled and no execution needs
-its recovery data. Unknown, failed, and cancelled runs follow their regular
-recovery and retention lifecycle. A read after successful purge exposes
-`RunRecord::transcript_purged()` and metadata; the host reads its adopted output
-from its own store. Child admission stores the original request fingerprint,
-so the parent ledger has no extra copy of the child's input.
+`TranscriptPolicy::PurgeOnTerminal` includes successful finalization and also
+purges on unsuccessful terminal transitions, including failure, cancellation,
+and deadline expiry. On an unsuccessful transition, the terminal state and its
+reason, settlement progress, and accounting are committed with the purge.
+`Retain` is the default.
 
-Workspace files, staged document or artifact outputs, host exports and provider
-retention have separate ownership. Hosts can use the [Run erasure](erasure.md)
+An unsuccessful transition retains the transcript if a phase handoff remains
+pending, any attempt still requires settlement or external lookup, a descendant
+has yet to finish or reconcile, or an execution has yet to be reclaimed.
+Descendant readiness is checked before any cascade in the same transaction.
+In these cases the transition still commits, and the host can use Run erasure
+later when recovery is complete. A storage byte limit also retains the last
+committed bodies so the limit can be diagnosed without another body write.
+
+`RunRecord::transcript_purged()` exposes the purge marker. After successful
+purge the host reads its adopted output from its own store. Child admission
+retains the identity and fingerprint needed for idempotence.
+
+Workspace files, external context stores, staged document or artifact outputs,
+host exports and provider retention have separate ownership. Hosts can use the [Run erasure](erasure.md)
 workflow to delete run-owned Workspace and artifacts. Physical media, WAL,
 backups and provider archives follow the host's storage retention policy.
 

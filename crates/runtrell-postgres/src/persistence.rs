@@ -218,12 +218,13 @@ impl PgStore {
         f: impl FnOnce(&mut Ledger) -> Result<(R, Option<models::AllowanceCharge>)>,
     ) -> Result<R> {
         let mut state = Box::pin(self.load(conn, scope, true)).await?;
-        let before = state.clone();
+        let mut before = state.clone();
         let (value, allowance) = f(&mut state)?;
         if let Some(charge) = allowance {
             let included = self.consume_allowance_in(conn, &charge.debit, true).await?;
             charge.check_included(included)?;
         }
+        Box::pin(self.prepare_unsuccessful_purge(conn, &mut before, &mut state)).await?;
         Box::pin(self.save(conn, &before, &state)).await?;
         match scope {
             Scope::Begin(run, _) => self.clear_capacity_wait(conn, run).await?,
@@ -875,22 +876,102 @@ impl PgStore {
             .bind(value).execute(conn).await.map_err(|e| storage("PgStore::put", e))?;
         Ok(())
     }
+    async fn prepare_unsuccessful_purge(
+        &self,
+        conn: &mut PgConnection,
+        before: &mut Ledger,
+        state: &mut Ledger,
+    ) -> Result<()> {
+        for (key, run) in &mut state.runs {
+            if !run.unsuccessful_purge_candidate()
+                || before
+                    .runs
+                    .get(key)
+                    .is_some_and(|old| matches!(old.state, RunState::Terminal(_)))
+                || self.phase_children_pending(conn, &run.handle).await?
+                || self.has_unreclaimed_executions(conn, &run.handle).await?
+            {
+                continue;
+            }
+            // Close and cancellation scopes load outstanding attempts only.
+            // The Run lock serializes new observations until the purge commits.
+            for value in self
+                .rows(
+                    conn,
+                    "attempts",
+                    "tenant=$1 AND run_id=$2",
+                    &[&run.handle.tenant, &run.handle.id],
+                    false,
+                )
+                .await?
+            {
+                let attempt = decode_operation(value)?;
+                before
+                    .operations
+                    .entry(attempt.id.clone())
+                    .or_insert_with(|| attempt.clone());
+                state
+                    .operations
+                    .entry(attempt.id.clone())
+                    .or_insert(attempt);
+            }
+            if state
+                .operations
+                .values()
+                .any(|op| op.run == run.handle && !op.transcript_purge_ready())
+            {
+                continue;
+            }
+            for attempt in state
+                .operations
+                .values_mut()
+                .filter(|op| op.run == run.handle)
+            {
+                attempt.clear_transcript();
+            }
+            let request = state.requests.get_mut(key).ok_or(Error::Storage)?;
+            let fingerprint = run
+                .phase_request_digest()
+                .map_or_else(|| digest(&json!(request)), str::to_owned);
+            request.clear_transcript();
+            run.purge_transcript(fingerprint, None);
+        }
+        Ok(())
+    }
+
     async fn save(&self, conn: &mut PgConnection, before: &Ledger, s: &Ledger) -> Result<()> {
         if !s.owner_receipts.is_empty() {
             Box::pin(self.save_owner(conn, before, s)).await?;
         }
         for (k, r) in &s.runs {
             if before.runs.get(k) != Some(r) {
-                let mut value = json!(r);
-                value["request_spec"] = json!(s.requests.get(k).ok_or(Error::Storage)?);
-                value["service_root"] = json!(s.service_roots.contains(k));
-                self.put(conn,"runs","handle,spec,request_spec,service_root,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,settlement_retry,delivery,output,receipt,completion,phase","tenant,id",value).await?;
-                if matches!(r.state, RunState::Terminal(_))
+                let newly_terminal = matches!(r.state, RunState::Terminal(_))
                     && !before
                         .runs
                         .get(k)
-                        .is_some_and(|run| matches!(run.state, RunState::Terminal(_)))
-                {
+                        .is_some_and(|run| matches!(run.state, RunState::Terminal(_)));
+                if newly_terminal && r.state == RunState::Terminal(Terminal::StorageByteLimit) {
+                    // Do not target body columns, including in UPDATE OF triggers.
+                    sqlx::query(&format!(
+                        "UPDATE {}.runs SET state=$3, revision=$4::text::numeric, stop=$5, cleanup=$6 WHERE tenant=$1 AND id=$2",
+                        self.schema
+                    ))
+                    .bind(&r.handle.tenant)
+                    .bind(&r.handle.id)
+                    .bind(json!(r.state))
+                    .bind(r.revision.to_string())
+                    .bind(json!(r.stop))
+                    .bind(json!(r.cleanup))
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| storage("terminal storage byte limit", e))?;
+                } else {
+                    let mut value = json!(r);
+                    value["request_spec"] = json!(s.requests.get(k).ok_or(Error::Storage)?);
+                    value["service_root"] = json!(s.service_roots.contains(k));
+                    self.put(conn,"runs","handle,spec,request_spec,service_root,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,settlement_retry,delivery,output,receipt,completion,phase","tenant,id",value).await?;
+                }
+                if newly_terminal {
                     self.clear_capacity_wait(conn, &r.handle).await?;
                 }
                 if r.transcript_purged()

@@ -45,7 +45,7 @@ async fn reopened_store_tracks_independent_class_capacity_expiry_and_deletion() 
     let store = DataStore::local(&root, policy.clone()).unwrap();
     assert!(matches!(
         store.write(&owner, "large", None, b"12345").await,
-        Err(Error::Invalid(_))
+        Err(Error::StorageByteLimit)
     ));
     store.write(&owner, "input", None, b"1234").await.unwrap();
 
@@ -69,7 +69,7 @@ async fn reopened_store_tracks_independent_class_capacity_expiry_and_deletion() 
                 }
             )
             .await,
-        Err(Error::Invalid(_))
+        Err(Error::StorageByteLimit)
     ));
     let mut artifacts = Vec::new();
     for (index, class) in classes.into_iter().enumerate() {
@@ -81,7 +81,7 @@ async fn reopened_store_tracks_independent_class_capacity_expiry_and_deletion() 
         let staged = store.stage(&owner, b"x", class, 100).unwrap();
         assert!(matches!(
             store.save(&owner, staged, 100).await,
-            Err(Error::Invalid(_))
+            Err(Error::StorageByteLimit)
         ));
         artifacts.push((saved, bytes));
     }

@@ -347,6 +347,7 @@ impl<
                         .collect::<Vec<_>>()
                 );
             }
+            Err(Error::StorageByteLimit) => return Err(Error::StorageByteLimit),
             Err(error) => {
                 output["saved"] = json!(false);
                 output["save_error"] = json!(error.to_string());
@@ -441,6 +442,7 @@ impl<
         self.check(c).await?;
         let request = match self.request(input).await {
             Ok(request) => request,
+            Err(Error::StorageByteLimit) => return Err(Error::StorageByteLimit),
             Err(error) => {
                 return Ok(ExternalResult::Failed {
                     repair_hint: None,

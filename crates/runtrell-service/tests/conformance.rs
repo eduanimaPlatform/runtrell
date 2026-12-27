@@ -1428,3 +1428,55 @@ async fn business_key_is_independent_of_service_receipts_and_embedded_admission(
 
 #[path = "conformance/acceptance_boundary.rs"]
 mod acceptance_boundary;
+
+#[tokio::test]
+async fn storage_byte_limit_is_visible_as_terminal_failure() {
+    let pool = runtrell_postgres::pool_options()
+        .connect(
+            &std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("disposable PostgreSQL required"),
+        )
+        .await
+        .unwrap();
+    let schema = "execution_service_storage_byte_limit";
+    let store = Store::initialize(pool.clone(), schema, Capacity::default())
+        .await
+        .unwrap();
+    let runtime = PgStore::connect(pool, schema, Capacity::default())
+        .await
+        .unwrap();
+    let account = runtime
+        .create_account("tenant", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let app = Service::new(store, FixturePolicy { account }).http();
+    let response = http_submit(&app, &submission("byte-limit", "first")).await;
+    let reference: RunRef = json(response).await;
+    let handle = RunHandle {
+        tenant: "tenant".into(),
+        id: reference.run_id,
+    };
+    let claim = runtime.claim(&handle, "worker", 0, 100).await.unwrap();
+    runtime
+        .terminate(&claim, runtrell::Terminal::StorageByteLimit, 1)
+        .await
+        .unwrap();
+    let response = http_request(
+        &app,
+        Method::GET,
+        &format!("/v1/runs/{}", handle.id),
+        "primary",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status: RunStatus = json(response).await;
+    assert_eq!(status.phase, Phase::Failed as i32);
+    assert_eq!(status.reason, "storage_byte_limit");
+    assert!(
+        Failure::from(runtrell::Error::StorageByteLimit)
+            .detail()
+            .retry_after
+            .is_none()
+    );
+}

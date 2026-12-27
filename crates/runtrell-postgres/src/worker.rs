@@ -191,6 +191,16 @@ async fn advance(
         outcome = handler.advance(claim.clone(), resources, stop) => Ok(outcome),
     };
     let yielded = match yielded {
+        Ok(Err(Error::StorageByteLimit)) => {
+            let now = clock.now();
+            control
+                .terminate(&claim, Terminal::StorageByteLimit, now)
+                .await?;
+            WorkerYield {
+                reason: "storage byte limit".into(),
+                ready_at: now,
+            }
+        }
         Ok(outcome) => outcome?,
         Err(outcome) => return outcome,
     };

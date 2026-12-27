@@ -48,6 +48,9 @@ pub enum Error {
     WorkerStopping,
     #[error("request exceeds its byte limit")]
     RequestByteLimit,
+    /// The persistence backend rejected a body write because its byte limit was reached.
+    #[error("storage byte limit exceeded")]
+    StorageByteLimit,
     #[error("not found")]
     NotFound,
     #[error("invalid input: {0}")]
@@ -68,7 +71,8 @@ impl Error {
     /// or the Run, so that the attempt is only released by its worker.
     ///
     /// Final are refusals, invalid input, cancellation, a terminal Run, and the
-    /// deadline, retry, budget and recovery proof limits.
+    /// deadline, retry, budget and recovery proof limits. A storage byte limit
+    /// interrupts dispatch so the driver can end the Run with a body-free write.
     #[must_use]
     pub fn interrupts_dispatch(&self) -> bool {
         match self {
@@ -94,6 +98,7 @@ impl Error {
             | Self::WorkerStopping
             | Self::NotFound
             | Self::Storage
+            | Self::StorageByteLimit
             | Self::TransientStorage => true,
         }
     }
@@ -719,6 +724,8 @@ pub enum TranscriptPolicy {
     #[default]
     Retain,
     PurgeOnSuccess,
+    /// Also purge unsuccessful terminal Runs whose transcript is no longer needed.
+    PurgeOnTerminal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -767,6 +774,7 @@ pub enum Trigger {
 pub enum Terminal {
     Succeeded,
     Failed(String),
+    StorageByteLimit,
     Cancelled(String),
     DeadlineReached,
     BudgetReached(String),
@@ -3045,7 +3053,7 @@ pub trait RunStore: Send + Sync {
     ) -> impl std::future::Future<Output = Result<RunRecord>> + Send {
         async { Err(Error::Unsupported("intermediate finalization".into())) }
     }
-    /// True when successful finalization atomically clears the run's transcript
+    /// True when the store atomically applies the requested transcript policy
     /// and preserves account, attempt and completion metadata.
     fn supports_transcript_purge(&self) -> bool {
         false
