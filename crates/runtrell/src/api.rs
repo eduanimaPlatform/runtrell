@@ -1218,6 +1218,8 @@ pub enum OperationState {
     Accepted,
     Applied,
     Failed,
+    /// The response body could not be stored, but its usage was settled.
+    StorageByteLimit,
     Unknown,
 }
 /// Sanitized provider failure evidence. Values originate only from a bounded allowlist;
@@ -1672,15 +1674,20 @@ impl Operation {
 
     /// Settlement evidence when the response body could not be committed.
     #[doc(hidden)]
-    pub fn storage_limit_result(&self) -> Option<ExternalResult> {
-        Some(ExternalResult::Failed {
+    pub fn storage_limit_result(&self) -> Result<Option<ExternalResult>> {
+        let Some(usage) = self.usage_receipt.as_deref().filter(|_| !self.settled) else {
+            return Ok(None);
+        };
+        let result = ExternalResult::Failed {
             physical_evidence: None,
             code: "STORAGE_BYTE_LIMIT".into(),
-            usage: self.usage_receipt.as_deref()?.clone(),
+            usage: usage.clone(),
             retry_after: None,
             repair_hint: None,
             provider_diagnostic: None,
-        })
+        };
+        result.validate_adapter_claims()?;
+        Ok(Some(result))
     }
 
     /// Reject boundary evidence for a different attempt or an unreleased send.
@@ -2049,6 +2056,7 @@ impl Operation {
         self.close_unsent_approval(now);
         self.unknown_usage = false;
         self.unsettled_result = None;
+        self.usage_observations.clear();
         self.state = OperationState::Failed;
         self.result = Some(result.clone());
         self.result_metadata_only = true;
@@ -3441,6 +3449,15 @@ pub trait OperationStore: Send + Sync {
         &self,
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<OwnerReceipt>>> + Send;
+    /// Settle a body rejected by the storage limit from its fenced usage receipt.
+    /// Store the terminal cause with the settlement metadata. An already settled
+    /// operation or an attempt without a usage receipt needs no write.
+    fn settle_storage_limit(
+        &self,
+        claim: &Claim,
+        id: &str,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Atomic result and settlement. Existing operations remain writable after cancellation.
     /// A weaker result may be ignored if stronger evidence has already been saved.
     /// A certified allowance debit commits with a new settlement. A resource

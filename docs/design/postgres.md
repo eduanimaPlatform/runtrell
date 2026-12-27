@@ -34,9 +34,11 @@ storage and host callbacks. SQLSTATE `55P03` remains a transient lock failure.
 The rejected transaction rolls back. For an admitted Run, the driver records
 `Terminal::StorageByteLimit` in a separate fenced transition that only updates
 terminal metadata and leaves the previous checkpoint and attempt bodies intact.
-Unsent attempts release reservations and permits in that transition. Existing
-Run and attempt rows update only changed columns, so lease and cleanup changes
-leave unchanged body columns alone.
+Unsent attempts release reservations and permits in that transition, including
+attempts proved unsent after a recorded send. Existing Run and attempt rows
+update only changed columns. A control-only attempt result takes precedence over
+the result body and leaves the stored body columns untouched. Explicit transcript
+purge and Run erasure remove superseded bodies.
 
 Apply byte accounting to body growth. Permit reductions and deletion as well
 as queue cleanup, ownership changes, and control metadata even when the limit
@@ -46,7 +48,8 @@ retained bodies until they are removed. A rejected admission has no Run to end.
 
 Rerun `Store::initialize` on schema 13 before starting workers with this release.
 It installs the control columns and moves existing transcript purge markers from
-checkpoints into their Run rows.
+checkpoints into their Run rows. `PgStore::connect` checks the required columns
+and rejects a schema missing any of them.
 
 ## Service capacity waits
 

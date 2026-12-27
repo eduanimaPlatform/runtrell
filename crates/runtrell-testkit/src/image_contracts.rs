@@ -42,6 +42,7 @@ pub fn png() -> Vec<u8> {
 #[derive(Clone)]
 pub struct FakeImages {
     pub sends: Arc<AtomicU64>,
+    pub on_response: Option<Arc<dyn Fn() + Send + Sync>>,
     pub data: String,
     pub mime: String,
     pub usage: Usage,
@@ -51,6 +52,7 @@ impl Default for FakeImages {
     fn default() -> Self {
         Self {
             sends: Arc::default(),
+            on_response: None,
             data: STANDARD.encode(png()),
             mime: "image/png".into(),
             usage: Usage::measured(3, 5, 8),
@@ -84,6 +86,9 @@ impl ImagePort for FakeImages {
             assert_eq!(STANDARD.decode(image.data_base64()).unwrap(), png());
         }
         self.sends.fetch_add(1, Ordering::SeqCst);
+        if let Some(on_response) = &self.on_response {
+            on_response();
+        }
         Ok(ImageResponse::Received {
             images: vec![EncodedImage {
                 mime_type: self.mime.clone(),

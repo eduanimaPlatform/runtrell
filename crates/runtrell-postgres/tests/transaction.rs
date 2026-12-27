@@ -673,7 +673,14 @@ async fn unsuccessful_terminal_transcript_contract() {
 
 #[tokio::test]
 async fn storage_byte_limit_rolls_back_the_body_and_ends_the_run() {
-    for path in ["admission", "checkpoint", "result", "output", "unsent"] {
+    for path in [
+        "admission",
+        "checkpoint",
+        "result",
+        "output",
+        "unsent",
+        "proven-unsent",
+    ] {
         let (pool, schema, store) = open().await;
         sqlx::raw_sql(&format!(
             "CREATE FUNCTION {schema}.reject_body() RETURNS trigger LANGUAGE plpgsql AS
@@ -695,11 +702,9 @@ async fn storage_byte_limit_rolls_back_the_body_and_ends_the_run() {
                  WHEN (OLD.checkpoint IS NOT NULL AND NEW.checkpoint IS DISTINCT FROM OLD.checkpoint)
                  EXECUTE FUNCTION {schema}.reject_body()"
             ),
-            "unsent" => format!(
+            "unsent" | "proven-unsent" => format!(
                 "CREATE TRIGGER reject_body BEFORE UPDATE OF checkpoint ON {schema}.runs FOR EACH ROW
-                 WHEN (NEW.checkpoint IS NOT NULL) EXECUTE FUNCTION {schema}.reject_body();
-                 CREATE TRIGGER reject_attempt_result BEFORE UPDATE OF result ON {schema}.attempts
-                 FOR EACH ROW EXECUTE FUNCTION {schema}.reject_body()"
+                 WHEN (NEW.checkpoint IS NOT NULL) EXECUTE FUNCTION {schema}.reject_body()"
             ),
             "output" => format!(
                 "CREATE TRIGGER reject_body BEFORE UPDATE OF output ON {schema}.runs FOR EACH ROW
@@ -719,28 +724,58 @@ async fn storage_byte_limit_rolls_back_the_body_and_ends_the_run() {
             .create_account("t", Amount::new(1000, 1000), None)
             .await
             .unwrap();
-        let mut spec = RunSpec::new("t", "quota", account, "run body");
+        let mut spec = RunSpec::new("t", "quota", account.clone(), "run body");
         if path != "output" {
             spec.transcript = TranscriptPolicy::PurgeOnTerminal;
         }
         let run = store.start(spec).await.unwrap();
         let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
         let clock = runtrell_testkit::TestClock::default();
-        if path == "unsent" {
-            store
-                .begin(
-                    &claim,
-                    DispatchRequest::new(
-                        "unsent",
-                        OperationKind::Tool,
-                        "tool",
-                        json!("saved attempt input"),
-                        Amount::new(10, 0),
-                    ),
-                    1,
-                )
-                .await
-                .unwrap();
+        let unsent = matches!(path, "unsent" | "proven-unsent");
+        if unsent {
+            let mut request = DispatchRequest::new(
+                "unsent",
+                OperationKind::Tool,
+                "tool",
+                json!("saved attempt input"),
+                Amount::new(10, 0),
+            );
+            request.scope = Some("scope".into());
+            request.recovery_until = Some(90);
+            let op = store.begin(&claim, request, 0).await.unwrap();
+            if path == "proven-unsent" {
+                store.mark_sent(&claim, &op.id, 0).await.unwrap();
+                store
+                    .record(
+                        &claim,
+                        &op.id,
+                        ExternalResult::operation_unknown(
+                            op.id.clone(),
+                            op.request.attempt,
+                            OperationBoundary::DispatchInterrupted,
+                        ),
+                        0,
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .proven_unsent(&claim, &op.id, "scope", 0)
+                    .await
+                    .unwrap();
+                assert!(
+                    store.list_operations(&run).await.unwrap()[0]
+                        .result
+                        .is_some()
+                );
+            }
+            sqlx::raw_sql(&format!(
+                "CREATE TRIGGER reject_attempt_result
+                 BEFORE UPDATE OF result,unsettled_result,usage_observations ON {schema}.attempts
+                 FOR EACH ROW EXECUTE FUNCTION {schema}.reject_body()"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
         }
         let model =
             runtrell_testkit::FakeModel::scripted(vec![runtrell_testkit::FakeModel::decision(
@@ -758,7 +793,7 @@ async fn storage_byte_limit_rolls_back_the_body_and_ends_the_run() {
         let record = runtime.drive(&claim).await.unwrap();
         assert_eq!(record.state, RunState::Terminal(Terminal::StorageByteLimit));
         assert!(!record.transcript_purged());
-        assert_eq!(record.checkpoint.is_some(), path != "unsent");
+        assert_eq!(record.checkpoint.is_some(), !unsent);
         let attempts = store.list_operations(&run).await.unwrap();
         assert!(attempts.len() <= 1);
         if path == "admission" {
@@ -776,13 +811,45 @@ async fn storage_byte_limit_rolls_back_the_body_and_ends_the_run() {
             assert_eq!(record.settlement, Progress::Confirmed);
             assert!(attempts.iter().all(|op| op.settled));
         }
-        if path == "unsent" {
+        if unsent {
             assert!(model.requests.lock().unwrap().is_empty());
             assert_eq!(attempts.len(), 1);
             assert!(attempts[0].settled);
             assert!(attempts[0].result_metadata_only);
+            assert_eq!(
+                store.account(&account).await.unwrap().reserved,
+                Amount::default()
+            );
         }
         assert_eq!(store.check(&claim, 1, true).await, Err(Error::Closed));
+        if path == "proven-unsent" {
+            use runtrell::data::{DataStore, StoragePolicy};
+            let query = format!(
+                "SELECT result IS NOT NULL FROM {schema}.attempts WHERE tenant=$1 AND run_id=$2"
+            );
+            let has_body = || {
+                sqlx::query_scalar::<_, bool>(&query)
+                    .bind(&run.tenant)
+                    .bind(&run.id)
+                    .fetch_one(&pool)
+            };
+            assert!(has_body().await.unwrap());
+            sqlx::query(&format!(
+                "DROP TRIGGER reject_attempt_result ON {schema}.attempts"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            store
+                .erase_run(
+                    &run,
+                    &DataStore::memory(StoragePolicy::default()),
+                    claim.lease_until,
+                )
+                .await
+                .unwrap();
+            assert!(!has_body().await.unwrap());
+        }
     }
 }
 
@@ -997,20 +1064,8 @@ async fn full_body_store_allows_cancellation_handoff_takeover_and_erasure() {
                     .observe_usage_receipt(&replacement, &sent.id, usage, 11)
                     .await
                     .unwrap();
-                let saved = store
-                    .list_operations(&run)
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .find(|op| op.id == sent.id)
-                    .unwrap();
                 store
-                    .record(
-                        &replacement,
-                        &sent.id,
-                        saved.storage_limit_result().unwrap(),
-                        11,
-                    )
+                    .settle_storage_limit(&replacement, &sent.id, 11)
                     .await
                     .unwrap();
                 store
@@ -1095,4 +1150,56 @@ async fn initialization_moves_existing_purge_markers_out_of_checkpoints() {
         assert!(record.checkpoint.is_none());
         assert_eq!(store.find_request(&spec).await.unwrap(), Some(run.clone()));
     }
+}
+
+#[tokio::test]
+async fn image_response_after_lease_expiry() {
+    let (_, _, store) = open().await;
+    runtrell_testkit::settlement_contracts::image_response_after_lease_expiry(std::sync::Arc::new(
+        store,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn image_storage_limit_terminal_retry() {
+    let (pool, schema, store) = open().await;
+    sqlx::raw_sql(&format!(
+        "CREATE SEQUENCE {schema}.terminal_writes;
+         CREATE FUNCTION {schema}.fail_first_terminal_write() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN
+             IF nextval('{schema}.terminal_writes') = 1 THEN
+                 RAISE EXCEPTION 'terminal write interrupted' USING ERRCODE='55P03';
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER fail_first_terminal_write BEFORE UPDATE OF state ON {schema}.runs
+         FOR EACH ROW WHEN (NEW.state->>'Terminal' = 'StorageByteLimit')
+         EXECUTE FUNCTION {schema}.fail_first_terminal_write();"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = std::sync::Arc::new(store);
+    runtrell_testkit::settlement_contracts::image_storage_limit_terminal_retry_with(
+        store.clone(),
+        store,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn image_storage_fault_matrix() {
+    let (_, _, store) = open().await;
+    runtrell_testkit::settlement_contracts::image_storage_fault_matrix(std::sync::Arc::new(store))
+        .await;
+}
+
+#[tokio::test]
+async fn storage_limit_preserves_adapter_usage_validation() {
+    let (_, _, store) = open().await;
+    runtrell_testkit::settlement_contracts::storage_limit_preserves_adapter_usage_validation(
+        &store,
+    )
+    .await;
 }

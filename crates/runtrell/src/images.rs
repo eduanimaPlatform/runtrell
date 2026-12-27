@@ -1525,14 +1525,21 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore + OperationStore
         {
             Ok(s) => s,
             Err(Error::NotFound) => {
-                let receipt = self
+                let has_usage = self
                     .runs
                     .list_operations(&c.claim.run)
                     .await?
                     .into_iter()
-                    .find(|op| op.id == c.operation && op.request.attempt == c.attempt)
-                    .and_then(|op| op.storage_limit_result());
-                return Ok(receipt.map_or(Lookup::Unknown, Lookup::Found));
+                    .any(|op| {
+                        op.id == c.operation
+                            && op.request.attempt == c.attempt
+                            && op.usage_receipt.is_some()
+                    });
+                return if has_usage {
+                    Err(Error::StorageByteLimit)
+                } else {
+                    Ok(Lookup::Unknown)
+                };
             }
             Err(e) => return Err(e),
         };
@@ -1660,12 +1667,30 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore + OperationStore
             && provider_diagnostic.as_ref().is_some_and(|diagnostic| {
                 diagnostic.send_certainty == ProviderSendCertainty::DefinitelyNotSent
             });
-        if !not_sent {
-            // Usage survives independently of both the image and the result receipt.
+        let observe_usage = |usage| {
             self.runs
-                .observe_usage_receipt(&c.claim, &c.operation, usage.clone(), self.clock.now())
-                .await?;
-        }
+                .observe_usage_receipt(&c.claim, &c.operation, usage, self.clock.now())
+        };
+        let retry_usage = if not_sent {
+            None
+        } else {
+            // The complete receipt can still carry usage if this fenced write fails.
+            match observe_usage(usage.clone()).await {
+                Ok(()) | Err(Error::OwnershipLost) => None,
+                Err(Error::TransientStorage) => Some(usage.clone()),
+                Err(error) => return Err(error),
+            }
+        };
+        let storage_limit = || async {
+            // If the body cannot carry the receipt, try to save its accounting evidence.
+            if let Some(usage) = &retry_usage {
+                match observe_usage(usage.clone()).await {
+                    Ok(()) | Err(Error::OwnershipLost) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(Error::StorageByteLimit)
+        };
         let binding = self.binding(c, &input);
         let repair_hint = failure.as_ref().and(repair_hint);
         let mut failure = failure;
@@ -1717,7 +1742,7 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore + OperationStore
                 .await;
                 match saved {
                     Ok(reference) => references.push(ImageReference::Artifact(reference)),
-                    Err(Error::StorageByteLimit) => return Err(Error::StorageByteLimit),
+                    Err(Error::StorageByteLimit) => return storage_limit().await,
                     Err(_) => {
                         failure = Some("IMAGE_SAVE_FAILED".into());
                         break;
@@ -1769,7 +1794,7 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore + OperationStore
             )
             .await;
         if matches!(stored, Err(Error::StorageByteLimit)) {
-            return Err(Error::StorageByteLimit);
+            return storage_limit().await;
         }
         if stored.is_err() {
             let usage = match result {

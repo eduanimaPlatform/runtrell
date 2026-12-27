@@ -438,6 +438,283 @@ pub async fn image_storage_limit<S: ControlStore + 'static>(store: Arc<S>) {
     }
 }
 
+/// A successor can recover an image and its usage even if the response outlives the lease.
+pub async fn image_response_after_lease_expiry<S: ControlStore + 'static>(store: Arc<S>) {
+    let mut f = fixture(store.clone(), "late-image-response").await;
+    f.provider.usage = Usage::measured(3, 5, 8);
+    let clock = f.clock.clone();
+    f.provider.on_response = Some(Arc::new(move || clock.set(10)));
+    let first = store.claim(&f.handle, "first", 0, 10).await.unwrap();
+    let runtime = f.runtime(store.clone());
+    assert_eq!(runtime.drive(&first).await, Err(Error::OwnershipLost));
+    let held = store.account(&f.account).await.unwrap();
+    assert_eq!(held.reserved, Amount::new(1_000, 50_000));
+    let successor = store.claim(&f.handle, "second", 10, 100).await.unwrap();
+    let runtime = f.runtime(store.clone());
+    runtime.reconcile(&successor).await.unwrap();
+    let op = f.op(&*store).await;
+    let Some(ExternalResult::Applied { output, usage, .. }) = op.result else {
+        panic!("the successor must recover the image receipt");
+    };
+    assert!(op.settled);
+    assert_eq!(usage, f.provider.usage);
+    let references: Vec<ImageReference> =
+        serde_json::from_value(output["image_inputs"].clone()).unwrap();
+    let [reference] = references.as_slice() else {
+        panic!("the receipt must reference one image");
+    };
+    let run = store.get(&f.handle).await.unwrap();
+    let expected = crate::image_contracts::png();
+    let body = runtime.tools[0]
+        .resolver
+        .read_reference(&run, reference, "image.retrieve", expected.len())
+        .await
+        .unwrap();
+    assert_eq!(&*body, &expected);
+    let account = store.account(&f.account).await.unwrap();
+    assert_eq!(
+        account.used,
+        held.used.checked_add(Amount::new(8, 8)).unwrap()
+    );
+    assert_eq!(account.reserved, Amount::default());
+    assert_eq!(account.unknown, 0);
+    runtime.reconcile(&successor).await.unwrap();
+    assert_eq!(store.account(&f.account).await.unwrap(), account);
+    assert_eq!(f.provider.sends.load(Ordering::SeqCst), 1);
+}
+
+/// The cause of termination survives a failed terminal write and worker replacement.
+pub async fn image_storage_limit_terminal_retry<S: ControlStore + 'static>(store: Arc<S>) {
+    let faulty = Arc::new(crate::faulty::Faulty::new(store.clone()));
+    *faulty.fault.lock().unwrap() = Some(("terminate", 0));
+    image_storage_limit_terminal_retry_with(store, faulty).await;
+}
+
+/// Run the first worker against a store that fails its next terminal write.
+pub async fn image_storage_limit_terminal_retry_with<
+    S: ControlStore + 'static,
+    T: ControlStore + 'static,
+>(
+    store: Arc<S>,
+    first_store: Arc<T>,
+) {
+    let mut f = fixture(store.clone(), "image-terminal-retry").await;
+    f.provider.usage = Usage::measured(3, 5, 8);
+    let mut policy = StoragePolicy::default();
+    policy
+        .classes
+        .get_mut(&DataClass::Intermediate)
+        .unwrap()
+        .max_bytes = 1;
+    f.data = DataStore::memory(policy);
+    let first = store.claim(&f.handle, "first", 0, 10).await.unwrap();
+    assert_eq!(
+        f.runtime(first_store).drive(&first).await,
+        Err(Error::TransientStorage)
+    );
+    let op = f.op(&*store).await;
+    assert!(op.settled);
+    assert_eq!(op.state, OperationState::StorageByteLimit);
+    assert!(!matches!(
+        store.get(&f.handle).await.unwrap().state,
+        RunState::Terminal(_)
+    ));
+    let account = store.account(&f.account).await.unwrap();
+    assert_eq!(account.reserved, Amount::default());
+    f.clock.set(10);
+    let successor = store.claim(&f.handle, "second", 10, 100).await.unwrap();
+    let record = f.runtime(store.clone()).drive(&successor).await.unwrap();
+    assert_eq!(record.state, RunState::Terminal(Terminal::StorageByteLimit));
+    assert_eq!(store.account(&f.account).await.unwrap(), account);
+    assert_eq!(f.provider.sends.load(Ordering::SeqCst), 1);
+}
+
+/// Recover across the send, receipt, settlement and terminal boundaries.
+pub async fn image_storage_fault_matrix<S: ControlStore + 'static>(store: Arc<S>) {
+    for (stage, fault, byte_limit, expected_first_error, sends_before_takeover) in [
+        (
+            "before-send",
+            Some(("mark_pending_send", 1)),
+            None,
+            Some(Error::TransientStorage),
+            0,
+        ),
+        (
+            "after-send",
+            Some(("observe_usage_receipt", 0)),
+            None,
+            None,
+            1,
+        ),
+        (
+            "expired-response",
+            None,
+            None,
+            Some(Error::OwnershipLost),
+            1,
+        ),
+        ("image-body", None, Some(DataClass::Intermediate), None, 1),
+        (
+            "limit-after-usage-write-failure",
+            Some(("observe_usage_receipt", 0)),
+            Some(DataClass::Intermediate),
+            None,
+            1,
+        ),
+        ("result-receipt", None, Some(DataClass::Checkpoint), None, 1),
+        (
+            "settlement",
+            Some(("record", 1)),
+            None,
+            Some(Error::TransientStorage),
+            1,
+        ),
+        (
+            "limit-settlement",
+            Some(("settle_storage_limit", 0)),
+            Some(DataClass::Intermediate),
+            Some(Error::TransientStorage),
+            1,
+        ),
+        (
+            "termination",
+            Some(("terminate", 0)),
+            Some(DataClass::Intermediate),
+            Some(Error::TransientStorage),
+            1,
+        ),
+    ] {
+        let mut f = fixture(store.clone(), &format!("image-fault-{stage}")).await;
+        f.provider.usage = Usage::measured(3, 5, 8);
+        if expected_first_error == Some(Error::OwnershipLost) {
+            let clock = f.clock.clone();
+            f.provider.on_response = Some(Arc::new(move || clock.set(10)));
+        }
+        if let Some(class) = byte_limit {
+            let mut policy = StoragePolicy::default();
+            policy.classes.get_mut(&class).unwrap().max_bytes = 1;
+            f.data = DataStore::memory(policy);
+        }
+        let terminal = if byte_limit.is_some() {
+            Terminal::StorageByteLimit
+        } else {
+            Terminal::Succeeded
+        };
+        let first = store.claim(&f.handle, "first", 0, 10).await.unwrap();
+        let faulty = Arc::new(crate::faulty::Faulty::new(store.clone()));
+        *faulty.fault.lock().unwrap() = fault;
+        let result = f.runtime(faulty.clone()).drive(&first).await;
+        assert!(
+            faulty.fault.lock().unwrap().is_none(),
+            "{stage}: fault was not exercised"
+        );
+        assert_eq!(
+            f.provider.sends.load(Ordering::SeqCst),
+            sends_before_takeover,
+            "{stage}"
+        );
+        let claim = if let Some(error) = expected_first_error {
+            assert_eq!(result, Err(error), "{stage}");
+            f.clock.set(10);
+            let successor = store.claim(&f.handle, "second", 10, 100).await.unwrap();
+            assert_eq!(
+                f.runtime(store.clone())
+                    .drive(&successor)
+                    .await
+                    .unwrap()
+                    .state,
+                RunState::Terminal(terminal),
+                "{stage}"
+            );
+            successor
+        } else {
+            assert_eq!(
+                result.unwrap().state,
+                RunState::Terminal(terminal),
+                "{stage}"
+            );
+            first
+        };
+        let op = f.op(&*store).await;
+        assert!(op.settled, "{stage}");
+        assert_eq!(op.send_count, 1, "{stage}");
+        assert_eq!(
+            op.state,
+            if byte_limit.is_some() {
+                OperationState::StorageByteLimit
+            } else {
+                OperationState::Applied
+            },
+            "{stage}"
+        );
+        let Some(ExternalResult::Applied { usage, .. } | ExternalResult::Failed { usage, .. }) =
+            op.result
+        else {
+            panic!("{stage}: missing settled usage");
+        };
+        assert_eq!(usage.amount(), Ok(Amount::new(8, 8)), "{stage}");
+        let account = store.account(&f.account).await.unwrap();
+        assert_eq!(account.reserved, Amount::default(), "{stage}");
+        assert_eq!(account.unknown, 0, "{stage}");
+        f.runtime(store.clone()).reconcile(&claim).await.unwrap();
+        assert_eq!(store.account(&f.account).await.unwrap(), account, "{stage}");
+        assert_eq!(f.provider.sends.load(Ordering::SeqCst), 1, "{stage}");
+    }
+}
+
+/// A usage receipt has the same adapter validation as a full response.
+pub async fn storage_limit_preserves_adapter_usage_validation(store: &impl ControlStore) {
+    let reserve = Amount::new(10, 10);
+    let account = store.create_account("images", reserve, None).await.unwrap();
+    let run = store
+        .start(RunSpec::new(
+            "images",
+            "reserved-usage-reason",
+            account.clone(),
+            "draw",
+        ))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+    let request = DispatchRequest::new("send", OperationKind::Tool, "tool", Value::Null, reserve);
+    let op = store.begin(&claim, request, 1).await.unwrap();
+    store.mark_sent(&claim, &op.id, 1).await.unwrap();
+    store
+        .observe_usage_receipt(
+            &claim,
+            &op.id,
+            Usage::non_billable(NonBillableReason::WorkerReleased),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.settle_storage_limit(&claim, &op.id, 2).await,
+        Err(Error::Invalid("reserved non-billable reason".into()))
+    );
+    assert_eq!(store.account(&account).await.unwrap().reserved, reserve);
+    let attempt = store.list_operations(&run).await.unwrap().remove(0);
+    assert!(!attempt.settled && !attempt.released_by_worker());
+    store
+        .record(
+            &claim,
+            &op.id,
+            ExternalResult::Applied {
+                physical_evidence: None,
+                external_id: None,
+                output: Value::Null,
+                usage: Usage::measured(1, 1, 1),
+            },
+            3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.account(&account).await.unwrap().reserved,
+        Amount::default()
+    );
+}
+
 const DAY: u64 = 86_400_000;
 
 /// The Run stops at the operator-action wait with the reservation held, nothing

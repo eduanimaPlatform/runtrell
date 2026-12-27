@@ -5,10 +5,12 @@
 - Treat a storage byte limit as `Error::StorageByteLimit`. PostgreSQL maps
   SQLSTATE `53400` to that error. A rejected body write ends the Run with
   `Terminal::StorageByteLimit` and preserves its last committed checkpoint
-  and attempt bodies. Unsent reservations can settle and a replacement worker
-  can take over without a body write.
+  and attempt bodies. Reservations for unsent and proven-unsent attempts can
+  settle without updating those bodies.
 - Record image usage in the attempt before storing images or the result receipt.
-  Both storage limits end the Run with the same reason and settle measured usage.
+  The receipt remains recoverable after lease expiry. A storage limit settles
+  measured usage and records the typed cause so a successor can finish a failed
+  terminal write without re-sending or charging again.
 - Add `TranscriptPolicy::PurgeOnTerminal` to purge eligible unsuccessful
   Runs in the terminal transaction while retaining their state, reason, usage
   and accounting. The purge removes the checkpoint and keeps the marker on the
@@ -16,6 +18,7 @@
 - Execution service admission reports a storage byte limit without a retry
   hint (HTTP 507 or gRPC `RESOURCE_EXHAUSTED`). Rerun `Store::initialize`
   to apply the storage control columns and projections to PostgreSQL schema 13.
+  `PgStore::connect` rejects schemas missing those columns.
 
 ## 0.13.0-rc.20
 

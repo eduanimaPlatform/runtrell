@@ -455,3 +455,39 @@ fn incompatible_runtime_startup_preserves_the_queued_run() {
         env
     });
 }
+
+#[test]
+fn connect_requires_storage_control_columns() {
+    run(|env| async move {
+        PgStore::initialize(env.admin.clone(), &env.schema, capacity(7))
+            .await
+            .unwrap();
+        for (table, column) in [
+            ("runs", "transcript_purge"),
+            ("attempts", "control_result"),
+            ("attempts", "usage_receipt"),
+        ] {
+            env.sql(&format!(
+                "ALTER TABLE {}.{table} RENAME COLUMN {column} TO before_migration",
+                env.schema
+            ))
+            .await;
+            assert!(
+                matches!(
+                    PgStore::connect(env.admin.clone(), &env.schema, capacity(7)).await,
+                    Err(Error::NotFound)
+                ),
+                "connect accepted a schema without {table}.{column}"
+            );
+            env.sql(&format!(
+                "ALTER TABLE {}.{table} RENAME COLUMN before_migration TO {column}",
+                env.schema
+            ))
+            .await;
+        }
+        PgStore::connect(env.admin.clone(), &env.schema, capacity(7))
+            .await
+            .unwrap();
+        env
+    });
+}

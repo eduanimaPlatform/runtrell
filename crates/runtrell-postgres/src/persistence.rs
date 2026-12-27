@@ -878,18 +878,18 @@ impl PgStore {
     }
     /// Update only changed columns of an existing row. Lifecycle transitions
     /// must not enter the body write path just because they change ownership.
-    pub(crate) async fn update_changed(
+    pub(crate) async fn update_changed<'a>(
         &self,
         conn: &mut PgConnection,
         table: &str,
-        columns: &str,
+        columns: impl IntoIterator<Item = &'a str>,
         key: &str,
         old: &Value,
         new: Value,
     ) -> Result<()> {
         let updates = columns
-            .split(',')
-            .filter(|column| old[*column] != new[*column])
+            .into_iter()
+            .filter(|column| old.get(*column) != new.get(*column))
             .map(|column| format!("{column}=x.{column}"))
             .collect::<Vec<_>>();
         if !updates.is_empty() {
@@ -993,7 +993,7 @@ impl PgStore {
                     self.update_changed(
                         conn,
                         "runs",
-                        COLUMNS,
+                        COLUMNS.split(','),
                         "t.tenant=x.handle->>'tenant' AND t.id=x.handle->>'id'",
                         &value(before, old)?,
                         new,
@@ -1047,19 +1047,36 @@ impl PgStore {
             }
         }
         for (k, o) in &s.operations {
-            if before.operations.get(k) != Some(o) {
+            let previous = before.operations.get(k);
+            let purging = previous.is_some_and(|op| o.retired && !op.retired)
+                || (s
+                    .runs
+                    .get(&key(&o.run))
+                    .is_some_and(RunRecord::transcript_purged)
+                    && !before
+                        .runs
+                        .get(&key(&o.run))
+                        .is_some_and(RunRecord::transcript_purged));
+            if previous != Some(o) || (purging && o.result_metadata_only) {
                 const COLUMNS: &str = "id,run,request,state,result,control_result,usage_receipt,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id";
                 let new = encode_operation(o)?;
-                if let Some(old) = before.operations.get(k) {
-                    self.update_changed(
-                        conn,
-                        "attempts",
-                        COLUMNS,
-                        "t.id=x.id",
-                        &encode_operation(old)?,
-                        new,
-                    )
-                    .await?;
+                if let Some(old) = previous {
+                    const RESULT_BODIES: [&str; 3] =
+                        ["result", "unsettled_result", "usage_observations"];
+                    let preserve_bodies = o.result_metadata_only && !purging;
+                    let columns = COLUMNS
+                        .split(',')
+                        .filter(|column| !preserve_bodies || !RESULT_BODIES.contains(column));
+                    let mut prior = encode_operation(old)?;
+                    if old.result_metadata_only && !preserve_bodies {
+                        // Discard shadowed bodies when purging or leaving the control result.
+                        let fields = prior.as_object_mut().ok_or(Error::Storage)?;
+                        for column in RESULT_BODIES {
+                            fields.remove(column);
+                        }
+                    }
+                    self.update_changed(conn, "attempts", columns, "t.id=x.id", &prior, new)
+                        .await?;
                 } else {
                     self.put(conn, "attempts", COLUMNS, "id", new).await?;
                 }

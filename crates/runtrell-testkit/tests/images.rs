@@ -411,3 +411,39 @@ mod preparation {
         );
     }
 }
+
+#[test]
+fn image_response_after_lease_expiry() {
+    block_on(
+        runtrell_testkit::settlement_contracts::image_response_after_lease_expiry(Arc::new(
+            MemoryStore::default(),
+        )),
+    );
+}
+
+#[test]
+fn image_storage_limit_terminal_retry() {
+    block_on(
+        runtrell_testkit::settlement_contracts::image_storage_limit_terminal_retry(Arc::new(
+            MemoryStore::default(),
+        )),
+    );
+}
+
+#[test]
+fn image_storage_fault_matrix() {
+    block_on(
+        runtrell_testkit::settlement_contracts::image_storage_fault_matrix(Arc::new(
+            MemoryStore::default(),
+        )),
+    );
+}
+
+#[test]
+fn storage_limit_preserves_adapter_usage_validation() {
+    block_on(
+        runtrell_testkit::settlement_contracts::storage_limit_preserves_adapter_usage_validation(
+            &MemoryStore::default(),
+        ),
+    );
+}

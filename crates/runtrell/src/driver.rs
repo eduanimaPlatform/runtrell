@@ -211,10 +211,10 @@ impl<
     }
     async fn settle_usage_at_storage_limit(&self, c: &Claim, op: &Operation) -> Result<()> {
         let current = bx(|| self.current_attempt(c, op)).await?;
-        if !current.settled
-            && let Some(result) = current.storage_limit_result()
-        {
-            bx(|| self.persist_result_inner(c, &current, result)).await?;
+        if !current.settled && current.usage_receipt.is_some() {
+            bx(|| self.store.settle_storage_limit(c, &op.id, self.clock.now())).await?;
+            self.observe_start(&c.run);
+            bx(|| self.observe_operation(op)).await;
         }
         Ok(())
     }
@@ -636,11 +636,11 @@ impl<
                     .map_err(|e| Error::Invalid(e.to_string()))?;
                 let request = PreparedModelRequest::for_lookup(request)?;
                 if let Some(result) = saved {
-                    Lookup::Found(result)
+                    Ok(Lookup::Found(result))
                 } else {
                     bx(|| self.model.lookup(&ctx, request))
                         .await
-                        .or_else(Self::lookup_error)?
+                        .or_else(Self::lookup_error)
                 }
             } else if op.request.kind == OperationKind::Tool || registered_sandbox {
                 let tool = self
@@ -678,17 +678,17 @@ impl<
                     ));
                 }
                 if let Some(result) = saved {
-                    Lookup::Found(result)
+                    Ok(Lookup::Found(result))
                 } else {
                     tool.lookup(&ctx, op.request.input.clone())
                         .await
-                        .or_else(Self::lookup_error)?
+                        .or_else(Self::lookup_error)
                 }
             } else if let Some(result) = saved {
                 if op.request.kind == OperationKind::Sandbox {
                     ctx.additional_permissions.push("execute".into());
                 }
-                Lookup::Found(result)
+                Ok(Lookup::Found(result))
             } else if op.request.kind == OperationKind::ChildRun {
                 let child = {
                     let handle = op.child_handle()?;
@@ -698,9 +698,9 @@ impl<
                     return Err(Error::Conflict);
                 }
                 if child.child_ready() {
-                    Lookup::Found(child_result(&child.handle))
+                    Ok(Lookup::Found(child_result(&child.handle)))
                 } else {
-                    Lookup::Pending
+                    Ok(Lookup::Pending)
                 }
             } else {
                 continue;
@@ -710,6 +710,16 @@ impl<
                 self.policy
                     .authorize(&run, &op.request.target, permission)?;
             }
+            let found = match found {
+                Err(Error::StorageByteLimit) if op.usage_receipt.is_some() => {
+                    self.settle_usage_at_storage_limit(c, &op).await?;
+                    if matches!(run.state, RunState::Terminal(_)) {
+                        continue;
+                    }
+                    return Err(Error::StorageByteLimit);
+                }
+                found => found?,
+            };
             self.remember_lookup_failure(c, &op, &found).await?;
             match found {
                 Lookup::Found(result) if Self::can_adopt_lookup_result(&op, &result) => {
@@ -1098,6 +1108,9 @@ impl<
             let limit = self.host_limit(&r, None, None)?;
             return bx(|| self.fail_before_send(c, &op, &limit, error)).await;
         }
+        if op.state == OperationState::StorageByteLimit {
+            return Err(Error::StorageByteLimit);
+        }
         if op.settled {
             return op.result.ok_or(Error::Conflict);
         }
@@ -1144,6 +1157,10 @@ impl<
                     .await;
                 let found = match found {
                     Ok(found) => found,
+                    Err(Error::StorageByteLimit) if !op.before_body() => {
+                        bx(|| self.settle_usage_at_storage_limit(c, &op)).await?;
+                        return Err(Error::StorageByteLimit);
+                    }
                     Err(error) => {
                         return bx(|| self.fail_before_send(c, &op, lookup_limit, error))
                             .await
@@ -1868,6 +1885,14 @@ impl<
     /// Checks the operator hold in its own frame so the caller keeps no record of it.
     async fn parked(&self, c: &Claim) -> Result<bool> {
         let r = bx(|| self.store.check(c, self.clock.now(), false)).await?;
+        if !matches!(r.state, RunState::Terminal(_))
+            && bx(|| self.store.list_operations(&c.run))
+                .await?
+                .iter()
+                .any(|op| op.state == OperationState::StorageByteLimit)
+        {
+            return Err(Error::StorageByteLimit);
+        }
         self.park_for_operator(c, &r).await
     }
 

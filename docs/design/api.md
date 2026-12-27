@@ -12,7 +12,10 @@ selection window, and model quote inputs for Shrink. A host selection is returne
 as `SharedBudgetSelection` and applies to a new attempt. The store samples the
 clock with admission locks held and saves the timestamp with the attempt.
 `record` commits the operation result and any settlement against the saved
-accounts atomically. Store adapters must preserve these transaction boundaries.
+accounts atomically. When a storage byte limit rejects the response body,
+`settle_storage_limit` records the storage-limit cause and settles from the
+attempt's usage receipt in one fenced transaction. Store adapters must preserve
+these transaction boundaries.
 
 `RunStore::admit_child(claim, operation_key, spec, now)` fences the parent's owner, generation, and lease. It checks the pinned spec and atomically creates the child Run and queue entry, reserves a ChildRun slot, and records the child Run ID on the parent operation. Memory uses one lock and PostgreSQL uses one transaction. A retry with the same parent, operation key, tenant, and pinned spec returns the same child and still needs the current parent claim. Differences in the supplied spec, including account or configuration, return `Conflict`. New admissions also check terminal state, cancellation, absolute deadline, tenant, account, and session. For phased parents, resolution is scoped to the current phase, which must be open even to retrieve a settled child. For unphased parents, identical admissions remain retrievable after cancellation or expiry.
 
@@ -1239,6 +1242,15 @@ pub trait OperationStore: Send + Sync {
         &self,
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<OwnerReceipt>>> + Send;
+    /// Settle a body rejected by the storage limit from its fenced usage receipt.
+    /// Store the terminal cause with the settlement metadata. An already settled
+    /// operation or an attempt without a usage receipt needs no write.
+    fn settle_storage_limit(
+        &self,
+        claim: &Claim,
+        id: &str,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Atomic result and settlement. Existing operations remain writable after cancellation.
     /// A weaker result may be ignored if stronger evidence has already been saved.
     /// A certified allowance debit commits with a new settlement. A resource

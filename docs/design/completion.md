@@ -100,6 +100,9 @@ Descendant readiness is checked before any cascade in the same transaction.
 In these cases the transition still commits, and the host can use Run erasure
 later when recovery is complete. A storage byte limit also retains the last
 committed bodies so the limit can be diagnosed without another body write.
+A settled attempt records the storage-limit cause in its operation state. If
+saving the Run's terminal state fails, the next worker uses that cause and
+finishes the Run without repeating the send or settlement.
 
 Purging deletes the checkpoint and records the request fingerprint and any
 completion fingerprint on the Run. `RunRecord::transcript_purged()` exposes

@@ -120,15 +120,20 @@ to Run, operation, attempt, request, adapter/config identity, limits and namespa
 Raster `image_inputs` feed subsequent model turns and `image.edit`. SVG references
 are returned separately in `svg_outputs`, with empty `image_inputs`, so XML is not
 silently forwarded into raster/model input. Both are authorized on lookup/replay.
-On receipt of a provider response, the adapter first saves the reported usage
-in the fenced attempt's accounting metadata. It then saves the images and an
-owner-only Checkpoint staging record with the result and references. A storage
-byte limit at either body write ends the Run with `StorageByteLimit` and settles
-the measured usage from the attempt receipt.
+On receipt of a provider response, the adapter first attempts to save the
+reported usage in the fenced attempt's accounting metadata. It then saves the
+images and an owner-only Checkpoint staging record with the result, usage and
+references. If the lease has expired, the adapter can still save the images and
+stage this receipt. The successor looks up that receipt and settles the original
+send under its own claim. A transient usage write failure can also use the
+staged receipt. If the body hits its byte limit, the adapter retries a transient
+usage write so accounting can use the attempt receipt. A storage byte limit at
+either body write ends the Run with `StorageByteLimit`.
 
 Lookup reads the result and Artifacts, reauthorizes access and verifies hashes.
 If the result was never staged, saved usage can settle the attempt without
-recovering the image. Expired records and missing records without a usage receipt
+recovering the image. The settled attempt records the storage-limit cause so a
+successor can finish a failed terminal write with the same reason. Expired records and missing records without a usage receipt
 return Unknown. These lookups never authorize another paid send. Hosts retain
 staging receipts for at least the recovery window and during active recovery.
 Successful ledger replay runs `Tool::authorize_result` before exposing results.

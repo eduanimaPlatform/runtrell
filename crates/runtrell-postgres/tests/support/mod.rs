@@ -292,6 +292,9 @@ impl OperationStore for TestPg {
     async fn settle_expired(&self, run: &RunHandle, now: u64) -> Result<()> {
         self.0.settle_expired(run, now).await
     }
+    async fn settle_storage_limit(&self, claim: &Claim, id: &str, now: u64) -> Result<()> {
+        self.0.settle_storage_limit(claim, id, now).await
+    }
     async fn record(
         &self,
         claim: &Claim,
