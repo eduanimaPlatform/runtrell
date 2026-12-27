@@ -1309,3 +1309,600 @@ pub async fn cancel_unsent_compaction<S: ControlStore>(store: Arc<S>, reopened: 
         );
     }
 }
+
+pub async fn tool_lookup_preserves_the_observed_boundary<S: ControlStore>(store: Arc<S>) {
+    use crate::{
+        BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
+    };
+
+    for (label, boundary, reason) in [
+        (
+            "commit",
+            OperationBoundary::CommitReplyLost,
+            AmbiguityReason::ReceiptCommitUnconfirmed,
+        ),
+        (
+            "receipt",
+            OperationBoundary::ReceiptUnverified,
+            AmbiguityReason::ResponseIdentityUnverified,
+        ),
+        (
+            "takeover",
+            OperationBoundary::DispatchInterrupted,
+            AmbiguityReason::InvocationInterrupted,
+        ),
+    ] {
+        let account = store
+            .create_account("t", Amount::new(100, 100), None)
+            .await
+            .unwrap();
+        let run = store
+            .start(RunSpec::new("t", label, account.clone(), "judge"))
+            .await
+            .unwrap();
+        let old = store.claim(&run, "old", 0, 10).await.unwrap();
+        let request = DispatchRequest::new(
+            "write",
+            OperationKind::Tool,
+            "job",
+            json!({}),
+            Amount::new(10, 10),
+        );
+        let clock = TestClock::default();
+        let rt = Runtime {
+            store: store.clone(),
+            model: FakeModel::default(),
+            tools: Vec::<BusinessTool>::new(),
+            policy: FakePolicy::default(),
+            clock: clock.clone(),
+            validator: Arc::new(DecisionValidator::default()),
+            finalizer: Arc::new(DecisionFinalizer),
+        };
+        if boundary == OperationBoundary::CommitReplyLost {
+            let result = rt
+                .dispatch(
+                    &old,
+                    request.clone(),
+                    "execute",
+                    |ctx| async move {
+                        Ok(ExternalResult::operation_unknown(
+                            ctx.operation,
+                            ctx.attempt,
+                            boundary,
+                        ))
+                    },
+                    |_| async { panic!("new operation should invoke") },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.ambiguity().unwrap().reason(), reason);
+        } else {
+            let op = store.begin(&old, request.clone(), 0).await.unwrap();
+            store.mark_sent(&old, &op.id, 0).await.unwrap();
+            let unrelated = ExternalResult::operation_unknown(
+                op.id.clone(),
+                op.request.attempt + 1,
+                OperationBoundary::ReceiptUnverified,
+            );
+            assert_eq!(
+                store.record(&old, &op.id, unrelated.clone(), 0).await,
+                Err(Error::Conflict)
+            );
+            assert_eq!(
+                rt.dispatch(
+                    &old,
+                    request.clone(),
+                    "execute",
+                    |_| async { panic!("unresolved tool must not be invoked again") },
+                    |_| async { Ok(Lookup::Found(unrelated)) },
+                )
+                .await,
+                Err(Error::Pending("external reconciliation".into()))
+            );
+            assert_eq!(
+                rt.dispatch(
+                    &old,
+                    request.clone(),
+                    "execute",
+                    |_| async { panic!("failed lookup must not cause a resend") },
+                    |_| async { Ok(Lookup::Unavailable(LookupFailure::Transport)) },
+                )
+                .await,
+                Err(Error::Pending("external reconciliation".into())),
+            );
+            assert!(
+                store
+                    .operation(&run, "write")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .result
+                    .is_none()
+            );
+        }
+        let op = store.operation(&run, "write").await.unwrap().unwrap();
+        let expected =
+            ExternalResult::operation_unknown(op.id.clone(), op.request.attempt, boundary);
+        let claim = store.claim(&run, "successor", 11, 100).await.unwrap();
+        clock.set(11);
+        let observed = expected.clone();
+        let result = rt
+            .dispatch(
+                &claim,
+                request.clone(),
+                "execute",
+                |_| async { panic!("unresolved tool must not be invoked again") },
+                |ctx| async move {
+                    assert_eq!(ctx.operation, op.id);
+                    assert_eq!(ctx.attempt, op.request.attempt);
+                    Ok(if boundary == OperationBoundary::ReceiptUnverified {
+                        Lookup::Found(observed)
+                    } else {
+                        Lookup::Unavailable(LookupFailure::Transport)
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, expected);
+        let result = rt
+            .dispatch(
+                &claim,
+                request.clone(),
+                "execute",
+                |_| async { panic!("unresolved tool must not be invoked again") },
+                |_| async { Ok(Lookup::Unavailable(LookupFailure::Transport)) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, expected);
+        let saved = store.operation(&run, "write").await.unwrap().unwrap();
+        assert_eq!(saved.result, Some(expected));
+        assert_eq!(saved.send_count, 1);
+        assert_eq!(saved.lookup_failure, Some(LookupFailure::Transport));
+        assert_eq!(
+            store.account(&account).await.unwrap().reserved,
+            Amount::new(10, 10)
+        );
+
+        if boundary == OperationBoundary::DispatchInterrupted {
+            let receipt = ExternalResult::operation_unknown(
+                saved.id.clone(),
+                saved.request.attempt,
+                OperationBoundary::ReceiptUnverified,
+            );
+            assert_eq!(
+                rt.dispatch(
+                    &claim,
+                    request.clone(),
+                    "execute",
+                    |_| async { panic!("reconciliation must not invoke") },
+                    |_| async { Ok(Lookup::Found(receipt.clone())) },
+                )
+                .await
+                .unwrap(),
+                receipt,
+            );
+            let saved = store.operation(&run, "write").await.unwrap().unwrap();
+            assert_eq!(saved.result, Some(receipt.clone()));
+            assert_eq!(saved.unsettled_result, Some(receipt));
+        }
+
+        if boundary == OperationBoundary::ReceiptUnverified {
+            let rejected_without_usage = ExternalResult::Failed {
+                physical_evidence: None,
+                code: "REJECTED".into(),
+                usage: Usage::default(),
+                retry_after: None,
+                repair_hint: None,
+                provider_diagnostic: None,
+            };
+            assert_eq!(
+                store
+                    .record(&claim, &saved.id, rejected_without_usage.clone(), 11)
+                    .await,
+                Err(Error::UsageUnknown),
+            );
+            let ambiguity = ExternalResult::operation_unknown(
+                saved.id.clone(),
+                saved.request.attempt,
+                OperationBoundary::ReceiptUnverified,
+            );
+            assert_eq!(
+                store.record(&claim, &saved.id, ambiguity, 11).await,
+                Err(Error::Conflict)
+            );
+            let current = store.operation(&run, "write").await.unwrap().unwrap();
+            assert_eq!(current.result, Some(rejected_without_usage));
+        }
+
+        let confirmed = ExternalResult::Failed {
+            physical_evidence: None,
+            code: "REJECTED".into(),
+            usage: Usage::non_billable(NonBillableReason::RejectedBeforeExecution),
+            retry_after: None,
+            repair_hint: None,
+            provider_diagnostic: None,
+        };
+        assert_eq!(
+            rt.dispatch(
+                &claim,
+                request,
+                "execute",
+                |_| async { panic!("reconciliation must not invoke") },
+                |_| async { Ok(Lookup::Found(confirmed.clone())) },
+            )
+            .await
+            .unwrap(),
+            confirmed
+        );
+        assert_eq!(
+            store.account(&account).await.unwrap().reserved,
+            Amount::default()
+        );
+    }
+}
+
+pub async fn boundary_then_tool_acceptance<S: ControlStore>(store: Arc<S>) {
+    use crate::{
+        BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
+    };
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "boundary-first", account, "judge"))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+    let runtime = Runtime {
+        store: store.clone(),
+        model: FakeModel::default(),
+        tools: Vec::<BusinessTool>::new(),
+        policy: FakePolicy::default(),
+        clock: TestClock::default(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let mut request = DispatchRequest::new(
+        "write",
+        OperationKind::Tool,
+        "job",
+        json!({}),
+        Amount::new(10, 10),
+    );
+    request.scope = Some("stable".into());
+    request.recovery_until = Some(500);
+    let boundary = runtime
+        .dispatch(
+            &claim,
+            request.clone(),
+            "execute",
+            |ctx| async move {
+                Ok(ExternalResult::operation_unknown(
+                    ctx.operation,
+                    ctx.attempt,
+                    OperationBoundary::CommitReplyLost,
+                ))
+            },
+            |_| async { panic!("fresh operation should invoke") },
+        )
+        .await
+        .unwrap();
+    let result = runtime
+        .dispatch(
+            &claim,
+            request.clone(),
+            "execute",
+            |_| async { panic!("reconciliation must not invoke") },
+            |_| async {
+                Ok(Lookup::Found(ExternalResult::Accepted {
+                    external_id: "job-1".into(),
+                }))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, boundary);
+    let saved = store.operation(&run, "write").await.unwrap().unwrap();
+    assert_eq!(saved.accepted_external_id.as_deref(), Some("job-1"));
+    assert_eq!(saved.result.as_ref(), Some(&boundary));
+    assert_eq!(saved.unsettled_result.as_ref(), Some(&boundary));
+    assert_eq!(
+        store.get(&run).await.unwrap().delivery,
+        Delivery::Accepted("job-1".into())
+    );
+    assert_eq!(
+        store.proven_unsent(&claim, &saved.id, "stable", 1).await,
+        Err(Error::UsageUnknown)
+    );
+    assert_eq!(
+        runtime
+            .dispatch(
+                &claim,
+                request,
+                "execute",
+                |_| async { panic!("an accepted operation must not be resent") },
+                |_| async {
+                    Ok(Lookup::NotFound {
+                        scope: "stable".into(),
+                    })
+                },
+            )
+            .await
+            .unwrap(),
+        boundary
+    );
+    assert_eq!(
+        store
+            .operation(&run, "write")
+            .await
+            .unwrap()
+            .unwrap()
+            .send_count,
+        1
+    );
+}
+
+pub async fn accepted_tool_boundary_evidence<S: ControlStore>(store: Arc<S>) {
+    use crate::{
+        BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
+    };
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "accepted", account, "judge"))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+    let runtime = Runtime {
+        store: store.clone(),
+        model: FakeModel::default(),
+        tools: Vec::<BusinessTool>::new(),
+        policy: FakePolicy::default(),
+        clock: TestClock::default(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let request = DispatchRequest::new(
+        "write",
+        OperationKind::Tool,
+        "job",
+        json!({}),
+        Amount::new(10, 10),
+    );
+    let accepted = ExternalResult::Accepted {
+        external_id: "job-1".into(),
+    };
+    assert_eq!(
+        runtime
+            .dispatch(
+                &claim,
+                request.clone(),
+                "execute",
+                |_| {
+                    let accepted = accepted.clone();
+                    async move { Ok(accepted) }
+                },
+                |_| async { panic!("fresh operation should invoke") },
+            )
+            .await
+            .unwrap(),
+        accepted
+    );
+    let result = runtime
+        .dispatch(
+            &claim,
+            request,
+            "execute",
+            |_| async { panic!("must use original operation") },
+            |ctx| async move {
+                Ok(Lookup::Found(ExternalResult::operation_unknown(
+                    ctx.operation,
+                    ctx.attempt,
+                    OperationBoundary::ReceiptUnverified,
+                )))
+            },
+        )
+        .await
+        .unwrap();
+    let saved = store.operation(&run, "write").await.unwrap().unwrap();
+    let expected = ExternalResult::operation_unknown(
+        saved.id.clone(),
+        saved.request.attempt,
+        OperationBoundary::ReceiptUnverified,
+    );
+    assert_eq!(result, expected);
+    assert_eq!(saved.accepted_external_id.as_deref(), Some("job-1"));
+    assert_eq!(saved.result, Some(expected.clone()));
+    assert_eq!(saved.unsettled_result, Some(expected));
+    assert_eq!(
+        store.get(&run).await.unwrap().delivery,
+        Delivery::Accepted("job-1".into())
+    );
+}
+
+pub async fn stale_lookup_preserves_stronger_boundary<S: ControlStore>(store: Arc<S>) {
+    stale_lookup_preserves_saved_result(
+        store,
+        |operation| {
+            let weaker = ExternalResult::operation_unknown(
+                operation.id.clone(),
+                operation.request.attempt,
+                OperationBoundary::CommitReplyLost,
+            );
+            let stronger = ExternalResult::operation_unknown(
+                operation.id.clone(),
+                operation.request.attempt,
+                OperationBoundary::ReceiptUnverified,
+            );
+            (weaker, stronger)
+        },
+        Ok(()),
+    )
+    .await;
+}
+
+pub async fn stale_lookup_preserves_failed<S: ControlStore>(store: Arc<S>) {
+    stale_lookup_preserves_saved_result(
+        store,
+        |_| {
+            let weaker = ExternalResult::Applied {
+                physical_evidence: None,
+                output: json!({}),
+                usage: Usage::measured(1, 1, 2),
+                external_id: None,
+            };
+            let stronger = ExternalResult::Failed {
+                physical_evidence: None,
+                code: "REJECTED".into(),
+                usage: Usage::default(),
+                retry_after: None,
+                repair_hint: None,
+                provider_diagnostic: None,
+            };
+            (weaker, stronger)
+        },
+        Err(Error::UsageUnknown),
+    )
+    .await;
+}
+
+async fn stale_lookup_preserves_saved_result<S: ControlStore>(
+    store: Arc<S>,
+    results: impl FnOnce(&Operation) -> (ExternalResult, ExternalResult),
+    expected_write: Result<()>,
+) {
+    use crate::{
+        BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
+    };
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "race", account, "judge"))
+        .await
+        .unwrap();
+    let old = store.claim(&run, "old", 0, 10).await.unwrap();
+    let request = DispatchRequest::new(
+        "write",
+        OperationKind::Tool,
+        "job",
+        json!({}),
+        Amount::new(10, 10),
+    );
+    let operation = store.begin(&old, request.clone(), 0).await.unwrap();
+    store.mark_sent(&old, &operation.id, 0).await.unwrap();
+    let claim = store.claim(&run, "successor", 11, 100).await.unwrap();
+    let clock = TestClock::default();
+    clock.set(11);
+    let runtime = Runtime {
+        store: store.clone(),
+        model: FakeModel::default(),
+        tools: Vec::<BusinessTool>::new(),
+        policy: FakePolicy::default(),
+        clock,
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let (weaker, stronger) = results(&operation);
+    let got = runtime
+        .dispatch(
+            &claim,
+            request,
+            "execute",
+            |_| async { panic!("must use original operation") },
+            |_| {
+                let store = store.clone();
+                let claim = claim.clone();
+                let operation = operation.id.clone();
+                let weaker = weaker.clone();
+                let stronger = stronger.clone();
+                let expected_write = expected_write.clone();
+                async move {
+                    assert_eq!(
+                        store.record(&claim, &operation, stronger, 11).await,
+                        expected_write,
+                    );
+                    Ok(Lookup::Found(weaker))
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(got, stronger);
+    let saved = store.operation(&run, "write").await.unwrap().unwrap();
+    assert_eq!(saved.result, Some(stronger.clone()));
+    assert_eq!(saved.unsettled_result, Some(stronger));
+}
+
+pub async fn observation_preserves_stronger_boundary<S: ControlStore>(store: Arc<S>) {
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "observe", account, "judge"))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+    let request = DispatchRequest::new(
+        "write",
+        OperationKind::Tool,
+        "job",
+        json!({}),
+        Amount::new(10, 10),
+    );
+    let operation = store.begin(&claim, request.clone(), 0).await.unwrap();
+    store.mark_sent(&claim, &operation.id, 0).await.unwrap();
+    let weaker = ExternalResult::operation_unknown(
+        operation.id.clone(),
+        operation.request.attempt,
+        OperationBoundary::CommitReplyLost,
+    );
+    let stronger = ExternalResult::operation_unknown(
+        operation.id.clone(),
+        operation.request.attempt,
+        OperationBoundary::ReceiptUnverified,
+    );
+    store
+        .record(&claim, &operation.id, weaker.clone(), 0)
+        .await
+        .unwrap();
+    store
+        .observe_result(&claim, &operation.id, stronger.clone(), 0)
+        .await
+        .unwrap();
+    store
+        .observe_result(&claim, &operation.id, weaker, 0)
+        .await
+        .unwrap();
+    let saved = store.operation(&run, "write").await.unwrap().unwrap();
+    assert_eq!(saved.unsettled_result, Some(stronger.clone()));
+    let runtime = Runtime {
+        store,
+        model: crate::FakeModel::default(),
+        tools: Vec::<crate::BusinessTool>::new(),
+        policy: crate::FakePolicy::default(),
+        clock: crate::TestClock::default(),
+        validator: Arc::new(crate::DecisionValidator::default()),
+        finalizer: Arc::new(crate::DecisionFinalizer),
+    };
+    assert_eq!(
+        runtime
+            .dispatch(
+                &claim,
+                request,
+                "execute",
+                |_| async { panic!("must use original operation") },
+                |_| async { Ok(Lookup::Unavailable(LookupFailure::Transport)) },
+            )
+            .await
+            .unwrap(),
+        stronger,
+    );
+}

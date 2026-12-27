@@ -2060,3 +2060,103 @@ async fn idle_connection_reuses_backend_regardless_of_legacy_probe_setting() {
         .unwrap();
     assert_eq!(reused, pid);
 }
+
+#[tokio::test]
+async fn late_boundary_after_settlement_retains_ownership_error() {
+    let (_, _, store, _, old) = setup().await;
+    let mut request = request("late-boundary", 10);
+    request.kind = OperationKind::Tool;
+    let op = store.begin(&old, request, 0).await.unwrap();
+    store.mark_sent(&old, &op.id, 0).await.unwrap();
+    let next = store.claim(&old.run, "second", 101, 100).await.unwrap();
+    store.record(&next, &op.id, applied(), 101).await.unwrap();
+    let late = ExternalResult::operation_unknown(
+        op.id.clone(),
+        op.request.attempt,
+        OperationBoundary::CommitReplyLost,
+    );
+    assert_eq!(
+        store.record(&old, &op.id, late.clone(), 101).await,
+        Err(Error::OwnershipLost),
+    );
+    assert_eq!(
+        store.observe_result(&old, &op.id, late.clone(), 101).await,
+        Err(Error::OwnershipLost),
+    );
+    let wrong_attempt = ExternalResult::operation_unknown(
+        op.id.clone(),
+        op.request.attempt + 1,
+        OperationBoundary::CommitReplyLost,
+    );
+    assert_eq!(
+        store.observe_result(&old, &op.id, wrong_attempt, 101).await,
+        Err(Error::Conflict),
+    );
+    let observations = store.late_results(&next, 101).await.unwrap();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].result, late);
+    assert_eq!(
+        store
+            .operation(&old.run, "late-boundary")
+            .await
+            .unwrap()
+            .unwrap()
+            .result,
+        Some(applied()),
+    );
+}
+
+#[tokio::test]
+async fn late_boundary_during_successor_replay_retains_ownership_error() {
+    let (_, _, store, _, old) = setup().await;
+    let mut request = request("late-replay", 10);
+    request.kind = OperationKind::Tool;
+    request.scope = Some("stable".into());
+    request.recovery_until = Some(500);
+    let op = store.begin(&old, request, 0).await.unwrap();
+    store.mark_sent(&old, &op.id, 0).await.unwrap();
+    let next = store.claim(&old.run, "second", 101, 100).await.unwrap();
+    store
+        .proven_unsent(&next, &op.id, "stable", 102)
+        .await
+        .unwrap();
+    store
+        .mark_pending_send(&next, &op.id, None, 103, None)
+        .await
+        .unwrap();
+    let pending = store
+        .operation(&old.run, "late-replay")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.before_body());
+    let late = ExternalResult::operation_unknown(
+        op.id.clone(),
+        op.request.attempt,
+        OperationBoundary::CommitReplyLost,
+    );
+    assert_eq!(
+        store.record(&old, &op.id, late.clone(), 104).await,
+        Err(Error::OwnershipLost),
+    );
+    assert_eq!(
+        store.observe_result(&old, &op.id, late.clone(), 104).await,
+        Err(Error::OwnershipLost),
+    );
+    assert_eq!(
+        store.record(&next, &op.id, late.clone(), 104).await,
+        Err(Error::Conflict),
+    );
+    let observations = store.late_results(&next, 104).await.unwrap();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].result, late);
+    assert_eq!(observations[0].generation, old.generation);
+    assert_eq!(
+        store
+            .operation(&old.run, "late-replay")
+            .await
+            .unwrap()
+            .unwrap(),
+        pending,
+    );
+}

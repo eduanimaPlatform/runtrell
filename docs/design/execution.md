@@ -1,198 +1,178 @@
-# Runtrellの必要時実行（2e）
+# On-demand execution in Runtrell (2e)
 
-## rt-3h：Linuxの停止未確認と並行実行
+## rt-3h: Unconfirmed Linux stops and concurrent execution
 
-Linux supervisorの停止確認は固定回数ではなくrequestの`stop_ms`で有界に待つ。
-kill・空判定・使用量読取りの失敗や期限超過は、operation lockを保持したまま
-`Unknown` / `STOP_UNCONFIRMED`をfsync付きで保存する。CPU/PIDを含む未確認資源の
-receiptは発行せず、後の`stop`で同じcgroup inodeとjoin barrierを再照合する。
-保存自体が失敗した場合は耐久記録を保証できず、既存のRunning等を未回収として保持する。
-controllerは従来どおり全資源のreceiptを待つ。
+The Linux supervisor waits up to the request's `stop_ms` for stop confirmation. Kill, empty-group check, or usage-read failure or timeout records `Unknown` / `STOP_UNCONFIRMED` with fsync while holding the operation lock. No receipts are issued for unconfirmed resources, including CPU and PID. Later `stop` calls recheck the same cgroup inode and join barrier. If writing fails, the existing state, such as Running, remains unreclaimed. The controller waits for all resource receipts.
 
-supervisorのprocess spawn、cancel/cgroup監視、kill・空判定待機・使用量読取り・
-出力回収・record fsyncはblocking workerで実行し、Tokio workerを同期I/Oで占有しない。
-processとpipeの非同期待機はTokio側に残す。lockはoperation別で、全環境の直列化は追加しない。
-取得・開始準備・照会・unmount/削除は既存のblocking worker経路を維持する。
-同期syscallそのものの強制中断やLinux上の所要時間改善の実証は、この変更の単体試験では保証しない。
+Process spawning, cancellation and cgroup monitoring, kill, waiting for an empty group, usage reads, output collection, and record fsync run on blocking workers. Asynchronous process and pipe waits remain on Tokio. Locks are scoped to operations. Acquisition, start preparation, lookup, unmount, and deletion also use blocking workers. Unit tests cover these boundaries. They do not establish forced interruption of synchronous syscalls or performance improvements on Linux.
 
-`start`はoperation lockの競合だけを開始成功と扱わない。Ready保存後に取得側のfdを
-閉じても、別Runのfork直後・exec前の子が同じopen file descriptionを保持している間は
-flockが残り得る。Readyの競合は非同期に待ち直し、元のwall枠とcontext deadlineの
-残時間を開始準備・watchdogにも適用する。取消・期限切れはエラーで返し、予約やreceiptを
-変更しない。Running/Collectingまたは停止・回収状態の耐久記録を確認した再呼出しだけは
-冪等に成功する。Acquiring/Unknownは開始成功としない。ロック取得後はrecordを再読し、
-同じoperationを二重起動しない。単体試験は複製fdとfake supervisorで競合を固定する。
-実Linuxの並行試験は同一Runの重複start・開始直後の遷移・Run別成果物の一回だけの生成を
-確認する。停止待ちの上限は変更しない。
+Lock contention alone cannot confirm `start`. After Ready is saved and acquisition closes its FD, another Run's child can temporarily retain the same open file description between fork and exec. When contention occurs in Ready, start retries asynchronously and applies the remaining wall budget and context deadline to preparation and the watchdog. Cancellation and expiry return errors and preserve reservations and receipts. Retries succeed idempotently only with durable Running, Collecting, stopped, or reclamation evidence. Acquiring and Unknown do not confirm start. After locking, start rereads the record to prevent duplicate execution. Unit tests reproduce contention with a duplicated FD and fake supervisor. The on-Linux concurrency test covers duplicate starts, immediate transitions, and exactly one output per Run. Stop remains subject to its original bound.
 
-## 目的と受入境界
+## Scope and acceptance criteria
 
-Run受付・検索だけでは環境を作らない。コード要求は既存dispatchのSandbox操作として、階層予算と共有slotを先に予約する。RunStore / OperationStore / BudgetAuthority / Schedulerは変更しない。新しいExecutionLedgerは取得intent、固定入力、取消、停止、資源別回収、費用を別に保存する。Memory adapterは共有instance内のみ、PgStoreのExecutionLedgerはDBへのCOMMIT後の耐久保存を提供する。台帳の耐久性とbackend実体の再発見能力は別契約とする。
+Run admission and lookup allocate no execution environment. A code request enters existing dispatch as a Sandbox operation and reserves hierarchical budget and shared capacity first. ExecutionLedger separately records acquisition intent, pinned input, cancellation, stop, per-resource reclamation, and cost. The memory adapter shares state only within an instance. PgStore persists ledger updates on database COMMIT. Ledger durability and backend rediscovery are separate contracts.
 
-取得はoperation由来の安定keyで冪等。取得応答を失ったときは同keyで発見する。取消後の遅延取得も実行せず破棄する。未確認の取得は無資源と推定しない。実行結果と停止・回収・費用確定を分離し、全解放条件がそろうまでSandbox操作をAccepted/Unknownとして維持する。古いWorkspace copyの回収はDataStore.mergeの入力snapshot CASを使う。回収失敗は出力を保持し、古い版を上書きしない。
+Acquisition is idempotent under a stable operation key. Use that key to rediscover a lost reply. A resource acquired after cancellation is destroyed before it runs. An unconfirmed acquisition may still hold resources. The Sandbox operation remains Accepted or Unknown until execution results, stop, reclamation, and cost evidence are reconciled. Workspace copies merge using the input snapshot CAS in `DataStore.merge`. Failed collection preserves output without overwriting a newer workspace.
 
-## 初期backendの選定
+## Initial backends
 
-信頼済みの小さな計算・構造変換は通常の信頼済みRust Toolを共通dispatch経由で呼ぶ。独自DSL・独自命令系は作らない（KISS/YAGNI）。2dのRegisterBackend、Program::Registers、Instruction、evaluate、fuelは意図した仕様変更として撤去した。処理本体のCPU/RAM・強制停止を共有process内で保証できない要求には、適合する隔離backendを使うか開始を拒否する。
+Small trusted calculations and structural transforms use ordinary trusted Rust tools through common dispatch. Version 2e removed the 2d `RegisterBackend`, `Program::Registers`, `Instruction`, `evaluate`, and fuel. Requests that need CPU, RAM, or forced-stop guarantees beyond those of a shared process require a compatible isolated backend.
 
-ライフサイクル試験はruntrell-testkitのFakeExecutionBackendへ移した。requestのprogramを評価せず、取得応答喪失・取得前後の遅延・実行中保持・cleanup失敗・未知費用を制御する試験専用実装であり、本番backendとして提供しない。
+Lifecycle tests use `runtrell-testkit`'s `FakeExecutionBackend`, which simulates lost acquisition replies, delays before or after acquisition, running state, cleanup failure, and unknown costs without evaluating the program.
 
-不信コードはprocess backendへ渡す。macOSはsandbox-execのdeny-default profileで、runtime read-only・専用scratchだけwrite可・networkなし・forkなし。Linuxはbubblewrapのuser/mount/PID/network namespace、専用scratchと明示read-only runtime、die-with-parentを要求する。外部ツールはhost設定で渡し自動installしない。利用できない場合は開始拒否する。コンテナ/VM/cloudは同じ契約の別実装にできる。
+Untrusted code runs in a process backend. On macOS, sandbox-exec uses a deny-default profile with a read-only runtime, writable private scratch, no network, and no fork. On Linux, bubblewrap requires user, mount, PID, and network namespaces, private scratch, an explicit read-only runtime, and die-with-parent. The host supplies external tooling. Missing tools prevent startup. Container, VM, and cloud backends can implement the same contract.
 
-## 強制能力（約束する単位）
+## Enforcement capabilities
 
-| 制限 | macOS ProcessBackend | Linux ProcessBackend（従来の限定構成） |
+| Limit | macOS ProcessBackend | Linux ProcessBackend (limited configuration) |
 |---|---|---|
-| 隔離 | Seatbelt deny-default。dyld起動に必要な `(literal "/")` の読取りを許可し、rootディレクトリ一覧が読める。子pathへの再帰読取り許可ではない | bubblewrap namespace。利用不能なら拒否 |
-| CPU | helperのRLIMIT_CPU、fork拒否時のみ | aggregate CPU非対応、要求時拒否 |
-| RAM | RLIMIT_ASは有効でないため拒否 | tree全体のRAM上限は非対応・拒否 |
-| PID | fork拒否、対象1 process | quota非対応・要求時拒否 |
-| disk総量 | 総量quota非対応・要求時拒否 | 総量quota非対応・要求時拒否 |
-| 個別file | 非対応・要求時拒否。appendで上限越えを実測 | helperのRLIMIT_FSIZE（Linux実試験未実行） |
-| wall時間 | 監視taskがkill/wait。OS停止中の実時間保証なし | 同左、namespace終了で子孫停止 |
-| 出力 | stdout/stderr/回収fileへ各1/3のbyte枠。超過でkill/回収拒否 | 同左 |
-| network | 全network拒否 | network namespaceで外部接続なし |
+| Isolation | Seatbelt deny-default permits the `(literal "/")` read needed by dyld, including the root directory listing. Child paths require separate rules | Bubblewrap namespaces, required for start |
+| CPU | Helper `RLIMIT_CPU` with fork denied | Aggregate CPU requests rejected |
+| RAM | Requests rejected because `RLIMIT_AS` is ineffective | Process-tree limits rejected |
+| PID | Fork denied, one process | Quota requests rejected |
+| Total disk | Quota requests rejected | Quota requests rejected |
+| Per file | Requests rejected. Append exceeded the limit in testing | Helper `RLIMIT_FSIZE`, unverified on Linux |
+| Wall time | Watchdog kills and waits, subject to host scheduling | Same watchdog, with namespace exit stopping descendants |
+| Output | One third of the byte budget each for stdout, stderr, and collected files. Excess kills the process or prevents collection | Same |
+| Network | Denied | Network namespace without external connectivity |
 
-wall timeoutをhost scheduler停止も含む厳密な実時間保証として扱わない。processの起動に失敗した場合もhost実行へfallbackしない。総量CPU/RAM/PID/diskが必須のLinux jobはcgroup/quota対応backendが必要であり、この段階のprocess backendでは拒否する。
+The wall watchdog depends on the host scheduler. Failed process startup never falls back to host execution. Linux jobs requiring aggregate CPU, RAM, PID, or disk limits need a cgroup or quota-capable backend.
 
-## 資源台帳と資格情報
+## Resource ledger and credentials
 
-CPU・PIDは停止確認、Memoryはbackendの実メモリ回収確認（Linux tmpfsではunmountとcgroup削除）、Disk・Volumeは削除確認、ExternalCostは費用receiptが解放条件。Future drop、期限到達、Run取消だけでは解放しない。環境はRun間再割当しない。backend状態と台帳は別々に照会でき、cleanup途中停止後の再照合は冪等にする。
+CPU and PID require confirmed stop. Memory requires verified reclamation, including unmount and cgroup deletion for Linux tmpfs. Disk and Volume require deletion, and ExternalCost requires a cost receipt. Dropping a future, expiry, or Run cancellation alone releases nothing. Environments are never reassigned across Runs. Backend and ledger state can be queried independently, and reconciliation after interrupted cleanup is idempotent.
 
-setup/依存取得/installerも通常実行と同じ要求・予約・期限・network条件に従う。初期backendはnetwork denyのみ、資格情報受渡しなし、stdin null、TTYなし。対話が必要という宣言を拒否し、入力を無視して待つprogramはwall timeoutで終了する。親envは全消去し、HOME/TMPDIR/PATHを専用値へ固定する。共有cacheは提供しない。全tenant secretや管理者secretを渡すAPIは設けない。
+Setup, dependency acquisition, and installers follow ordinary execution requirements, reservations, deadlines, and network policy. The initial backends deny network access and pass no credentials, stdin, or TTY. Interactive requests are rejected. A program that waits despite null stdin reaches its wall timeout. The child gets a cleared environment with private `HOME`, `TMPDIR`, and `PATH` values. There is no shared cache or API for passing broad tenant or administrator secrets.
 
-## 使用順序と状態照会
+## Execution and status lookup
 
-1. hostが認証済みAccessで`freeze_workspace`を呼び、全fileを版付きreadする。最後にsnapshot一致を再検査し、入力copy全体を固定する。
-2. `Runtime.execute_backend`がSandbox intent、全祖先budget、共有slotを予約し、ExecutionLedgerへ安定operation IDの取得intentを保存してから取得する。
-3. 取得後にRunの取消・期限・owner・現行policyを再検査してstartする。取得応答を失った場合は同じIDの環境だけを照会し、未実行のReadyならfence後に元環境をstartする。置換環境の取得はしない。
-4. process supervisorは呼出しFutureとは独立して監視する。Running → Collecting（実行停止済み、出力保存待ち）→ Stopped → Reclaiming → Destroyed。Collecting/回収中も停止とdisk解放を混同しない。コード・runtimeの版はrequestとhelper/launcher/実行file allowlistのhashで固定する。実行fileはhost allowlistに限定し、開始直前にもhashを照合する。
-5. 同じrequestで`execute_backend`を再度呼ぶと元operationのlookup/cleanup/精算を行う。全資源の条件が成立するまでAccepted/Unknownでslotと費用予約を保持する。`ExecutionLedger.pending`で管理Workerが未回収行を発見する。
-6. process出力fileは論理入力fileと`output_paths`の明示集合だけを回収する。NOFOLLOWで各componentを開き、regular file・nlink=1・byte枠を検査し、削除もmanifestへ記録する。保存済みcopyは`merge_process_copy`、任意のhost生成変更は`merge_copy`でCAS反映する。Executionの完了はWorkspace保存やRun成功のreceiptの代わりにしない。
+1. The host calls `freeze_workspace` with authenticated `Access`, reads each file by revision, and rechecks the final snapshot before pinning the copy.
+2. `Runtime.execute_backend` reserves a Sandbox intent, all ancestor budgets, and a shared slot. It saves an acquisition intent with a stable operation ID in ExecutionLedger before acquiring.
+3. Before start, it rechecks cancellation, deadline, owner, and policy. If acquisition loses its reply, it looks up the same ID and starts the original Ready environment only after fencing.
+4. The supervisor runs independently of the caller. State moves from Running to Collecting (process stopped, output pending), Stopped, Reclaiming, and Destroyed. Stop and disk release are distinct. The request and allowed helper, launcher, and executable hashes pin the code and runtime. Executable hashes are checked again before start.
+5. Calling `execute_backend` again with the same request looks up, cleans up, and settles the original operation. Accepted or Unknown keeps slot and budget reservations until all resources qualify for release. A management worker finds incomplete rows with `ExecutionLedger.pending`.
+6. Collect only logical input paths and explicit `output_paths`. Open every component with `NOFOLLOW`, check regular-file status, `nlink=1`, and byte limits, and record deletions in the manifest. Apply saved copies with `merge_process_copy` or host-generated changes with `merge_copy`, both using CAS. Execution, Workspace save, and Run success have separate receipts.
 
-初期backendはReadyで実行を待つが、pool/idle再利用はしない。1 operationにつき1 execution、終了後に破棄する。取消には`Runtime.cancel_backend`を使い、通常の`Runtime.cancel`だけではSandboxの実停止を確認したことにしない。
+The initial backends wait in Ready and allocate one execution per operation, then destroy it. They do not pool idle environments. Use `Runtime.cancel_backend` for cancellation. Ordinary `Runtime.cancel` alone does not confirm physical Sandbox stop.
 
-取得・停止要求・cleanup照会には`acquire_ms`/`stop_ms`/`cleanup_ms`を設ける。取得は元Run deadlineでも打ち切る。timeoutはUnknownを返すだけで解放しない。再照合の管理呼出しは続けられるが、新しい業務実行の予算や元Run期限を延長しない。同期filesystem syscallやhost schedulerの停止をこれらのFuture timeoutで強制中断できるとは主張しない。厳密なIO停止期限は初期backendの保証外。
+`acquire_ms`, `stop_ms`, and `cleanup_ms` bound acquisition, stop requests, and cleanup lookups. Acquisition also respects the original Run deadline. Timeouts return Unknown and retain reservations. Management reconciliation can continue without extending the original Run deadline or funding new work. Future timeouts cannot forcibly interrupt synchronous filesystem syscalls or an unavailable host scheduler.
 
-ProcessBackendの共有mutexは短い状態更新だけに使い、copy・command hash検査・出力回収・directory削除中には保持しない。他Runの取消を一つのfile処理で全体直列化しない。
+The ProcessBackend mutex protects short state updates. Copying, command hashing, output collection, and directory removal run outside it so a file operation cannot serialize cancellation across Runs.
 
-## このhostで判明した制約
+## Measured platform limits
 
-Codex sandbox内ではSeatbeltの入れ子適用が`sandbox_apply: Operation not permitted`で拒否されるため、実隔離試験はignoreを維持する。ユーザー提供のClaudeレビューでは、sandbox外で`cargo test -p runtrell --test execution -- --ignored`が成功済み。本2e実行での再実行結果ではない。Linux実隔離・子孫停止は未検証。
+Seatbelt forbids nested isolation in restricted macOS environments, returning `sandbox_apply: Operation not permitted`. The real isolation tests are marked ignored and require explicit execution on a suitable host.
 
-RLIMIT_FSIZE=4096の単発8192-byte書込みは4096でSIGXFSZとなったが、64-byte appendを512回行う有限probeは32768 bytes・exit 0になった。そのためmacOS file上限は非対応として拒否する。CPU=1秒のbusy-loopは別の5秒wall監視付き試験で停止した。
+With `RLIMIT_FSIZE=4096`, a single 8192-byte write stopped at 4096 bytes with SIGXFSZ. A finite probe with 512 appends of 64 bytes wrote 32768 bytes and exited successfully. macOS therefore rejects per-file limits. A separate busy-loop test with a one-second CPU limit and five-second wall watchdog stopped the loop.
 
-ExecutionLedgerはMemoryExecutionLedgerとPgStoreが実装する。Pgの保存schema・transaction境界は[postgres](postgres.md)を参照。所有Run・operation・固定request（runtime/Workspace入力を含む）・revision・取消要求・最新観測・資源別解放条件とreceiptを保存し、pending()は未回収行だけを返す。CASはrequest/条件の変更、取消・receiptの巻戻し、異なる実体の観測、古いrevisionを拒否する。
+MemoryExecutionLedger and PgStore implement ExecutionLedger. See [PostgreSQL](postgres.md) for its schema and transaction boundaries. The ledger stores the owning Run, operation, pinned request including runtime and Workspace input, revision, cancellation request, latest observation, and per-resource release conditions and receipts. `pending()` returns unreclaimed rows. CAS rejects altered requests or conditions, rolled-back cancellation or receipts, different resource identities, and stale revisions.
 
-## backendの再照会契約
+## Backend rediscovery contract
 
-新しいbackend clientは保存済みowner/operation/runtime版を照会keyとし、元の実体と要求を検証できる場合だけ再照合する。照会方式・実体世代・権限・receiptの根拠はbackend別の契約である。lookupのNoneや通信断を、不在・停止・削除のreceiptに読み替えない。回復中に置換環境をacquireせず、削除未確認の実体を別Runへ再割当しない。
+A new backend client looks up by saved owner, operation, and runtime version and reconciles only after verifying the original resource and request. Lookup mechanics, resource generations, authority, and receipt evidence are backend-specific. A missing lookup or disconnect cannot establish absence, stop, or deletion. Recovery never allocates a replacement or reassigns an environment whose deletion remains unconfirmed.
 
-FakeExecutionBackendの別clientは独立した外部inventory役のFakeExecutionRegistryを共有し、管理Worker/backend client再生成後の回収を試験する。registry全喪失は別試験でUnknown保持を確認する。Memory ledgerをcloneする回復はprocess停止耐性の証拠ではない。Pgは新しいPgStoreからpending()で再発見できるが、backend registryの耐久性を追加するものではない。
+Separate `FakeExecutionBackend` clients share a `FakeExecutionRegistry` as external inventory, allowing reclamation tests after recreating a management worker and backend client. Another test verifies that losing the registry leaves Unknown. Cloning a memory ledger tests shared state. A fresh PgStore can find rows through `pending()` independently of backend registry durability.
 
-ProcessBackendのregistryはmemoryのみ。全喪失後は安全な実体再識別を行えずUnknownとして隔離する。残存directoryを再取得時に見つけても採用・削除・別Run再割当しない。PIDだけの採用はPID再利用を区別できないので行わない。耐久的な実体世代・所有証拠を伴うprocess再発見は残課題。Tokio runtimeはsupervisorが停止・回収を終えるまでhostが維持する必要がある。
+ProcessBackend keeps its registry in memory. After registry loss, the original identity cannot be verified, so it quarantines the environment as Unknown. It leaves leftover directories untouched and does not adopt, delete, or reassign them. PID alone is insufficient because it may be reused. Durable generation and ownership evidence for process rediscovery remain open. The host keeps Tokio alive until the supervisor finishes stop and reclamation.
 
-helperは新しい単一thread processで`/dev/fd`（macOS）/`/proc/self/fd`（Linux）の番号だけを列挙し、stdio以外の継承FDをcloseしてから制限・隔離を適用する。親が非CLOEXECで開いた合成credential FDを渡すRed→Green試験で遮断を確認する。unsafeはこのhelper内のraw FD closeに限定し、fork後のpre_execへRust処理を入れない。credentialの内容を読んだり渡したりしない。
+A fresh single-threaded helper enumerates FD numbers in `/dev/fd` on macOS or `/proc/self/fd` on Linux and closes all inherited descriptors except stdio before applying limits and isolation. A test passes a synthetic non-CLOEXEC credential FD and verifies closure. The raw close in the helper is the only unsafe boundary. The helper neither reads nor forwards credential contents.
 
-copy・hash検査・出力file回収・物理directory削除はTokioのblocking workerへ出し、回収task自身が結果をregistryへ保存する。呼出しFutureがtimeout/dropしても、完了した資源を後続lookupで発見できる。出力回収待ちで停止receiptの更新を待たせない。
+Blocking workers copy and hash input, collect output files, and remove physical directories. Collection records its result in the registry, so a later lookup can discover completed resource release if the caller times out or drops its future. Collection does not delay publication of the stop receipt.
 
-`Observation.released_resources`は資源ごとの確認receiptである。`Destroyed`だけではdisk/永続volumeを解放しない。外部backendが環境nodeを削除してもvolumeが残る場合は、Volumeのreceiptを欠いたまま保持し、同じdestroy/lookupを再試行できる。初期local backendは永続volumeを割り当てず、scratch削除時にDiskとVolumeの確認を明示する。未確認volumeと未確定費用を、環境状態enumから一括解放しない試験を追加した。
+`Observation.released_resources` supplies individual receipts. Destroyed alone leaves disk and persistent volume reservations in place. If an external backend deletes a node while its volume remains, destroy or lookup can be retried while the Volume receipt is missing. Initial local backends allocate no persistent volumes and explicitly confirm Disk and Volume when scratch is removed. Tests require unconfirmed volumes and unknown costs to remain reserved even after a state transition.
 
-出力fileのpath/manifest費用もbyte枠へ含め、変更のない入力fileはstream比較して出力から省く。stdout/stderr/fileを合わせた最終JSON envelopeにもoutput_bytes上限を適用する。runtime hash不一致等の開始前拒否は未使用環境をStoppedとして記録し、後続cleanupで回収できる。
+Output budgets include path and manifest bytes. Unchanged input files are omitted after a streaming comparison. The final JSON envelope combining stdout, stderr, and files also respects `output_bytes`. Rejection before start, such as a runtime hash mismatch, records the unused environment as Stopped so cleanup can reclaim it.
 
 The local backends measure the compact JSON result against `output_bytes`. If the process result exceeds the budget, they shorten stderr first and mark the loss with `stderr_truncated`. The observed exit code and reason are retained even if the budget is smaller than the minimum JSON result. In that case the failure reason also records any stderr truncation.
 
-## rt-3b: Linux の主力構成（実装済み・Linux 実行未検証）
+## rt-3b: LinuxBackend (implemented, Linux runtime validation pending)
 
-公開の任意 backend `LinuxBackend` は既存の ExecutionBackend / ExecutionLedger / lazy dispatch を利用する。既存 `ProcessBackend` と macOS 経路は残す。上表の Linux process の非対応欄は従来の ProcessBackend の能力であり、LinuxBackend の制約は以下が正本となる。全 Run への起動や採用を強制しない。ホストは具体的な資源値と実行許可を供給する。
+The optional `LinuxBackend` uses ExecutionBackend, ExecutionLedger, and lazy dispatch. The ProcessBackend capabilities above apply only to the limited process backend. LinuxBackend has the requirements below, and the host supplies explicit resource limits and execution authorization.
 
-- Linux cgroup v2、`cpu memory pids` が有効な専用委譲 subtree、書込み権限、`cgroup.kill`、`memory.peak`、bubblewrap の user/mount/PID/network/IPC/UTS namespace、host mount namespace の CAP_SYS_ADMIN を必要とする。いずれかを利用できなければ拒否し、host 実行への fallback はない。実行要求には CPU・RAM・PID・disk の全上限を必須とする。能力不足が取得途中で判明した場合も Unknown の資源予約を残す。
-- host が constructor の `LinuxCpuBandwidth { quota_usec, period_usec }` で供給する値を `cpu.max` に設定する。試験構成は `10000 10000` で group 全体の帯域を 1 CPU に制限する。`cpu_millis` は `cpu.stat usage_usec` の累積監視閾値で、10ms ごとの supervisor が超過時に停止する。**累積 CPU の厳密な無超過保証ではない**。帯域制限は kernel が強制するが、累積閾値と wall watchdog には supervisor の scheduling 遅延による超過がある。厳密な累積 CPU 上限が必要な host はこの backend を選択しない。CPU 使用量には入力 staging・launcher・全子孫を含む。
-- `memory.max`、`memory.swap.max=0`、`memory.oom.group=1`、`pids.max` を設定し、値を再読取りする。`memory.peak`、`memory.events oom_kill`、`pids.events max` を観測し、停止後も管理記録に残す。kernel の memory accounting 単位・一時的な reclaim の遅延があり、RSS の単純な総和とは異なる。kernel memory と tmpfs の計上は cgroup の仕様に従う。
-- scratch は host が `size=disk_bytes,nr_inodes=4096,mode=0700,nodev,nosuid` で mount した tmpfs。入力の書込みも group に入った Rust helper で行い、tmpfs page と staging を資源管理対象にする。`/workspace` のみ書込み可能、`/tmp` はその symlink。namespace root と runtime は read-only、`/dev` は必要な device の個別 bind のみ。追加の書込み可能 tmpfs や host `/etc`・home・cgroup・管理領域を渡さない。disk 上限は **scratch の page 割当**の上限であり、metadata、管理記録、保存先 Workspace、stdout/stderr の host メモリを含む全ホスト disk quota ではない。`disk_bytes` は host の page size の整数倍だけを受理し、丸上げで要求を超えない。小さな書込みは page 単位、inode 数も有限、RAM と disk の双方で拒否され得る。管理記録・入力／出力 envelope の host 側余裕は別途確保する（入力16MiB、出力16MiB以下の既存契約）。
-- `--unshare-all --disable-userns --cap-drop ALL` により追加 user namespace で read-only mount を作り直す経路も閉じる。外部 network と資格情報は渡さない。`/usr`・`/bin`・`/lib`・`/lib64` は host が用意した immutable runtime tree として read-only 公開する。この tree に秘密情報を置かない。allowlist にない executable を host で起動しないが、sandbox 内の runtime tree の実行 file を不信コードが呼ぶことは可能であり、制限は tree 全体に適用される。
-- `file_bytes` は helper の RLIMIT_FSIZE、stdout/stderr と成果物は既存の byte 枠、NOFOLLOW・regular file・nlink 検査を再利用する。helper/launcher/実行 file の hash を開始時に再検査する。任意の `ExecutionRequest.executable_hash` も backend の固定 hash と照合する。host は実行中の runtime tree を不変に保つ。共有 kernel の脆弱性に対する VM 相当の境界ではない。
+- Requires Linux cgroup v2, a writable delegated subtree with `cpu memory pids`, `cgroup.kill`, `memory.peak`, bubblewrap user, mount, PID, network, IPC, and UTS namespaces, and CAP_SYS_ADMIN in the host mount namespace. Missing capabilities reject execution. Requests require CPU, RAM, PID, and disk bounds. Capability failure during acquisition retains Unknown reservations.
+- The host sets `cpu.max` through `LinuxCpuBandwidth { quota_usec, period_usec }`. Tests use `10000 10000`, limiting the group to one CPU of bandwidth. `cpu_millis` sets a cumulative `cpu.stat usage_usec` threshold polled every 10 ms. The kernel enforces bandwidth. Scheduling delays can overshoot the cumulative threshold and wall watchdog. CPU accounting includes staging, launcher, and descendants.
+- The backend sets and verifies `memory.max`, `memory.swap.max=0`, `memory.oom.group=1`, and `pids.max`. It records `memory.peak`, `memory.events oom_kill`, and `pids.events max` after stop. Accounting and reclaim follow cgroup semantics, including kernel and tmpfs memory.
+- The host mounts scratch as tmpfs with `size=disk_bytes,nr_inodes=4096,mode=0700,nodev,nosuid`. The Rust helper stages inputs inside the cgroup, charging its pages and work to the group. Only `/workspace` is writable and `/tmp` points to it. The root and runtime are read-only. `/dev` contains only explicit device binds. No extra writable tmpfs, host `/etc`, home, cgroup, or management state is exposed. Disk limits bound scratch page allocation. The host separately budgets metadata, management records, Workspace output, and stdout/stderr memory. `disk_bytes` must be a multiple of the host page size. Writes can hit page, inode, RAM, or disk limits. Input and output envelopes each retain their 16 MiB bound.
+- `--unshare-all --disable-userns --cap-drop ALL` prevents creating another user namespace to remount the runtime. External network access and credentials are absent. The host supplies immutable read-only `/usr`, `/bin`, `/lib`, and `/lib64` trees without secrets. The host only starts allowlisted executables. Sandboxed code can call tools inside the runtime tree under the same limits.
+- The helper applies `RLIMIT_FSIZE` for `file_bytes`. Stdout, stderr, and files use existing byte, `NOFOLLOW`, regular-file, and link-count checks. Helper, launcher, and executable hashes are verified at start, including any optional `ExecutionRequest.executable_hash` against the pinned backend hash. The host maintains runtime tree immutability. Isolation still shares the host kernel.
 
-### registry に依存しない再発見と回収
+### Registry-independent rediscovery and reclamation
 
-`root/<SHA256(owner,operation)>/` に scratch・cancel・lock・`record.json`、委譲先に `rt-<同ID>` を作る。root は canonical・所有者一致・0700 のローカル耐久 FS、同じ mount namespace から再接続できることが前提。record は固定 request、owner/operation/runtime 版、cgroup inode、scratch mount ID、状態、結果、使用量、receipt を持ち、temp file→fsync→rename→directory fsync で保存する。管理記録は sandbox に見せない。
+`root/<SHA256(owner,operation)>/` contains scratch, cancel marker, lock, and `record.json`. The delegated subtree contains `rt-<same ID>`. The root is canonical, owned by the management identity, mode 0700, and on a durable local filesystem accessible from the same mount namespace. Records retain pinned request, owner, operation, runtime version, cgroup inode, scratch mount ID, state, outcomes, usage, and receipts. Updates use a temporary file, fsync, rename, and directory fsync. Records stay outside the sandbox.
 
-helper は親 PID の前後照合と parent-death SIGKILL を設定する。cgroup 参加時には専用 join lock を取り、耐久 cancel marker があれば参加を拒否する。停止側も marker を保存して同じ barrier を通過してから kill／空判定するため、再起動後の遅延 helper が停止確認後に参加する経路を閉じる。参加前の信頼済み helper 起動分は host の管理余裕であり、不信 payload は参加完了まで実行しない。
+The helper checks its parent PID before and after installing parent-death SIGKILL. It takes a dedicated join lock and refuses cgroup entry if a durable cancel marker exists. Stop saves the marker and crosses the same barrier before killing and checking emptiness, preventing late helpers from joining after confirmation. The host budgets trusted helper startup outside the cgroup. Untrusted code starts only after the join.
 
-開始前に Running を保存し、実行中は operation 単位の OS file lock を保持する。別 client は atomic record を照会し、耐久 cancel marker で取消できる。取得中に staging が operation lock を保持している場合も、停止側は識別済み group を kill できる。取得側の record 更新と競合させず Pending を返し、後続の停止確認で receipt を保存する。backend process が失われると OS が lock を解放する。Running を Ready に戻したり、同じ操作を再実行したりしない。scratch と cgroup の途中作成で識別証拠を保存できなかった窓は、安全を優先して Unknown として残る。
+The backend durably records Running before startup and holds an OS file lock per operation during execution. Another client can read the atomic record and cancel with a durable marker. Stop can kill an identified group even while acquisition holds the operation lock for staging. It returns Pending while acquisition owns record updates and saves receipts on later confirmation. The OS releases the lock on backend process loss. Running never returns to Ready or replays an execution. Partial resource creation without identity evidence stays Unknown.
 
 A recovery worker must hold the current claim and the required management permission. It matches the owner, operation, runtime version and full request in the execution ledger against the backend inventory. Linux confirms CPU and PID release only after the matching cgroup is empty. Memory can remain charged while tmpfs still holds pages. When execution authorization is revoked, the controller may request physical stop of the stored operation under the current claim and the separate `cancel` permission. That path performs no result lookup, output collection, cleanup, settlement or execution.
 
 Linux records a recovered stop as `RECOVERED_STOP_RESULT_UNKNOWN` because the original exit reason, stdout and stderr cannot be reconstructed. A later authorized lookup can collect bounded file output if the original mount identity still matches. The recovery context carries all permissions required by the originating call. The controller rechecks them after each backend lookup, before destroy, before saving artifacts or applying output to the Workspace, and before settlement. Registered execution reconciliation requires `execute` and `reconcile`. When `Runtime::cancel` enters reconciliation, the context also carries `cancel`. Linux durably records pending collection and any available exit metadata before collecting files. Normal completion and stop recovery use the same collection path. File output must be collected or its permanent loss recorded before scratch can be reclaimed. If files exceed the output budget, collection records `OUTPUT_LOST` and preserves the available process result, including its exit status, reason and stderr. A retryable collection error preserves both the pending record and scratch for the next attempt.
 
-`destroy` は停止確認後に Reclaiming を耐久保存し、通常の unmount（lazy detach 不使用）・mount IDが消えたこと・scratch directory 削除・cgroup 削除の確認後に Memory/Disk/Volume を解放する。途中停止後も再試行できる。Destroyed の管理記録は tombstone として保持し、同 operation の acquire は元 reference を返す。別Runのforkが操作lockのFDをexec前まで保持していても、検証済みのDestroyed記録があれば再度のdestroyはConfirmedを返す。lock競合だけでは削除完了とせず、未完了記録はPending、破損・識別不一致はエラーとする。記録の削除／retention は、その operation を二度と再受付しない host 側方針と合わせて別途実施する。
+`destroy` records Reclaiming durably after verified stop. It performs a normal unmount without lazy detach and confirms the mount ID is gone, scratch is removed, and the cgroup deleted before releasing Memory, Disk, and Volume. Reclamation retries survive interruption. A Destroyed tombstone retains the original reference for repeat acquisition. A verified Destroyed record also lets repeat destroy return Confirmed if another Run's fork temporarily holds an inherited lock FD. Unfinished records return Pending on contention. Corrupt records and identity mismatches return errors. Record deletion and retention require a host policy that prevents future readmission of the operation.
 
-記録の破損、別 runtime 版、request 不一致、cgroup inode／mount ID 不一致、対応記録のない directory/group は Unknown として隔離する。自動で削除・別 Run に再割当しない。`inventory().execution == None` は隔離対象。事前intent・専用管理領域の所有契約・取得途中の段階を満たさない名前の一致だけでは採用しない。ホスト再起動、管理 FS 喪失、mount namespace 変更は通常の backend process 再起動と異なり、存在／削除の receipt を再構築できない場合がある。ローカル record は ExecutionLedger の原子予約・owner fence・費用精算を置き換えない。ローカル実行の外部課金は0であり、host/cloud 利用料の課金 adapter を実装したという意味ではない。
+Corrupt records, mismatched runtime versions, requests, cgroup inodes, or mount IDs, and resources without records remain quarantined as Unknown. `inventory().execution == None` indicates quarantine. Name matches alone provide no ownership evidence without an acquisition intent, dedicated management area, and recorded acquisition phase. A host reboot, lost management filesystem, or changed mount namespace may prevent reconstruction of presence or deletion receipts. The record complements the ledger's atomic reservation, owner fencing, and cost settlement. Local execution reports zero external cost.
 
-### 任意の Python 実行（既定無効）
+### Optional Python execution (disabled by default)
 
-`runtrell` の `python` feature は request builder `execution::python::{PythonRuntime,DependencyPolicy}` を公開する。管理基盤は Rust、実行する Python は host 提供の別 process である。Python interpreter の install や全 Run への Python 起動を行わない。
+The `runtrell` feature `python` exposes builders in `execution::python::{PythonRuntime,DependencyPolicy}`. Rust manages execution and the host supplies a separate Python interpreter process for selected requests.
 
-host は固定絶対 path、正確な `major.minor.patch`、実行 file SHA-256 を供給する。builder と backend の双方で hash を検査し、sandbox 内で版を照合してから `-I -B` で script を実行する。初期構成では host が `/usr` の read-only runtime tree に interpreter・標準 library・必要 package を事前準備する。tree 外の単体実行 file も read-only bind できるが、任意の venv／外部 library tree の自動検出・取得・mount は行わない。
+The host supplies a pinned absolute path, exact `major.minor.patch` version, and executable SHA-256. Builder and backend both verify the hash. The sandbox checks the version before running the script with `-I -B`. The host prepares the interpreter, standard library, and packages in a read-only `/usr` tree. Individual executables outside that tree can be bound read-only. Virtual environments and external library trees require explicit preparation.
 
-`freeze_workspace` で固定した `input` と `input_files` を `PythonRuntime.request((snapshot, files), script, output_paths, limits, PreparedOnly)` へ渡し、通常の `Runtime.execute_backend` を呼ぶ。`merge_process_copy` が元 snapshot の CAS で保存を行う。Python 成功、成果物回収、Workspace 保存完了、停止、削除は別 receipt である。保存競合を成功にせず、出力 copy は管理 record に保持する。
+Pass the pinned `input` and `input_files` from `freeze_workspace` to `PythonRuntime.request((snapshot, files), script, output_paths, limits, PreparedOnly)` and call `Runtime.execute_backend`. `merge_process_copy` saves using the original snapshot CAS. Python success, collection, Workspace save, stop, and deletion have separate receipts. A save conflict preserves the output copy in the management record.
 
-`PreparedOnly` が既定で network deny、資格情報なし、事前に用意した package／環境だけを使う。wheel の取得・pip install は実装しない。`Fetch { network_allow, credential_scopes, budget_micro_usd, deadline_ms }` は将来の方針型であり、現実装は必ず `PYTHON_DEPENDENCY_FETCH` で拒否する。後続実装にも通常の予約・network・資格情報・資源・期限・費用管理を適用する。
+`PreparedOnly` is the default and uses preinstalled packages without network or credentials. `Fetch { network_allow, credential_scopes, budget_micro_usd, deadline_ms }` is a policy type reserved for future use. It currently rejects with `PYTHON_DEPENDENCY_FETCH`. Future fetching would require the same reservation, network, credential, resource, deadline, and cost controls.
 
-### GitHub-hosted CIの受入境界
+### GitHub-hosted CI acceptance boundary
 
-- state root（`RUNTRELL_LINUX_STATE_ROOT`）とその全祖先directoryは、管理helperのuidが **CAP_DAC_OVERRIDEなしで** 辿れる必要がある。bubblewrapはpayload用のuser namespaceへ移った後にscratchのsource pathを解決するため、ownerの異なるhome配下（例：GitHub-hosted runnerの `/home/runner`、mode 0750）に置くと `Can't find source path ... Permission denied` で起動できない（2026-10-25の初回Hosted CIで観測）。CIでは `/var/lib/runtrell-ci-state`（root所有、0700）を使う。本番でも同じ条件を満たす場所に置く。
+- The management UID must be able to traverse the state root (`RUNTRELL_LINUX_STATE_ROOT`) and every ancestor without CAP_DAC_OVERRIDE. Bubblewrap resolves the scratch source after entering the payload user namespace. On 2026-10-25, a hosted runner with a mode 0750 home produced `Can't find source path ... Permission denied`. CI uses `/var/lib/runtrell-ci-state` owned by root with mode 0700. Production needs the same traversal property.
 
-[公開CI](../../.github/workflows/ci.yml)は標準`ubuntu-24.04` VMの独立した実隔離jobを使う。通常の契約jobは使い捨てPostgreSQL 18 serviceを使い、Python feature有無でunit/integration/doctest・公開example・trace/hashを確認する。macOSは標準`macos-latest`上のSeatbelt実隔離jobを使う。Self-hosted、larger runner、有料cache拡張、private接続・秘密情報は使わない。
+[Public CI](../../.github/workflows/ci.yml) uses a separate real-isolation job on `ubuntu-24.04`. Standard contract jobs use a disposable PostgreSQL 18 service and run unit, integration, documentation, public example, trace, and hash checks with and without Python. Seatbelt runs separately on `macos-latest` using hosted runners and public dependencies.
 
-Linuxの管理側はsudoで専用`/sys/fs/cgroup/runtrell-ci` subtreeを作り、親と専用subtreeの`cpu memory pids` controllerを有効化する。専用subtreeには管理processを置かず、backendがoperation単位の子groupへhelperを参加させる。LinuxBackendを保持する管理supervisorにはhost mount namespaceのCAP_SYS_ADMINが必要で、backend自身が要求disk枠のtmpfsをmount/unmountする。runtrell-exec-limitはその子として起動し、cgroup参加・入力staging・rlimit・bubblewrapへのexecを担当する。Rustのbuildは通常userで行い、実試験の管理処理だけsudoで実行する。
+Linux CI creates `/sys/fs/cgroup/runtrell-ci` with sudo and enables `cpu memory pids` in the parent and delegated subtree. The management process stays outside the delegated subtree. The backend joins helpers to per-operation child groups. Its supervisor needs host-mount-namespace CAP_SYS_ADMIN to mount and unmount the requested tmpfs. The child `runtrell-exec-limit` joins the cgroup, stages input, configures rlimits, and execs bubblewrap. Rust builds as the ordinary user. Only isolation test management uses sudo.
 
-payloadの権限は管理側と別。bubblewrapの`--unshare-user`を必須とし、uid/gid 65534、`--cap-drop ALL`、helperの`no_new_privs`、追加userns禁止、read-only runtime、network分離を適用する。管理領域・資格情報・cgroup FSは公開しない。`linux_payload_has_no_privileges`はpayloadの実行、uid/gid、全5種のcapability集合が0、NoNewPrivs=1、管理側と異なるuser namespaceを照合する。共有kernelの脆弱性に対するVM相当の防御を意味しない。
+The payload runs with `--unshare-user`, UID and GID 65534, `--cap-drop ALL`, helper `no_new_privs`, disabled nested user namespaces, read-only runtime, and isolated networking. It cannot access management state, credentials, or cgroup FS. `linux_payload_has_no_privileges` requires actual execution, the expected UID and GID, zero in all five capability sets, NoNewPrivs=1, and a user namespace distinct from management. The host kernel remains shared.
 
-`xtask isolation-tests linux default|python`が必須名の正本。integrationはdefault 9件、Python有効10件（既存の環境拒否・遅延helper拒否2件を含む）。`xtask isolation-tests linux-acquisition default|python`のtest-only取得crash unit 3件も、各featureで必須とする（合計default 12件／Python 13件）。CIは各試験を`--exact --include-ignored --test-threads=1`で独立実行し、一覧と名前ごとのlibtest `ok`、1 passed / 0 failed / 0 ignoredを`xtask isolation-results`で照合する。必須名の欠落・追加未登録・skip・失敗・空の実行結果を拒否する。Crash試験の子processの不完全な出力は通常のlibtest capture内に保持され、`CANCELLED_BEFORE_JOIN`等のstderrを成功試験として数えない。異なるfeatureの件数も混ぜない。macOSは`cargo test -p runtrell --test execution -- --ignored`でSeatbelt 2件を同様に照合する。
+`xtask isolation-tests linux default|python` lists 9 default and 10 Python integration tests, including environment and delayed helper rejection. `xtask isolation-tests linux-acquisition default|python` lists three required acquisition-crash unit tests per feature, for totals of 12 and 13. CI runs each independently with `--exact --include-ignored --test-threads=1`. `xtask isolation-results` verifies named `ok` results and exactly one pass, zero failures, and zero ignored tests per run. It rejects missing or unregistered names, skips, failures, and empty results. Child crash output stays in libtest capture. Lines such as `CANCELLED_BEFORE_JOIN` do not count as results. Feature suites are checked separately. macOS verifies two Seatbelt tests with `cargo test -p runtrell --test execution -- --ignored`.
 
-既存のbaseline実行・CPU閾値・OOM・PID quota・ENOSPC・出力上限・network/書込み拒否・子孫停止・別process停止後の再発見・冪等回収・Python成果物保存のassertionは維持する。環境変数不足は成功returnせず失敗する。CIの結果照合だけでは将来追加される早期returnを検出できないため、payload実行と制限発動のassertionも必須条件である。
+Required assertions cover baseline execution, CPU threshold, OOM, PID quota, ENOSPC, output limits, network and write denial, descendant stop, rediscovery after another process stops, idempotent reclamation, and Python artifact save. Missing environment settings fail the suite. The tests assert payload execution and actual enforcement in addition to named result checks.
 
-本改訂のHosted runは未実行・未確認。過去のHosted成功・失敗は対応する固定commitの証拠であり、この未commit差分の成功へ読み替えない。本macOS sandboxではLinux実隔離を実行せず、Docker操作もしない。Seatbeltは入れ子sandboxの適用拒否により実隔離をローカル検証できない。修正後はHostedの各必須名と結果を確認する。
+Production acceptance independently verifies the kernel, immutable runtime, delegation, tmpfs authority, durable management filesystem, mount namespace, and reclamation from another management process. It also verifies real provider usage and cost reconciliation. DB kill, power loss, failover, and sustained load remain unverified. Hosted runs establish the contract only on their recorded revision and infrastructure.
 
-Hosted成功後も、本番構成のkernel・immutable runtime・委譲設定・tmpfs権限・耐久管理FS・mount namespace・別管理processからの回収、実provider usage/費用との整合は別途受入が必要。DB kill・電源断・failover・長時間負荷も未検証。公開CI成功は利用側の統合受入や有料操作の実行許可を意味しない。
+### Linux production supervisor and acceptance criteria
 
+The trusted boundary comprises the supervisor embedding LinuxBackend and its `runtrell-exec-limit` and bubblewrap children. The supervisor mounts scratch directly and needs more than cgroup delegation. A host-supplied management binary can run from a systemd unit's `ExecStart` with pinned paths for cgroup root, state root, helper, and launcher, plus authenticated requests, an executable allowlist, and limits. The supervisor starts the helper as a child with no setuid bit. Keep the management service, helper control arguments, records, and cgroup root inaccessible to the payload.
 
-### Linux本番管理processと受入条件
+Use a dedicated service identity, mode 0700 state directory, and a subtree with `Delegate=cpu memory pids`. Keep the supervisor outside per-operation groups. Grant management CAP_SYS_ADMIN in the mount namespace and only powers needed for bubblewrap, UID/GID mapping, signaling, and file ownership. Bound capabilities with `CapabilityBoundingSet` or equivalent. Verify the minimum set against the service identity, kernel, and bubblewrap version. Recovery processes must join the same mount namespace when using `PrivateMounts` or an equivalent. The state root must remain traversable when bubblewrap drops privileges.
 
-現実装の信頼境界はLinuxBackendを組み込んだ管理supervisorと、その子の`runtrell-exec-limit`・bubblewrapである。mountをhelperへRPC委譲する機構は実装していない。supervisorを非特権の通常アプリと同じprocessへ組み込んで、cgroup委譲だけで動くとは扱わない。hostが用意する管理binaryをsystemd unitのExecStartから起動し、cgroup root・state root・helper/launcherの固定path、認証済みhost要求とexecutable allowlist・上限値を与える。管理supervisorがhelperを子processとして起動し、payloadはhelperを管理口として起動しない。helperをsetuid化せず、payloadから管理サービス・helperの管理引数・record/cgroup rootへアクセスできない配置にする。
+Production payloads require a user namespace, UID and GID 65534, empty capability sets, no_new_privs, disabled nested user namespaces, isolated networking, and read-only runtime. Mount management stays outside the payload. Validate the intended production privileges in a dedicated Linux environment using these checks.
 
-本番ではsystemd等で専用サービスidentity、管理state directory（0700）、`Delegate=cpu memory pids`の専用cgroup subtreeを用意し、supervisorをoperation子groupへ入れない。管理サービスにはmount/unmountを行うnamespace内のCAP_SYS_ADMINと、選択したbubblewrap・uid/gid mapping・signal・ファイル所有権操作に必要な権限だけを与える。CapabilityBoundingSet等で上限を設け、秘密情報・ネットワーク・他サービスの管理権限を与えない。CAP_SYS_ADMINだけで全配布環境が成立することは未実証であり、サービスidentity・kernel・bubblewrap版に合わせて必要権限を検証する。`PrivateMounts`等でmount namespaceを分ける場合、復旧管理processも同じnamespaceへ接続しなければならない。state rootはbubblewrapが権限を落とした後も辿れる管理配置に置く。
+- Compile `cargo test -p runtrell --test linux_execution --no-run`, adding `--features python` for that configuration.
+- Set `RUNTRELL_LINUX_TEST=1`, `RUNTRELL_CGROUP_ROOT`, and `RUNTRELL_LINUX_STATE_ROOT` in a dedicated environment with cgroup v2, mount authority, user namespaces, and an immutable runtime.
+- Run each test from `cargo run -p xtask -- isolation-tests linux default` (or `python`) using `--exact NAME --include-ignored --test-threads=1`. The `stopped` helper checks CPU and PID release while Memory and Disk remain reserved. `destroyed` checks Memory and Disk release after unmount and cgroup deletion. The controller waits for complete reclamation.
+- Confirm eight concurrent Runs execute and reclaim independently with `linux_concurrent_runs_reclaim_independently`.
 
-payloadにはuser namespaceを必須とし、uid/gid 65534、capability全集合0、no_new_privs、追加userns禁止、network分離とread-only runtimeを適用する。host mount管理権限はpayloadへ渡さない。privileged DockerやsudoのHosted VMで成功しても、最小権限の本番systemd構成が実証されたことにはならない。この変更のLinux実試験は未実行で、管理側の実行担当が次を確認する。
+### Reclaiming partial acquisitions (REC-05/06 and SBX-07)
 
-- `cargo test -p runtrell --test linux_execution --no-run`（Python構成は`--features python`も付ける）。
-- cgroup v2・host mount権限・userns・immutable runtimeを備えた専用環境で、`RUNTRELL_LINUX_TEST=1`、`RUNTRELL_CGROUP_ROOT`、`RUNTRELL_LINUX_STATE_ROOT`を設定する。
-- `cargo run -p xtask -- isolation-tests linux default`（またはpython）が返す各試験を`--exact NAME --include-ignored --test-threads=1`で実行する。`stopped`はCPU/PID解放とMemory/Disk未解放を、`destroyed`はunmount・cgroup削除後のMemory/Disk解放を検査する。全回収まで待つcontroller契約は維持する。
-- `linux_concurrent_runs_reclaim_independently`で8 Runの並行実行・回収を確認する。
+After the ExecutionLedger commits acquisition intent, the backend records the owning Run, operation, pinned request, planned cgroup name, scratch path, and resource set before creation. It uses fsync, rename, and directory fsync and syncs the root after creating a child directory. Stable identity derives from Run and operation, so repeat acquisition does not create another environment.
 
-### 取得途中の孤立実体回収（REC-05/06・SBX-07）
+Dedicate the state root and delegated cgroup subtree to this backend. Prevent third-party creation, replacement, and reuse from a different state root. Recovery requires the same boot and mount namespace. The intent pins boot ID and mount namespace inode and quarantines mismatches. Within this ownership boundary, the backend can verify a planned cgroup that was created before its inode was saved. For scratch, it checks the planned path, operation-specific tmpfs source, and filesystem type. Any saved inode or mount ID must match.
 
-ExecutionLedgerのintent保存完了後、backendは実体作成前に所有Run・operation・固定request・予定cgroup名・scratch path・資源集合を含む事前recordをfsync/rename/directory fsyncで保存する。state rootの新規子directoryも親をfsyncする。安定IDはRunとoperationから決め、同じoperationを再取得しても新しい実体を作らない。
+Inventory distinguishes partial acquisition intents, including cases where no resources exist yet, from Unknown records with missing intent, corruption, or identity mismatches. A management worker obtains the current owner fence, reconciles Run, operation, and request with `ExecutionLedger.pending`, and records missing identities under the operation lock before stop and destroy. Partial acquisitions are cleanup-only and incomplete staging is never collected as output. Confirmed absence can release CPU and PID. Memory, Disk, and Volume require verified unmount, scratch removal, and cgroup deletion. Recovery is restartable and idempotent. Unknown ownership keeps resources quarantined and reserved.
 
-hostはstate rootと委譲cgroup subtreeをこのbackend専用に管理し、第三者の作成・置換・同じ領域を異なるstate rootから利用することを禁止する。同じboot・mount namespaceで再起動する。事前recordにboot IDとmount namespace inodeを保存し、変更時は隔離する。これがinode保存前のcgroupを予定名と事前intentから照合する信頼境界であり、名前だけで任意のhost cgroupを採用する契約ではない。scratchは予定pathに加え、operation由来のtmpfs sourceとfilesystem種別を照合する。保存済みinode/mount IDがある場合は一致を必須とし、異なる世代を採用しない。
+`linux_acquisition_crash_after_cgroup`, `linux_acquisition_crash_after_mount`, and `linux_acquisition_crash_before_identity_record` exit a test child at acquisition boundaries. A fresh backend must rediscover, reconcile the ledger, stop, unmount, delete, issue receipts, and tolerate duplicate reclamation. Fault injection is test-only. Linux execution evidence is still required before unattended production use of this backend. Model generation and regular tools without code execution have separate acceptance criteria.
 
-inventoryは取得途中のintent付き実体（実体未作成も含む）と、intentなし・破損・識別不一致のUnknown隔離を区別する。管理Workerは現行owner fenceを得てExecutionLedger.pendingのRun・operation・requestとreconcileし、operation lockの下で不足する識別情報を保存してからstop/destroyする。取得途中の記録は実行再開せず回収専用とし、未完了stagingのscratchを保存済み成果物として回収しない。実体なしを確認できる取得途中だけCPU/PIDの停止receiptを出せる。Memory/Disk/Volumeはunmount・scratch削除・cgroup削除の確認後に解放する。途中再起動と重複回収に耐える。所有不明は削除・別Run再割当せずUnknown報告と予約保持を続ける。
+### macOS descendant execution
 
-`linux_acquisition_crash_after_cgroup`、`linux_acquisition_crash_after_mount`、`linux_acquisition_crash_before_identity_record`は子processを境界でexitさせ、新backendによる再発見・ledger照合・停止・unmount・削除・資源receipt・重複回収を検査する。テスト専用の故障注入であり、本番binaryに環境変数によるexit経路を入れない。実装済み・Linux未実行。Linuxの実行証拠を取得してこの受入を完了するまでは、このbackendの無人本番運用を有効化しない。コード実行を使わないモデル生成・通常tool処理は別の有効化条件として扱う。
+Seatbelt denies fork. macOS ProcessBackend rejects `ExecutionRequest.requires_descendants=true` with Unsupported before acquiring resources. `real_isolation_loop_output_fork_env_and_workspace_boundaries` verifies rejection and lack of acquisition. Its Linux fork branch verifies a numeric PID in `child.pid` and confirms descendant stop. Seatbelt also denies undeclared fork attempts. Declaring descendants does not relax isolation.
 
-### macOSの子孫実行能力
+## rt-5: Agent-facing ExecutionTool
 
-Seatbeltのfork拒否は維持する。`ExecutionRequest.requires_descendants=true`を指定した要求は、macOS ProcessBackendで取得前にUnsupportedとなる。macOSの子process一括回収は提供しない。必須CI試験`real_isolation_loop_output_fork_env_and_workspace_boundaries`は、この明示拒否と環境未取得を確認し、子孫回収の成功を主張しない。同じ試験のLinux fork経路はchild.pidの存在・数値PID・停止を必須にする。要求を宣言しないpayloadがforkしてもSeatbeltが拒否する。`requires_descendants`は隔離を緩める設定ではない。
+The optional `execute` tool accepts `{program:{Process:{executable,args}},files:[...],outputs:[...]}`. The host pins executable and argument policy (`ArgumentPolicy::Any` or a finite `Exact` allowlist), isolation, resources, timeout, output, reservation, and summary size in `ExecutionToolConfig`. Model input cannot change those settings. With the Python feature, it also accepts `{program:{Python:{script:"job.py"}},files:["job.py"],outputs:[...]}` and uses the executable, version, and hash pinned through `ExecutionTool::python(PythonRuntime)`. The script is a selected Workspace file. Dependencies and credentials are not provisioned automatically.
 
-## rt-5：Agentから呼べるExecutionTool
+Common dispatch first checks authorization and atomically reserves Sandbox capacity and hierarchical budgets, operation intent, and Run and tool deadlines. Acquisition follows input pinning and ExecutionLedger intent persistence. Start rechecks owner fence, Run state, policy, and cancellation and requires `backend.supports` for all limits. Construction, ToolSet selection, and ordinary Run admission allocate no environment.
 
-任意の公開Toolとして`execute`を提供する。入力は`{program:{Process:{executable,args}},files:[...],outputs:[...]}`。実行fileと引数の方針（`ArgumentPolicy::Any`または`Exact`の有限allowlist）・隔離/資源/時間/出力量・予約・要約サイズはhostの`ExecutionToolConfig`に固定し、モデル入力から変更できない。Python feature有効時は`{program:{Python:{script:"job.py"}},files:["job.py"],outputs:[...]}`も受理し、hostが`ExecutionTool::python(PythonRuntime)`で固定した実行物/版/hashを使う。scriptは選択したWorkspace fileで、依存取得や認証情報を自動供給しない。
+The existing controller coordinates stop observations, resource receipts, deletion, and cost settlement. Accepted or Pending operations hold reservations until every receipt arrives. Recovery looks up the original operation without replacement or replay. A Ready environment after a lost acquisition reply can be cancelled and reclaimed. A current owner can clean up after cancellation or expiry. Stale owners are rejected.
 
-共通dispatchが現在の認可、Sandbox枠と階層予算の原子予約、operation intent、Run/tool期限を先に管理する。Toolが選択入力を固定しExecutionLedgerへintentを保存した後だけacquireする。取得後は現在のowner fence・Run状態・Policy・取消を再検査する。必要制限はbackend.supportsで検査し、非対応なら開始しない。constructor・ToolSet・通常Run受付で環境を作らない。
+Results carry exit status, bounded stdout and stderr previews with truncation markers, an `ArtifactRef` for full JSON output, a failure code, and Workspace save state. Model-visible envelopes report process failures and save conflicts. Execution and save succeed together only when `failure=null` and `saved=true`. Backend exit, artifact save, Workspace save, physical stop, reclamation, and business completion are separate boundaries. A save conflict after artifact creation preserves the output. Lost output, unknown cost, and unconfirmed stop cannot settle as successes.
 
-停止観測、資源別receipt、削除、費用確定は既存controllerを共用する。全receiptが揃うまでAccepted/Pendingと予約を保持する。復旧lookupは元operationを照会し、代替環境の取得・payload再実行を行わない。応答喪失後にReadyのまま残った環境も取消・回収へ進める。取消・期限切れでも有効ownerによるcleanupは進めるが、古いownerの操作は拒否する。
-
-結果はexit、stdout/stderrの有界previewとtruncated表示、全出力JSONのArtifactRef、失敗code、Workspace保存状態を返す。process失敗や保存競合もモデルが判断できる結果envelopeであり、`failure=null`かつ`saved=true`だけが実行・保存成功。backendの終了、Artifact保存、Workspace保存、停止、回収、業務確定は同一視しない。Artifact作成後の保存競合では出力を保持する。保持不能・費用不明・停止未確認は成功として精算しない。
-
-`linux_execution_tool_saves_and_reclaims`と`macos_execution_tool_saves_and_reclaims`は選択入力→実backend→成果物CAS→Artifact→全資源回収を確認するignore試験。CIの必須名一覧に追加した。Linux default 9件/Python 10件と取得crash 3件、macOS 2件。新しい実backend試験の実行結果は別途受入が必要であり、コンパイル成功を実隔離成功としない。
+`linux_execution_tool_saves_and_reclaims` and `macos_execution_tool_saves_and_reclaims` are ignored by default and required by CI. They cover selected input, real backend execution, artifact and Workspace CAS, and full reclamation. Linux requires 9 default or 10 Python integration tests plus three acquisition-crash tests. macOS requires two tests. Acceptance requires recorded execution for the target platform.

@@ -128,7 +128,7 @@ const SCHEMA_TABLES: [&str; 17] = [
     "executions",
     "service_runs",
 ];
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 
 impl PgStore {
     fn new(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
@@ -193,17 +193,19 @@ impl PgStore {
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
-        if has_config {
-            let version: Option<i32> = sqlx::query_scalar(&format!(
+        let version: Option<i32> = if has_config {
+            sqlx::query_scalar(&format!(
                 "SELECT version FROM {}.schema_config WHERE singleton",
                 store.schema,
             ))
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| storage("PgStore::initialize", e))?;
-            if version.is_some_and(|version| version != SCHEMA_VERSION) {
-                return Err(Error::Unsupported("postgres schema".into()));
-            }
+            .map_err(|e| storage("PgStore::initialize", e))?
+        } else {
+            None
+        };
+        if version.is_some_and(|version| version != SCHEMA_VERSION) {
+            return Err(Error::Unsupported("postgres schema".into()));
         }
         sqlx::Executor::execute(
             &mut *tx,
@@ -264,6 +266,16 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| storage("PgStore::initialize", e))?;
+        // Reopening an initialized schema can overlap with reservation writes.
+        if version.is_none() {
+            sqlx::raw_sql(
+                &include_str!("../migrations/0008_accepted_external_id.sql")
+                    .replace("{{schema}}", &store.schema),
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| storage("PgStore::initialize", e))?;
+        }
         let config = capacity_value(&store.capacity);
         sqlx::query(&format!("INSERT INTO {}.schema_config(singleton,version,capacity) VALUES(true,{SCHEMA_VERSION},$1) ON CONFLICT DO NOTHING", store.schema))
             .bind(&config).execute(&mut *tx).await.map_err(|e| storage("PgStore::initialize", e))?;
@@ -355,8 +367,8 @@ impl PgStore {
             }
         }
         let has_attempt_columns: bool = sqlx::query_scalar(
-            "SELECT count(*) = 5 FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname IN ('recovery', 'approvals', 'superseded_by_outcome_retry', 'body_admission', 'releases') AND NOT attisdropped",
+            "SELECT count(*) = 6 FROM pg_attribute WHERE attrelid = to_regclass($1) \
+             AND attname IN ('recovery', 'approvals', 'superseded_by_outcome_retry', 'body_admission', 'releases', 'accepted_external_id') AND NOT attisdropped",
         )
         .bind(format!("{}.attempts", store.schema))
         .fetch_one(&mut *tx)
@@ -445,6 +457,7 @@ impl PgStore {
         if phase_retired || op.retired {
             return Ok(());
         }
+        op.validate_late_result_binding(result, c.generation)?;
         let value =
             serde_json::to_value(result).map_err(|e| storage("PgStore::retain_late_result", e))?;
         sqlx::query(&format!("INSERT INTO {}.late_results(operation,generation,worker,digest,observed_at,result) VALUES($1,$2,$3,$4,$5::text::numeric,$6) ON CONFLICT DO NOTHING", self.schema))

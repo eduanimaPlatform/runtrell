@@ -13,11 +13,6 @@ async fn lost_owner_receipt_is_recovered_from_another_container() {
     let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
         .await
         .unwrap();
-    let version: i32 = sqlx::query_scalar(&format!("SELECT version FROM {schema}.schema_config"))
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(version, 11);
     let owner = Owner::initialize(pool.clone(), &schema).await;
     let mut tx = pool.begin().await.unwrap();
     let account = store

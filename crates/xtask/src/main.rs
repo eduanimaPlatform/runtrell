@@ -134,7 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap()
                 .trim_end()
                 .to_string();
-            out.push_str("\n\n<!-- generated-contracts -->\n## Rust契約定義\n\n`cargo run -p xtask -- api-doc`で公開ソースから生成。型の全保存フィールド、Result/Errorとenumは[api.rs](../../crates/runtrell/src/api.rs)を参照する。以下は同じ正本の抜粋であり独立した仕様ではない。\n\n```rust\n");
+            out.push_str("\n\n<!-- generated-contracts -->\n## Rust API contracts\n\nGenerated from the public Rust source by `cargo run -p xtask -- api-doc`. See [api.rs](../../crates/runtrell/src/api.rs) for the complete field, result, error, and enum definitions.\n\n```rust\n");
             for name in [
                 "RunSpec",
                 "ContinuationPolicy",

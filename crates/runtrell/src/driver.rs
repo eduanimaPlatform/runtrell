@@ -156,6 +156,17 @@ impl<
         Ok(policy)
     }
 
+    async fn current_attempt(&self, c: &Claim, op: &Operation) -> Result<Operation> {
+        match bx(|| self.store.operation(&c.run, &op.request.key)).await? {
+            Some(current) if current.id == op.id => Ok(current),
+            _ => bx(|| self.store.list_operations(&c.run))
+                .await?
+                .into_iter()
+                .find(|current| current.id == op.id)
+                .ok_or(Error::Conflict),
+        }
+    }
+
     async fn persist_result(
         &self,
         c: &Claim,
@@ -169,13 +180,21 @@ impl<
             // cannot commit yet. A successor can retry without provider I/O.
             bx(|| self.store.observe_result(c, &op.id, result.clone(), now)).await?;
         }
-        match bx(|| self.store.record(c, &op.id, result.clone(), now)).await {
-            Ok(()) | Err(Error::UsageUnknown) => {}
-            Err(e) => return Err(e),
+        let conflicted = match bx(|| self.store.record(c, &op.id, result.clone(), now)).await {
+            Ok(()) | Err(Error::UsageUnknown) => false,
+            Err(Error::Conflict) => true,
+            Err(error) => return Err(error),
+        };
+        let current = bx(|| self.current_attempt(c, op)).await?;
+        if conflicted
+            && (current.validate_result_binding(&result).is_err()
+                || (!current.settled && current.can_adopt_result(&result)))
+        {
+            return Err(Error::Conflict);
         }
         self.observe_start(&c.run);
         bx(|| self.observe_operation(op)).await;
-        Ok(result)
+        current.preferred_result().cloned().ok_or(Error::Conflict)
     }
     async fn model_budget(&self, c: &Claim, input: u64) -> Result<(u64, Amount)> {
         let r = bx(|| self.store.check(c, self.clock.now(), true)).await?;
@@ -669,10 +688,16 @@ impl<
                     .authorize(&run, &op.request.target, permission)?;
             }
             self.remember_lookup_failure(c, &op, &found).await?;
-            if let Lookup::Found(result) = found
-                && Self::can_adopt_lookup_result(&op, &result)
-            {
-                self.persist_result(c, &op, result).await?;
+            match found {
+                Lookup::Found(result) if Self::can_adopt_lookup_result(&op, &result) => {
+                    self.persist_result(c, &op, result).await?;
+                }
+                Lookup::Unknown | Lookup::Unavailable(_) | Lookup::Found(_)
+                    if op.request.kind == OperationKind::Tool =>
+                {
+                    boxed(|| self.tool_recovery_boundary(c, &op)).await?;
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -1098,7 +1123,7 @@ impl<
                 let accepted_model = matches!(
                     op.request.kind,
                     OperationKind::Model | OperationKind::Compaction
-                ) && op.accepted_remote_id().is_some();
+                ) && op.accepted_external_id.is_some();
                 if accepted_model
                     && matches!(
                         found,
@@ -1124,20 +1149,25 @@ impl<
                     .await?;
                     return Err(Error::UsageUnknown);
                 }
-                let known = [op.unsettled_result.as_ref(), op.result.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .find(|result| {
-                        result.ambiguity().is_none()
-                            && !(accepted_model
-                                && matches!(result, ExternalResult::Accepted { .. }))
-                    });
-                match (found, known) {
-                    (Lookup::Found(result), _) if Self::can_adopt_lookup_result(&op, &result) => {
+                let found = match found {
+                    Lookup::Found(result) if Self::can_adopt_lookup_result(&op, &result) => {
                         return boxed(|| self.persist_result(c, &op, result))
                             .await
                             .map(Some);
                     }
+                    found => found,
+                };
+                if op.request.kind == OperationKind::Tool {
+                    op = bx(|| self.current_attempt(c, &op)).await?;
+                    if op.settled {
+                        return op.result.clone().map(Some).ok_or(Error::Conflict);
+                    }
+                }
+                let known = op.preferred_result().filter(|result| {
+                    result.ambiguity().is_none()
+                        && !(accepted_model && matches!(result, ExternalResult::Accepted { .. }))
+                });
+                match (found, known) {
                     (Lookup::Unavailable(LookupFailure::PermissionDenied), Some(_))
                         if op.request.kind == OperationKind::Sandbox =>
                     {
@@ -1164,7 +1194,7 @@ impl<
                         .await
                         {
                             if error == Error::UsageUnknown {
-                                boxed(|| self.record_unconfirmed(c, &op)).await?;
+                                return boxed(|| self.unresolved_dispatch(c, &op)).await;
                             }
                             return Err(error);
                         }
@@ -1184,8 +1214,7 @@ impl<
                         return Err(Error::Pending("external reconciliation".into()));
                     }
                     (Lookup::Unknown | Lookup::Unavailable(_) | Lookup::Found(_), None) => {
-                        boxed(|| self.record_unconfirmed(c, &op)).await?;
-                        return Err(Error::UsageUnknown);
+                        return boxed(|| self.unresolved_dispatch(c, &op)).await;
                     }
                 }
                 Ok::<Option<ExternalResult>, Error>(None)
@@ -1440,16 +1469,61 @@ impl<
     }
 
     fn can_adopt_lookup_result(op: &Operation, result: &ExternalResult) -> bool {
-        if result.ambiguity().is_some() || !op.request.matches_extension_receipt(result) {
-            return false;
+        let lookup_evidence = result.ambiguity().is_none_or(|outcome| {
+            op.request.kind == OperationKind::Tool
+                && matches!(
+                    outcome.operation_boundary(),
+                    Some(OperationBoundary::CommitReplyLost | OperationBoundary::ReceiptUnverified)
+                )
+        });
+        lookup_evidence
+            && op.validate_result_binding(result).is_ok()
+            && op.request.matches_extension_receipt(result)
+            && (op.can_adopt_result(result) || op.additional_acceptance(result).is_some())
+    }
+
+    async fn tool_recovery_boundary(
+        &self,
+        claim: &Claim,
+        op: &Operation,
+    ) -> Result<Option<ExternalResult>> {
+        if let Some(saved) = op.preferred_result() {
+            return Ok(saved
+                .ambiguity()
+                .and_then(AmbiguousOutcome::operation_boundary)
+                .map(|_| saved.clone()));
         }
-        match op.unsettled_result.as_ref().or(op.result.as_ref()) {
-            Some(ExternalResult::Applied { .. }) => {
-                matches!(result, ExternalResult::Applied { .. })
+        if !op.before_body()
+            && op
+                .send_generation
+                .is_some_and(|generation| generation < claim.generation)
+        {
+            let result = ExternalResult::operation_unknown(
+                op.id.clone(),
+                op.request.attempt,
+                OperationBoundary::DispatchInterrupted,
+            );
+            return self.persist_result(claim, op, result).await.map(Some);
+        }
+        Ok(None)
+    }
+
+    async fn unresolved_dispatch(
+        &self,
+        claim: &Claim,
+        op: &Operation,
+    ) -> Result<Option<ExternalResult>> {
+        if op.request.kind == OperationKind::Tool {
+            if let Some(result) = self.tool_recovery_boundary(claim, op).await? {
+                return Ok(Some(result));
             }
-            Some(ExternalResult::Failed { .. }) => matches!(result, ExternalResult::Failed { .. }),
-            _ => true,
+            if op.result.is_none() && op.unsettled_result.is_none() {
+                return Err(Error::Pending("external reconciliation".into()));
+            }
+        } else {
+            self.record_unconfirmed(claim, op).await?;
         }
+        Err(Error::UsageUnknown)
     }
 
     async fn record_unconfirmed(&self, claim: &Claim, op: &Operation) -> Result<()> {
@@ -1758,13 +1832,16 @@ impl<
         let ambiguity = operations
             .iter()
             .filter(|op| !op.retired && !op.superseded_by_outcome_retry)
-            .find_map(|op| {
-                [op.result.as_ref(), op.unsettled_result.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .find_map(ExternalResult::ambiguity)
-            });
-        Ok(ambiguity.map(|outcome| Terminal::OutcomeUnknown(format!("{:?}", outcome.reason()))))
+            .find_map(|op| op.preferred_result().and_then(ExternalResult::ambiguity));
+        Ok(ambiguity.map(|outcome| {
+            let summary = match outcome.evidence() {
+                AmbiguityEvidence::OperationBoundary { .. } => {
+                    "operation outcome unresolved".into()
+                }
+                _ => format!("{:?}", outcome.reason()),
+            };
+            Terminal::OutcomeUnknown(summary)
+        }))
     }
 
     async fn finish_drive(
@@ -2208,6 +2285,7 @@ impl<
             .await?;
             return bx(|| self.complete_phase(c)).await;
         }
+        bx(|| self.store.finalization_allowed(c, self.clock.now())).await?;
         let finalizer = self.finalizer.clone();
         let completion =
             tokio::task::spawn_blocking(move || finalizer.finalize(&current, output, receipt))
@@ -2242,6 +2320,7 @@ impl<
         let phase = &run.active_phase().ok_or(Error::Conflict)?.id;
         let claim = run.owner.clone().ok_or(Error::OwnershipLost)?;
         let operation_id = digest(&serde_json::json!(["phase_completion", run.handle, phase]));
+        bx(|| self.store.finalization_allowed(c, self.clock.now())).await?;
         let finalizer = self.finalizer.clone();
         let confirmation = tokio::task::spawn_blocking(move || {
             finalizer.complete_phase(&claim, &operation_id, &run, &output, &receipt)?;

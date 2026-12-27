@@ -1,8 +1,8 @@
 # Runtrell API (control schema 1, data schema 4)
 
-依存は host → `runtrell` → `runtrell-protocol`。fake host → `runtrell-testkit` → `runtrell`。新規コードはApache-2.0。crate名は実行機構、判断protocol、試験接続の責務を示す作業名で、registry名の取得を意味しない。protocolの型はruntime APIで再exportしない。
+Hosts depend on `runtrell`, which depends on `runtrell-protocol`. Test hosts use `runtrell-testkit`, which depends on `runtrell`. New code is Apache-2.0. These crate names describe their runtime, decision protocol, and test integration roles. The runtime API keeps protocol types internal.
 
-公開Rust型・traitの正本は `crates/runtrell/src/api.rs`。RunSpecはtenant、principal、重複request key、入力/目的、共有account、親、任意sessionと期待context版、根拠版、設定版、任意deadlineを固定する。RunHandleはtenant付きID。ToolContextは信頼済みdriverがclaimと固定descriptorから作る。model/toolが操作IDや権限を選び直さない。
+The public Rust types and traits are defined in [api.rs](../../crates/runtrell/src/api.rs). RunSpec pins the tenant, principal, idempotency key, input and purpose, shared account, parent, optional Session and expected context revision, basis revision, configuration revision, and optional deadline. RunHandle carries a tenant-scoped ID. The trusted driver constructs ToolContext from the claim and pinned descriptor. Operation identity and permissions stay fixed for models and tools.
 
 `ControlStore` combines Run, operation, budget, and scheduling contracts.
 `OperationStore::begin` checks the owner, cancellation, deadline, and account
@@ -14,78 +14,86 @@ clock with admission locks held and saves the timestamp with the attempt.
 `record` commits the operation result and any settlement against the saved
 accounts atomically. Store adapters must preserve these transaction boundaries.
 
-`RunStore::admit_child(claim, operation_key, spec, now)` は親のowner/generation/leaseをfenceし、固定spec照合、子Runとqueue、ChildRun slot、親操作への子Run IDの保存を一つの原子操作で確定する。Memoryは一つのlock、PostgreSQLは一つのtransactionを使う。同じ親・操作key・tenantと固定specは同じ子を返し、口座・configを含む入力specの相違はConflict。再呼出しも現在の親claimを必要とする。新規作成は非終端・未取消し・絶対期限・tenant・口座・sessionを追加検査する。フェーズ付きの親では操作keyを現在のフェーズのみに解決し、精算済みの子も開いているフェーズ内でだけ再取得する。フェーズなしの親では既存の同一要求を取消し・期限後も返す。異内容はConflictとする。
+`RunStore::admit_child(claim, operation_key, spec, now)` fences the parent's owner, generation, and lease. It checks the pinned spec and atomically creates the child Run and queue entry, reserves a ChildRun slot, and records the child Run ID on the parent operation. Memory uses one lock and PostgreSQL uses one transaction. A retry with the same parent, operation key, tenant, and pinned spec returns the same child and still needs the current parent claim. Differences in the supplied spec, including account or configuration, return `Conflict`. New admissions also check terminal state, cancellation, absolute deadline, tenant, account, and session. For phased parents, resolution is scoped to the current phase, which must be open even to retrieve a settled child. For unphased parents, identical admissions remain retrievable after cancellation or expiry.
 
-`spawn_child` は現在のpolicyを検査してadmit_childを呼ぶ。受付時に親の口座と短い方の期限を継承し、親と操作keyで子の受付identityを分離する。呼出し時のspecのdigestを親操作に固定保存するため、継承で同じ実効値になる変更もConflictとなる。ChildRunは外部Provider操作ではなく、dispatch/mark_pending_send/lookupによる送信・Unknown・再送を使わない。OperationStore::beginはChildRunをInvalidで拒否し、汎用dispatchへ渡しても外部adapter/lookupを呼ばない。確定した子Run IDを使って待機し、子の終端・停止/cleanup確認・費用精算がそろってから、受付操作のゼロ費用精算でChildRun slotを一回解放する。子の有料attemptは通常どおり予約・精算する。外部ProviderのUnknown契約は変わらない。
+`spawn_child` checks current policy before calling `admit_child`. The child inherits the parent's account and the earlier deadline. Its admission identity is scoped to the parent and operation key. The parent operation pins a digest of the supplied spec, so even edits that produce the same inherited values conflict. `OperationStore::begin` rejects ChildRun with `Invalid`. Generic dispatch makes no external adapter or lookup calls for ChildRun. The caller waits using the committed child Run ID. Once the child is terminal, stop and cleanup are confirmed, and costs are settled, zero-cost settlement of the admission releases the ChildRun slot once. Paid child attempts use normal reservation and settlement. External provider operations retain their usual `Unknown` contract.
 
-`Runtime::join_child(claim, operation_key)` は子の保存済みRunRecord（終端理由・出力・receipt・completionを含む）を返す。受付のAcceptedや親側のAppliedは子の成功を意味しない。Failed/Cancelled/DeadlineReached/OutcomeUnknownを成功へ変換せず、hostが返された状態と出力を採用する。子が非終端、未精算、停止/cleanup未確認ならPendingとし、親を標準Waitingへ保存する。waitは親の実行用Run slotだけを同じtransactionで解放し、ChildRunと有料operationの寿命slotは保持する。driveも未精算ChildRunがある間はモデルを呼ばず同じ待機へ戻る。Workerはqueueから子をclaim/driveし、終端後に親のjoin/driveを再開する。Run/Model/Tool/ChildRun各1・queue1・逐次Workerで進行できる。Waitingをpollするhostは現在claimをrenewするか、失効後に再claimする。
+`Runtime::join_child(claim, operation_key)` returns the child's stored `RunRecord`, including terminal reason, output, receipt, and completion. Admission `Accepted` and parent-side `Applied` describe admission only. The host consumes the returned child state and output, including `Failed`, `Cancelled`, `DeadlineReached`, or `OutcomeUnknown`. While the child is active, unsettled, or missing stop or cleanup confirmation, the result is `Pending` and the parent is stored in standard `Waiting`. The same transaction releases the parent's execution Run slot while retaining lifetime ChildRun and paid-operation slots. `drive` returns to that wait without calling the model while a ChildRun is unsettled. Workers claim and drive the child from the queue, then resume the parent's join or drive. This works with one slot each for Run, Model, Tool, and ChildRun, one queue entry, and a sequential worker. Hosts polling `Waiting` renew their claim or reclaim the Run after expiry.
 
-親子関係と共有口座はSession順序と独立である。子はSessionを継承せず、明示する場合も祖先Runと同じSessionはInvalidとして受付前に拒否する。子の成功が親の会話Sessionのcontext_revisionを進めることはない。
+Parent-child relationships and shared accounts are independent of Session ordering. Children do not inherit a Session. An explicitly supplied Session matching any ancestor is rejected with `Invalid` before admission. Child success leaves the parent Session's `context_revision` unchanged.
 
-認可位置：Agent/hostの標準起動口はRuntime::spawn_childであり、親の現在claimを読んだ後、Policy::authorize(parent, "child", "child")を**transaction開始前**に実行する。既存要求の再利用にもこの認可を省略しない。フェーズ付きの親では `spawn_child` と `join_child` に同じ論理keyを渡す。低水準の `operation` は保存用keyで検索する。join/reconcileは親のPolicyによる"reconcile"、取消しは"cancel"を再検査する。store transactionはowner/generation/lease・保存済み親/spec/tenant/口座・状態/絶対期限・Sessionの整合性を検査し、Policy/RPC/LLM/toolを呼ばない。Policyは短い同期callbackであり、外部認可が必要なhostはDB lockを取る前に接続・認可を済ませる。フェーズ付きの親への子受付は直接の `start` で行えない。RunStore/admit_child_inは信頼済みhostの低水準保存契約であってAgentの認可APIではなく、直接公開してRuntimeの認可を迂回させてはならない。host-owned transactionで利用する場合も、親に対する現在の認可を外側transactionより前に行う。認可後のowner交代・取消し・期限はstore内fenceで拒否し、認可callback中にDB lockは保持しない。
+The standard entry point for agents and hosts is `Runtime::spawn_child`. It reads the current parent claim and calls `Policy::authorize(parent, "child", "child")` **before opening the transaction**, including for retries. For phased parents, pass the same logical key to `spawn_child` and `join_child`. The low-level `operation` lookup uses the stored key. Join and reconciliation recheck the parent's `"reconcile"` permission, and cancellation rechecks `"cancel"`. The store transaction checks the owner, generation, lease, stored parent, spec, tenant, account, state, absolute deadline, and Session consistency. Policy, RPC, model, and tool calls stay outside it. Policy is a short synchronous callback. Hosts requiring external authorization complete it before acquiring DB locks. Direct `start` cannot admit a child of a phased parent. `RunStore` and `admit_child_in` are low-level persistence APIs for trusted hosts. Agent requests go through Runtime authorization. Before a host-owned transaction, authorize against the current parent. Store fences catch owner changes, cancellation, and expiry after authorization.
 
-PostgreSQL の外部 transaction 参加 API は `PgStore::{start_in, admit_child_in, create_account_in, create_account_with_policy_in, terminate_in, finalize_in}`。host の SQL と同じ `sqlx::Transaction` に書き込み、commit は host が行う。親子関係と共有口座は RunSpec で指定する。保存・失敗時の契約は [PostgreSQL](postgres.md#host-owned-transaction) を参照。
+PostgreSQL exposes `PgStore::{start_in, admit_child_in, create_account_in, create_account_with_policy_in, terminate_in, finalize_in}` for host-owned transactions. These write into the same `sqlx::Transaction` as host SQL. The host commits it. `RunSpec` specifies parent-child relationships and shared accounts. See the [PostgreSQL storage and failure contract](postgres.md#host-owned-transaction).
 
-async traitはRustライブラリの静的dispatch契約。安定dynamic ABIではない。ModelPort/Toolはinvokeとlookupを分離、lookupはFound/Pending/Unknown/NotFound（同scope・保存期限内で未実行を保証する証拠）を返す。timeoutやstream断はUnknown。provider内部retryを禁止し、課金retryは新attemptとして共通dispatchへ戻す。元request・予約を再使用するNotFound回復は同attemptの再送であり、新しい予算を作らない。
+Async traits provide static dispatch for Rust libraries. `ModelPort` and `Tool` separate invocation from lookup. Lookup returns `Found`, `Pending`, `Unknown`, or `NotFound`. `NotFound` requires evidence of non-execution in the same scope within the retention window. Timeouts and interrupted streams yield `Unknown`. Providers must leave paid retries to common dispatch, which assigns a new attempt. Recovery after `NotFound` resends the same attempt using its pinned request and reservation.
 
-Policyは毎回現在の認可を検査する。SecretProviderは限定context・対象・期限でsecret利用closureを起動し、生secretをmodelや保存レコードへ返さない。Observerは機密payloadを含めない有限eventの受信口。Clockは単調な試験時刻（永続adapterでは共有epoch時刻）をUnix millisecondで与える。
+`Policy` checks current authorization on every call. `SecretProvider` runs a closure with limited context, target, and lifetime, keeping raw secrets out of model input and stored records. `Observer` receives bounded events without sensitive payloads. `Clock` supplies monotonic test time or shared epoch time for persistent adapters, in Unix milliseconds.
 
-## 使用量が精算できない操作（operator action）
+## Operations with unsettled usage
 
-完全な結果を保存済みだが usage を精算できない操作は、予約と unknown を保持する。再照会しても同じ保存結果が返るため、lookup 窓（`recovery_until`、Unix ms）が尽きた操作（窓が無い操作は即時）が1つでもあり、直前の lookup で同じ証拠を確認できたとき、Run は `Waiting(OPERATOR_ACTION_WAIT)` に入り、以後 driver は lookup・provider 呼出し・書込みをせず待つ。
+An operation with a complete stored result and usage that cannot be settled retains its reservation and unknown status. If at least one such operation has exhausted its lookup window (`recovery_until`, in Unix milliseconds, or immediately if absent) and the last lookup confirms the same evidence, the Run enters `Waiting(OPERATOR_ACTION_WAIT)`. The driver then waits without lookups, provider calls, or writes.
+
+For a same-claim tool send without a saved result, an unavailable lookup returns
+`Error::Pending("external reconciliation")`. Continue reconciliation on the same
+operation ID and attempt number. A confirmed `Applied` or `Failed` outcome takes
+precedence over boundary evidence, and stronger boundary evidence takes
+precedence over weaker evidence and `Accepted`. The operation retains the
+accepted external ID separately from its current result. Fenced observations
+can supply evidence for subsequent dispatch and reconciliation.
 
 For a missing or incomplete model result, see [unknown outcome recovery](execution-boundary.md#recovering-an-unknown-model-outcome).
 
-owner は `OperationStore::settle_recovered` で元の操作を一度だけ冪等に精算する（旧値・価格根拠・新値を `Operation.recovery` に保存、再送0）。精算できない証拠は operator 対応のまま残る。精算（`settle_recovered`）は実行を再開しない: Run は operator hold（`Waiting(OPERATOR_ACTION_WAIT)`、owner 解除）に留まり、旧 claim の worker は次の fence で `OwnershipLost`、`claim` 自体は成功し得る（保守用。hold の状態は変えない）が、新規業務の検査（`check(.., true)`・`begin`・`mark_pending_send`・`checkpoint`）は `Closed` で拒否され、`drive` は lookup も送信もしない。再開は別の owner 操作 `OperationStore::resume_held` だけ。詳細は [budget](budget.md#price-lines-and-owner-settlement-recovery)、OpenAI Images の usage は [providers](providers.md#openai-images-usage-and-reservation)。
+The owner settles the original operation idempotently with `OperationStore::settle_recovered`. It records the old values, pricing evidence, and new values in `Operation.recovery` without resending. Evidence that cannot be settled still requires operator action. Settlement leaves the Run in `Waiting(OPERATOR_ACTION_WAIT)` and clears its owner. The old worker receives `OwnershipLost` at its next fence. A maintenance `claim` can succeed while preserving the hold. New-work checks (`check(.., true)`, `begin`, `mark_pending_send`, and `checkpoint`) return `Closed`, and `drive` performs no lookup or send. Only the separate owner operation `OperationStore::resume_held` resumes execution. See [settlement recovery](budget.md#price-lines-and-owner-settlement-recovery) and [OpenAI Images usage](providers.md#openai-images-usage-and-reservation).
 
-## 時刻と期間の単位
+## Time and duration units
 
-制御APIが`u64`で受け渡す時刻と期間は、すべて**ミリ秒**である。絶対時刻はhost `Clock`が報告するepochのUnix millisecond、期間はそのmillisecondに加える長さ。秒と混在させない。Clockは永続adapterでは全workerが共有するepochを返し、fake clockは0起点でよい。`ExecutionLimits`の`*_ms`も同じ単位。
+The control API represents timestamps and durations as `u64` milliseconds. Absolute timestamps use the host Clock’s Unix epoch. Durations are added in milliseconds. Persistent adapters share an epoch across workers, while test clocks can start at zero. The `ExecutionLimits` fields ending in `_ms` use the same units.
 
-| 項目 | 種別 | 意味 |
+| Item | Kind | Meaning |
 |---|---|---|
-| `Clock::now` / `wait_until(deadline)` | 絶対 | 現在時刻 / `now() >= deadline`で完了。過去の期限は即完了 |
-| `RunSpec.deadline` | 絶対 | Run期限。`now >= deadline`で新規業務を拒否（`Error::Deadline`）。`None`は無期限 |
-| `claim(.., now, lease)` / `renew` | 時刻 + 期間 | `lease_until = now + lease`（checked、overflowは`Conflict`）。`lease`は非0。`now < lease_until`の間だけ所有。renewは`max(旧, now + lease)`で後退しない |
-| `Claim.lease_until` | 絶対 | 上記の保存値 |
-| `ModelLimits.timeout` / `ToolDescriptor.timeout` / `DispatchRequest.timeout` | 期間 | operation期限 = `min(Run期限, now + timeout)`をToolContext.deadlineへ渡す（saturating） |
-| `RetryPolicy.backoff` / `max_elapsed`、`ExternalResult::Failed.retry_after` | 期間 | 次attemptは`finished_at + max(retry_after, backoff)`以降。初回からの経過が`max_elapsed`以上なら打切り |
-| `RepairPolicy.max_elapsed` | 期間 | 初回の検証修復からの経過 |
-| `DispatchRequest.recovery_until`、`RecoveryProof.expires_at` | 絶対 | 復旧照会の期限。`ModelPort::recovery()`の2つ目は期間で、`now + retention`（checked）をpinする |
-| `Operation.created_at` / `finished_at` | 絶対 | 記録時刻 |
-| `QueueEntry.deadline` | 絶対 | `now >= deadline`で`QueueTimeout`。deadlineの無いRunは`now + CAPACITY_WAIT_MS`（60_000）で待つ |
-| `ReservationPolicy::Wait.until` | 絶対 | 予算待ちの期限 |
-| `ClassPolicy.retention` | 期間 | 既定`86_400_000`（1日）。`ArtifactRef.retention_until` / `Staged.expires_at` = `now + retention`（saturating） |
-| `ArtifactStore::delete_artifact(.., now)`、`cleanup_class` | 時刻 | `now >= retention_until`で削除可。Final確定済みはFinal policyのretentionをさらに加えた時刻以降（既定で合計約2日） |
-| HTTP `Retry-After` | 変換 | adapterが秒/HTTP dateをミリ秒の`retry_after`へ変換（秒×1000はchecked） |
+| `Clock::now` / `wait_until(deadline)` | Timestamp | Read the current time or complete when `now() >= deadline`. Past deadlines complete immediately. |
+| `RunSpec.deadline` | Timestamp | At `now >= deadline`, reject new work with `Error::Deadline`. `None` means no deadline. |
+| `claim(.., now, lease)` / `renew` | Timestamp + duration | `lease_until = now + lease`, checked for overflow (`Conflict`). The lease must be nonzero. Ownership lasts while `now < lease_until`. Renew takes the maximum of the current and proposed expiry. |
+| `Claim.lease_until` | Timestamp | Stored lease expiry. |
+| `ModelLimits.timeout` / `ToolDescriptor.timeout` / `DispatchRequest.timeout` | Duration | Pass `min(Run deadline, now + timeout)` as `ToolContext.deadline`, using saturating addition. |
+| `RetryPolicy.backoff` / `max_elapsed`, `ExternalResult::Failed.retry_after` | Duration | Retry at or after `finished_at + max(retry_after, backoff)`. Stop once elapsed time since the first attempt reaches `max_elapsed`. |
+| `RepairPolicy.max_elapsed` | Duration | Time since validation repair began. |
+| `DispatchRequest.recovery_until`, `RecoveryProof.expires_at` | Timestamp | Recovery lookup deadline. The second value from `ModelPort::recovery()` is the retention duration. Persist `now + retention` with checked addition. |
+| `Operation.created_at` / `finished_at` | Timestamp | Recorded operation times. |
+| `QueueEntry.deadline` | Timestamp | Return `QueueTimeout` when `now >= deadline`. A Run without a deadline waits until `now + CAPACITY_WAIT_MS` (60,000). |
+| `ReservationPolicy::Wait.until` | Timestamp | Budget wait deadline. |
+| `ClassPolicy.retention` | Duration | Defaults to 86,400,000 (one day). Set `ArtifactRef.retention_until` and `Staged.expires_at` to `now + retention` with saturating addition. |
+| `ArtifactStore::delete_artifact(.., now)`, `cleanup_class` | Timestamp | Deletion is allowed when `now >= retention_until`. Finalized artifacts also require the Final policy's additional retention to elapse (about two days in total by default). |
+| HTTP `Retry-After` | Conversion | The adapter converts seconds or an HTTP date into `retry_after` in milliseconds. Multiplication by 1,000 is checked. |
 
-host設定が秒（HTTP timeout、`*_SECONDS`等）の場合は、runtime境界で1回だけcheckedに変換する。実時間のsleepは`Duration::from_millis`。heartbeat間隔のような`Duration`は単位が型で明確なので対象外。時刻は`Clock`以外から取らない（adapterが比較に使うSystemTimeはUnix millisecondへ変換する）。
+Convert host settings expressed in seconds, such as HTTP timeouts and `*_SECONDS`, once at the runtime boundary using checked arithmetic. Use `Duration::from_millis` for wall-clock sleeps. Typed Duration values, such as heartbeat intervals, already carry their units. Read time from Clock. Adapters convert SystemTime to Unix milliseconds when they use it for comparisons.
 
-`renew`は継続中のclaimに`RenewOutcome::Renewed(Claim)`を返す。同じclaimによる中間phaseのsealが先に確定し、renewの時刻が解放時のlease内で後続claimも未発行なら`RenewOutcome::Released`を返す。hostはそのheartbeatを終了して進行中の処理結果を待てる。新規処理・書込みは引き続き現在のownerのfenceに従う。
+`renew` returns `RenewOutcome::Renewed(Claim)` for an active claim. If the same claim has already sealed an intermediate phase, renewal within its released lease returns `RenewOutcome::Released` provided no later claim has been issued. The host can stop that heartbeat and await ongoing work. New work and writes remain subject to the current owner fence.
 
-Validatorは候補hash、根拠revision、設定/検証器版に結び付くValidationReceiptを返す。Finalizerは信頼済み業務拡張であり、外部反映済みreceiptを確認した安定completion IDを返す。RunStoreは現行revisionとreceiptをCAS照合する。別ownerへの業務書込みはoperationとしてdispatchし、その結果をFinalizerが確認する。Finalizer内で未記録の有料I/Oや副作用を実行してはならない。
+A validator returns a `ValidationReceipt` tied to the candidate hash, basis revision, configuration version, and validator version. A trusted business finalizer checks the receipt for the applied external outcome and returns a stable completion ID. `RunStore` checks the current revision and receipt with CAS. Writes owned by another system go through dispatch as operations, and the finalizer verifies their results. Finalizers must avoid unrecorded paid I/O and side effects.
 
-WorkspaceStore / ArtifactStoreは2bでAccessを受け取る契約へ改訂し、[data.rs](../../crates/runtrell/src/data.rs)を型・traitの正本とする。本実装と制約は[workspace](workspace.md)参照。Workspaceはtenant/Run/Agent、版付き共有、digest/revision/manifest、CAS一括編集・exact-replace・copy回収を扱う。ArtifactはStaged / Saved / Finalizedを分け、範囲取得・外部出力・retention・削除確認を扱う。RunStore/OperationStore/BudgetAuthority/Schedulerの予算・受付方針は[budget](budget.md)を参照。ExecutionBackend・ExecutionLedgerの正本は[execution/mod.rs](../../crates/runtrell/src/execution/mod.rs)、能力とOS別制約は[execution](execution.md)。実行backendは能力/強制上限、acquire、start、lookup、cancel、stop、destroyを分け、ledger.pendingから回収を再照合する。必要制限非対応はUnsupported、host実行へfallbackしない。
+Since 2b, `WorkspaceStore` and `ArtifactStore` take `Access`. Their types and traits are defined in [data.rs](../../crates/runtrell/src/data.rs). Workspaces support tenant, Run, and Agent scoping, versioned sharing, digests, revisions, manifests, CAS batch edits, exact replacement, and copy collection. Artifacts distinguish `Staged`, `Saved`, and `Finalized` and support range reads, external output, retention, and confirmed deletion. See the [workspace contract](workspace.md) and [budget and admission policies](budget.md). [ExecutionBackend and ExecutionLedger](../../crates/runtrell/src/execution/mod.rs) define capabilities, enforcement limits, acquire, start, lookup, cancel, stop, and destroy. Reconciliation uses `ledger.pending`. Unsupported limits return `Unsupported` without falling back to host execution. See [execution](execution.md) for OS-specific limits.
 
-RunSpec.budgetとscheduling、AccountPolicyはhostが供給する型付き・保存済みsnapshot。BudgetAuthority.create_account_with_policyで口座方針を固定する。create_accountは明示された既定方針の便宜API。finalization_allowedは無料確定だけの受付判定であり、RunStore.finalizeはowner・版・未精算操作を再検査する。使用量・価格の内数と画像交差、固定費操作、既知ゼロ/未計測の区別は[budget](budget.md)参照。recordはUsageUnknownを返す場合でも、不完全な結果と使用量の観測を保存して予約を保持する。Invalidは不正内数、Storageは保存失敗を表す。
+The host supplies typed, persisted snapshots for `RunSpec.budget`, scheduling, and `AccountPolicy`. `BudgetAuthority.create_account_with_policy` pins the account policy. `create_account` applies the documented defaults. `finalization_allowed` checks admission for free finalization, and `RunStore.finalize` rechecks owner, revision, and unsettled operations. See [budget](budget.md) for usage subsets, overlapping image categories, fixed-price operations, and measured zero versus missing usage. `record` persists incomplete results and usage observations and keeps the reservation even when it returns `UsageUnknown`. Invalid subsets return `Invalid`. Persistence failures return `Storage`.
 
-wireはRust traitと別。schema=1、IDは文字列、金額は整数micro-USD、時刻は共有epoch tick、optional usageはnull（0と区別）。store checkpoint内のprotocol JSONは内部形式でhostの業務APIではない。未知schemaは拒否し、旧Runはdrainまたは理由付き終了。公開SDKのModelRequestは独自のMessage/ModelReplyのみを用い、protocolのserde表現をwire契約にしない。streamの部分deltaを直接実行せず、完全なreplyだけをdriverへ渡す。画像は既存Workspace/Artifact参照とhashを保存し、ImageModelで認可・解決してから見積るPreparedModelRequestを通常driverから送る。画像tool・復旧・上限は[images](images.md)を参照。
+The separate wire contract uses schema 1, string IDs, integer micro-USD, shared epoch ticks, and `null` for missing usage. Protocol JSON inside store checkpoints is internal. Unknown schemas are rejected, and older Runs drain or terminate with a reason. The public SDK's `ModelRequest` uses its own `Message` and `ModelReply` types. Only assembled replies reach the driver. For images, the driver pins Workspace or Artifact references and hashes, and `ImageModel` authorizes and resolves them before quoting the `PreparedModelRequest` sent by the driver. See [images](images.md) for tools, recovery, and limits.
 
-エラーはConflict（digest/版/CAS不一致）、OwnershipLost、Closed、Deadline、BudgetAtLimit、ReservationDenied、UsageUnknown、PermissionDenied、Unsupported、Backpressure、QueueTimeout、NotFound、Invalid、Storage。Storageは成功応答を返さず、I/O前失敗は外部呼出し0、I/O後失敗は元operation照合で回復する。
+Errors include `Conflict` for digest, revision, or CAS mismatches, along with `OwnershipLost`, `Closed`, `Deadline`, `BudgetAtLimit`, `ReservationDenied`, `UsageUnknown`, `PermissionDenied`, `Unsupported`, `Backpressure`, `QueueTimeout`, `NotFound`, `Invalid`, and `Storage`. Persistence failure before I/O prevents external calls. After I/O, recover by reconciling the original operation.
 
-任意の汎用添付は `ModelRequest.attachments` に固定対象を保存する。外部参照は ID・版・ページ範囲・MIME・bytes・SHA-256、保存済み参照は既存の `ImageReference` の Workspace／Artifact 契約を使う。`ImageModel` は保存済み対象を見積り前に認可・取得し、同じ `PreparedModelRequest` の bytes を送る。外部対象は `attachments::AttachmentResolver` が送信直前に URL／bytes を解決し、版・範囲・metadata の不一致を拒否する。bytes のサイズ・hash は実測、URL の内容保証は resolver の固定版契約であり Runtrell の独立検証ではない。lookup は別の `authorize` だけを呼び、原本取得・URL 発行・推論再送をしない。解決 RPC と Provider 推論 HTTP は別で、送信前の解決失敗は `ATTACHMENT_NOT_SENT`（推論 usage 0）、送信後の応答喪失は Unknown・予約保持。`document_view::DocumentView` は PDF ページ数取得・範囲選択と PNG/JPEG/WebP の既存画像入力を提供し、`ToolSet::document_view` で選択する。詳細は [attachments](attachments.md) と [providers](providers.md#contract) を参照。
+Optional generic attachments pin targets in `ModelRequest.attachments`. External references include ID, revision, page range, MIME type, byte length, and SHA-256. Stored references use the existing Workspace and Artifact `ImageReference` contract. `ImageModel` authorizes and fetches stored content before quoting and sends those same bytes in `PreparedModelRequest`. `attachments::AttachmentResolver` resolves external URLs or bytes just before sending and rejects revision, range, or metadata mismatches. Runtrell measures byte length and hashes byte payloads. The resolver's pinned-version contract covers URL content. Lookup calls the separate `authorize` method without fetching content, issuing URLs, or resending inference. Resolution RPC and provider HTTP inference are separate. A resolution failure before send returns `ATTACHMENT_NOT_SENT` with zero inference usage. A lost response after send leaves the operation `Unknown` and retains its reservation. `document_view::DocumentView`, selected with `ToolSet::document_view`, supports PDF page counts and range selection and existing PNG, JPEG, and WebP image inputs. See [attachments](attachments.md) and [providers](providers.md#contract).
 
-費用計算の公開APIは既存のUsage・Price・ModelLimitsへ統合する。Usage.total()は費用観測と独立した総量、Price.cost()は交差を含む区分別の実料金、Price.estimate(input_upper_bound, output_allowance)は最悪単価の予約上界を返す。ModelLimits.estimate()は接続先のcontext/出力指定範囲とmodel/価格一致も検査する。ModelLimits.min_max_output_tokensは技術的な指定下限、ReservationPolicy::Shrink.min_output_budget_tokensはhostの品質上の予約枠下限であり、実生成量の下限ではない。公式adapterでは同梱カタログの価格snapshotを用いる。品質と業務予算はhostが指定する。独自ModelPort・Toolの価格はhostの契約に従う。provider形式変換は任意の公開[provider adapter](providers.md)が提供する。詳細は[budget](budget.md)。
+`Usage.total()` measures total usage independently of pricing evidence, `Price.cost()` calculates actual charges across categories and intersections, and `Price.estimate(input_upper_bound, output_allowance)` quotes a worst-case reservation. `ModelLimits.estimate()` also checks context and output bounds and model-price identity. `ModelLimits.min_max_output_tokens` is the technical minimum request limit. `ReservationPolicy::Shrink.min_output_budget_tokens` is the host's quality floor for the reserved allowance. Actual generation can be smaller. Official adapters use bundled catalog price snapshots. Hosts set quality and business budgets, and custom `ModelPort` and `Tool` implementations use host price contracts. See [provider adapters](providers.md) and [budget](budget.md).
 
-## 任意の標準構成（rt-3c）
+## Optional standard components
 
-`assembly::RegisteredTool`は異なるTool実装を同じVecへ登録する。`ValidationChain`はSchemaと版付きValidatorを合成し、各receiptのhash/根拠版/構成版/検証器版を照合する。`CheckedFinalizer`は確定器が返すIDの存在と候補/receiptの完全一致を検査する。`AssemblyConfig::diagnostics`は名前衝突、必須validator不足、能力不足、範囲外設定、Schema構成不正を全件返す。具体的な接続先・業務presetはhostが供給する。`configuration_digest`は入れ子のobject keyをソートし、配列順を保持する。集合の配列化はhostが先に正規化する。自分自身のdigestフィールドは入力へ含めない。
+`assembly::RegisteredTool` lets one vector hold different Tool implementations. `ValidationChain` combines schemas and versioned validators and verifies receipt hashes and basis, configuration, and validator revisions. `CheckedFinalizer` checks the returned ID and exact agreement between candidate and receipts. `AssemblyConfig::diagnostics` collects name collisions, missing validators, missing capabilities, out-of-range settings, and invalid schemas. Hosts supply service endpoints and business presets. `configuration_digest` sorts nested object keys and preserves array order. Hosts canonicalize arrays representing sets and exclude the digest field itself.
 
-`FileTool<S>`/`StoredOutputTool<T,S>`は`StandardToolStore`（WorkspaceStore + ArtifactStore）を、`DataValidator<V,S>`/`DataFinalizer<S>`は`EvidenceStore`を要求する。context圧縮は`ContextStore`を受け取る。既定型はDataStoreであり、外部adapterはtraitを直接実装するか、`NamespaceBackend`のopaque state読取/CASへ接続して共通アルゴリズムを再利用する。同期EvidenceStore/Validator/FinalizerはRuntimeとValidationToolが明示的にspawn_blockingへ配置する。Runtimeのvalidator/finalizerとValidationToolのadapterはArcで所有する。DataStore.validateもArc所有のTargetValidatorを受け取り、認可・対象照合・validator実行・証跡CASまでblocking poolで処理する。DataStoreのasync保存経路も同期namespace I/Oをblocking poolへ出す。native async adapterはWorkspaceStore等へ直接実装できる。同期APIの直接呼出しは呼出し元がblocking境界を担当する。
+`FileTool<S>` and `StoredOutputTool<T,S>` require `StandardToolStore` (`WorkspaceStore` plus `ArtifactStore`). `DataValidator<V,S>` and `DataFinalizer<S>` require `EvidenceStore`. Context compaction takes `ContextStore`. The default is `DataStore`. External adapters can implement the traits directly or reuse the common algorithms through the opaque read and CAS contract of `NamespaceBackend`. Runtime and `ValidationTool` run synchronous evidence, validator, and finalizer work with `spawn_blocking`. These adapters use `Arc` ownership. `DataStore.validate` takes an `Arc`-owned `TargetValidator` and runs authorization, target verification, validation, and evidence CAS on the blocking pool. Async data-store writes also move synchronous namespace I/O to that pool. Native async adapters can implement traits such as `WorkspaceStore` directly. Direct synchronous callers manage their own blocking boundary.
 
-`ValidationTool.timeout` はhostがミリ秒で明示する正の期限で、Runtrellの固定既定値はない。tool descriptorの操作期限とretryの最大経過時間に同値を使う。hostは検証器が待つ下位RPC上限より余裕を持たせ、Run全体のdeadlineとも整合させる。期限超過はUnknownとして保存し、検証の成功と推定しない。現在のEvidenceStoreが保存するreceiptは対象・検証器には結び付くが、元のtool operation IDには結び付かない。同じ対象の証跡が期限超過した呼出しより前に存在し得るため、ValidationTool.lookupは証跡から元operationの成功を推定せずUnknownを返す。安全な自動照合には元operation IDを耐久保存したreceiptが別途必要である。検証が副作用なしでも、元のoperationをlookupで無条件に再実行せず、hostの明示した新しい試行だけを通常の受付・期限・権限検査に通す。既存Unknownは操作台帳上未解決のまま保持する。
+The host sets a positive `ValidationTool.timeout` in milliseconds. The same value is the tool operation timeout and maximum retry elapsed time. Allow enough time for underlying RPC deadlines and respect the Run deadline. A timeout is recorded as `Unknown`. Current `EvidenceStore` receipts bind to the target and validator. They may predate a timed-out call and lack its tool operation ID, so `ValidationTool.lookup` returns `Unknown`. Safe automatic reconciliation needs a durable receipt bound to the original operation ID. Even side-effect-free validation can only be retried as an explicit new attempt subject to normal admission, deadline, and authorization checks. The original `Unknown` remains unresolved.
 
-`schema::compile_schema`/`schema_diagnostics`/`validate_schema`は同一評価器。SchemaValidatorはTargetValidatorとして保存証跡へ接続でき、ValidationChainは構造化出力に使える。未知keywordを検査する前処理は対応範囲の拒否専用で、インスタンスの検証はjsonschemaへ委譲する。Schema構成エラーとインスタンス不合格は区別し、診断はinstance pointer（path）・schema pointer（schema_path）・原因を保持する。
+`schema::compile_schema`, `schema_diagnostics`, and `validate_schema` use the same evaluator. `SchemaValidator` can implement `TargetValidator` for stored evidence, and `ValidationChain` supports structured output. The keyword precheck rejects unsupported schema features. `jsonschema` validates instances. Configuration errors and instance failures are distinct. Diagnostics retain the instance pointer (`path`), schema pointer (`schema_path`), and cause.
 
 ## Recovery preparation and evidence
 
@@ -109,61 +117,52 @@ the previous recovery deadline. The proof generation used to evaluate
 `NotFound` is separate from a tool descriptor's scope. Registered and
 stored-output tools forward the preparation hooks and prepare before admission.
 
-Toolの `authorize_input(run, input)` は、schema合格後に新規実行と保存済み結果の再提示の両方で呼ぶ。
-新規呼出しの入力をモデルが修正できる場合は `Error::InvalidToolInput { path, hint }` を返せる。
-`path` は JSON Pointer、`hint` はモデルに公開できる修正案とする。Runtime は `TOOL_INPUT_INVALID`
-を元の tool-call ID に回答してカーソルを保存し、quote・予約・dispatch を行わない。
-Run・主体・フェーズ自体の拒否には `PermissionDenied` を使う。保存済み操作の入力認可で
-`InvalidToolInput` が返った場合も `PermissionDenied` として扱う。
-許可済み参照や委譲grantが失効した場合、Failedの修復hintもモデルへ再提示しない。
-hookは参照本文を取得せず、liveな認可・対象照合だけを行う。RegisteredTool、ConfiguredTool、
-StoredOutputToolはこのhookを内側のToolへ転送する。既定実装は追加の認可条件を持たないTool向けである。
+The Runtime calls the tool’s `authorize_input(run, input)` hook after schema validation for both new executions and replay of stored results. For a fixable new request, a tool can return `Error::InvalidToolInput { path, hint }`, using a JSON Pointer and a model-safe hint. Runtime replies to the original tool-call ID with `TOOL_INPUT_INVALID` and checkpoints the cursor before quoting, reserving, or dispatching. Use `PermissionDenied` for rejection of the Run, principal, or phase. For stored operations, Runtime treats `InvalidToolInput` as `PermissionDenied` and withholds even failure repair hints if a reference or grant has expired. The hook checks live authorization and identity without fetching content. `RegisteredTool`, `ConfiguredTool`, and `StoredOutputTool` forward it to the inner Tool. The default covers tools without additional authorization requirements.
 
-`ExternalResult::{Applied,Failed}.physical_evidence`は接続先が報告した物理送信の観測列。各観測は順序番号と不透明bytes、列全体はComplete/Truncatedを持ち、最大256観測・合計65536 bytes、順序番号は狭義増加とする。切詰めはadapterが宣言し、Runtrellは黙って切り捨てず上限違反を拒否する。これは`Operation.usage_observations`（Runtrellの未精算論理結果の使用量履歴）とは別物。結果と一緒にMemory/Pgへ保存し、再照合・同値結果の重複精算防止に使う。証拠bytesをRuntrellが料金へ解釈することはなく、Usageの測定・完全性検査も引き続き必要となる。
+`ExternalResult::{Applied,Failed}.physical_evidence` carries adapter observations of physical sends. Each observation has an increasing sequence number and opaque bytes. The collection is `Complete` or `Truncated` and is capped at 256 observations and 65536 bytes. Adapters declare truncation, and Runtrell rejects over-limit input. The separate `Operation.usage_observations` tracks usage for unsettled logical results. Memory and PostgreSQL store evidence with the result for reconciliation and duplicate-settlement checks. Billing still requires measured, complete `Usage`.
 
-Provider adapterの失敗診断は公開`ProviderDiagnostic`を`ExternalResult::Failed.provider_diagnostic`または`ExternalResult::Ambiguous` の根拠に持たせ、Operationの既存result／unsettled_resultと共に保存する。`Operation::provider_diagnostic()`は未精算結果の証拠を優先する。phase、送信確実性、実HTTP statusと制限されたprovider識別子だけを公開し、message、header、URL、bodyは含めない。分類・再試行に使う既存`Failure.status`は本文中の数値codeを反映し得るため、実HTTP statusとは別に扱う。詳細は[providers](providers.md#contract)。
+Adapters attach a public `ProviderDiagnostic` as `ExternalResult::Failed.provider_diagnostic` or as evidence for `ExternalResult::Ambiguous`. It is stored with the operation's result or unsettled result. `Operation::provider_diagnostic()` prefers unsettled evidence. It exposes the phase, send certainty, actual HTTP status, and restricted provider identifiers. Messages, headers, URLs, and bodies stay private. `Failure.status` can reflect a numeric body code and is used separately for classification and retry. See the [provider contract](providers.md#contract).
 
-- 結果不明は `ExternalResult::ambiguous(evidence, reason)` で構築する。`ambiguity()` から `AmbiguousOutcome::evidence()` と `reason()` を読む。
-- `ExternalResult::usage_outcome()` は実測、非課金、報告待ち、解決不能を返す。`Operation::usage_outcome()` は永続台帳での精算も考慮する。`dispatch` は精算保留でも既知の結果を返す。Run が確定出力を消費する前に精算を確認する。明示された再試行では既存の予算方針で新しい予約を審査する。
-- `Lookup::Unavailable` と `Operation::lookup_failure` は照会時の障害を保持する。照会側の拒否や受信異常から元の結果を作らない。
-- 標準ツールは確実な未送信の一時障害を `ExternalResult::retryable_not_sent()` で返せる。Run はその試行をゼロ精算し、モデルに再試行可能な回答を返す。
+- Build unknown outcomes with `ExternalResult::ambiguous(evidence, reason)`. Use `ambiguity()` to access `AmbiguousOutcome::evidence()` and `reason()`.
+- `ExternalResult::usage_outcome()` reports measured, unbilled, pending, or unresolvable usage. `Operation::usage_outcome()` also accounts for durable settlement. `dispatch` can return a known result while settlement remains pending. The Run checks settlement before consuming final output. Explicit retry requests require a fresh reservation under the current budget policy.
+- `Lookup::Unavailable` and `Operation::lookup_failure` preserve lookup failures without inferring the original outcome from a lookup error or rejection.
+- Standard tools can report a transient failure known to precede sending with `ExternalResult::retryable_not_sent()`. The Run settles the attempt at zero and tells the model it may retry.
 
-公開async traitはSend futureを返す静的dispatch契約。RegisteredToolのerased futureもSendであり、所有したRuntime/claimをmulti-thread Tokioのtokio::spawnへ渡せる。ホストはsupervisor・blocking taskの完了までTokio runtimeを維持する。blocking taskのFuture取消は物理I/Oの取消・保存失敗を意味しない。
+Public async traits and the erased `RegisteredTool` futures are `Send`. An owned Runtime and claim can be passed to `tokio::spawn` on multithreaded Tokio. The host keeps the runtime alive through supervisor and blocking task completion. Cancelling a blocking task's future does not establish that physical I/O stopped or that persistence failed.
 
-最終候補のJSON構文エラーは`JSON_SYNTAX` diagnosticとして既存の自律修正経路へ返す。`schema::parse_json`は原因・hint、1起算の行/byte列、0起算のbyte offset、半開区間spanを返す（EOFのspanは末尾の空区間）。不正JSONには信頼できるinstance treeがないためpathはroot pointerとし、近傍の項目を推測しない。元の候補はJSON文字列Valueとしてreceiptのhashへ結び付け、protocol・候補・診断・修正回数・開始時刻をcheckpointへ保存する。構文エラーのときはSchema/business validatorとfinalizerを実行しない。正常なJSON文字列は通常のValueとして検証する。
+Invalid JSON in a final candidate enters the existing autonomous repair flow with a `JSON_SYNTAX` diagnostic. `schema::parse_json` reports cause, hint, one-based line and byte column, zero-based byte offset, and a half-open span. EOF has an empty span at the end. The instance pointer is the root because invalid JSON has no reliable instance tree. The original text is stored as a JSON string `Value` for receipt hashing. The checkpoint retains protocol state, candidate, diagnostics, repair count, and start time. Syntax errors skip schema and business validators and the finalizer. Valid JSON strings are validated as ordinary values.
 
-JSON値の`digest`はobjectのキーを再帰的に整列して計算し、Postgres JSONB再読取りのキー順変更でもreceiptを同じ候補へ照合する。array順と値の違いは保持する。Artifactのraw bytes hashは従来どおりbytesそのものに結び付ける。
+JSON `digest` sorts object keys recursively so receipt checks survive PostgreSQL JSONB round trips. Array order and value differences remain significant. Artifact hashes still cover the raw bytes.
 
-最終出力の修正可否は、hostのValidationReceipt.repairableと全blocking診断の明示分類を両方満たす場合にだけ許可する。Diagnostic.repairはDiagnosticRepair::{Agent,Host,Operator,Unknown}の単一判定であり、修復担当を表す。agent_can_write()とrepairable()はAgentの場合だけtrueとなる。hostがagentCanWrite等へ投影するときもこのメソッドを使い、code・パスや別の既定値から再判定しない。DataStoreのTargetValidatorは業務codeにも同じ分類を宣言できる。ValidationChain.repairable_codesは削除し、schema合格後の子validatorのreceiptと診断を保守的に統合する。driverの直接Validator経路でもHost/Operator/Unknownをreceipt flagだけで昇格させない。info/warning以外の未知severityは修復不能とする。candidateのJSON_SYNTAX／schema診断はAgentと明示する。json_artifact_diagnosticsはbytes/hashを照合して観測を設定するが、保存先の書込み権限は判断せずUnknownを返す。hostが実際の権限・修復方法を確認して分類する。host retry／operator actionの実行はhostの責務であり、RuntrellはAgentへ誤配送しない。
+Final-output repair requires both `ValidationReceipt.repairable` from the host and explicit classification of every blocking diagnostic. `Diagnostic.repair` identifies the responsible party through `DiagnosticRepair::{Agent,Host,Operator,Unknown}`. `agent_can_write()` and `repairable()` return true only for `Agent`. Host projections such as `agentCanWrite` use these methods directly. `TargetValidator` can classify business diagnostics the same way. `ValidationChain` conservatively combines child receipts and diagnostics after schema validation, replacing `repairable_codes`. Direct driver validators also require Agent classification. Unknown severities other than info and warning block repair. Candidate JSON syntax and schema diagnostics explicitly use `Agent`. `json_artifact_diagnostics` verifies bytes and hash and records the observation, returning `Unknown` until the host verifies write permissions and a repair method. The host handles host retries and operator actions.
 
-最終出力と完了ツールの検証修復は、RepairPolicyの任意の回数・時間上限を共有する。無進展は独立した停止条件とし、RepairPolicy.max_no_progress: Option<NonZeroU64>の既定Some(3)で、同じ失敗fingerprintが3回出現すると `Terminal::Stalled(ProgressStop::Validation { .. })` で終了する。A→B→A→B→AでもAの3回目で停止する。用途ごとにNoneを指定すると回数判定を無効化でき、Some(N)で別上限を設定できる。Noneでも通常の口座予約・精算、Run期限、取消、認可、所有権の検査は常時適用される。無制限呼出しを許可する設定ではない。修正済みの異なる候補・成果物は別fingerprintとなるが、過去の失敗へ戻ると保存済みの出現数を引き継ぐ。tool入力（非objectを含む）と明示分類されたtool実行失敗には、検証修復と独立した訂正上限を適用する。追加モデル呼出しは別operationとして通常の予約・精算を行い、元操作の結果・精算は再利用する。修正不能/上限到達ではlast_validation（toolはlast_tool_validation）へ候補と診断を保持して理由付き終了、待機中の期限/予算到達でもrepair checkpointを保持する。ストレージ障害・認可拒否・検証証跡不一致のErrorは修正診断へ変換しない。tool実行失敗のallowlist・OutcomeUnknown・照合／冪等性契約は維持する。
+Final-output and completion-tool validation share optional repair count and elapsed-time limits in `RepairPolicy`. The independent `max_no_progress: Option<NonZeroU64>` defaults to `Some(3)`. The third occurrence of a failure fingerprint ends the Run with `Terminal::Stalled(ProgressStop::Validation { .. })`, including in a sequence such as A → B → A → B → A. `None` disables the occurrence limit and `Some(N)` sets another limit. Budget reservation and settlement, Run deadlines, cancellation, authorization, and owner fences always apply. Changed candidates or artifacts produce different fingerprints. A return to an earlier failure resumes its saved count. Tool input errors, including non-objects, and explicitly classified execution failures use separate correction limits. Additional model calls are new operations with normal reservations and settlement. The original result and settlement are reused. When repair is impossible or exhausted, the Run retains the candidate and diagnostics in `last_validation` or `last_tool_validation` and records the reason. Deadline or budget stops while waiting also preserve the repair checkpoint. Storage errors, authorization failures, and evidence mismatches remain errors. Tool execution failure allowlists, `OutcomeUnknown`, reconciliation, and idempotency still apply.
 
-進展の観測はDiagnostic.observation: Option<ArtifactObservation>でhostが渡す。artifactは安定した対象識別子、versionはArtifactVersion::ContentDigest（検査したbytesのdigest）またはRevision（内容を表すhost管理の版）とする。内容が同じ書込みでも増える保存世代・Runのcheckpoint revisionを内容版として使わず、その場合はcontent digestを使う。Runtrellはパスを推測せず、ファイルを独自に読み直さず、品質改善を推定しない。観測がある診断は対象・内容・規則・担当の変化を進展として扱い、completion envelopeや文面だけの変化は進展としない。観測のない診断はcandidateを含めて照合するため、混合receiptのcandidate側の修正も検出できる。対象の内容が変われば最終envelopeが同じでも別fingerprintとなる。hostは診断と同じ検査時点の正しい観測を渡し、stale digest等はConflictとして扱う。
+Hosts report progress through `Diagnostic.observation: Option<ArtifactObservation>`. The artifact is a stable target ID. The version is `ArtifactVersion::ContentDigest` of the validated bytes or a host-managed content `Revision`. Use the digest when a storage or checkpoint revision can advance without a content change. Runtrell uses the supplied observations without inferring paths, rereading files, or judging quality. For observed diagnostics, changes to target, content, rule, or repair responsibility count as progress. Envelope and wording changes alone do not. For diagnostics without observations, the candidate also participates, detecting candidate edits in mixed receipts. Changed target content changes the fingerprint even if the envelope stays the same. Supply observations from the same validation and treat stale digests as `Conflict`.
 
-RepairPolicy全体をcheckpointへ固定し、再開時に現行のhost policyが保存値と異なれば外部呼出し前に拒否する。旧checkpointの読替えは追加しない。fingerprintはRun、validator名・版、構成版、basisへ束縛する。最終提出と設定済み検証toolは同じ型付き診断の集合を照合する。一般toolの入力・実行エラーはtool名でも区別する。code・file・path・schema_path・artifact・field・repair・observationと必要な候補を診断ごとにcanonical化し、集合を整列・重複除去する。info/warning、cause/hint、position/spanは進展判定から除外する。正常JSONはキー順・表記空白を無視し、array順と文字列値は保持する。不正JSONのraw文字列は連続空白を1空白へ正規化する。toolはtool名と入力をcandidateへ含める。checkpointの `repair_progress` へfingerprint・occurrences・visits（fingerprint別出現数）を保存し、runtime・claim再作成、process再起動、context compactionで失わない。visitsは異なる失敗の数に比例して増えるため、通常のhost予算・期限・任意修正上限とcheckpoint保存制約を維持する。旧consecutive形式の読替えは追加しない。
+The checkpoint pins the entire `RepairPolicy`. On resume, a mismatch with current host policy is rejected before external calls. Fingerprints bind to the Run, validator name and version, configuration version, and basis. Final submission and configured validation tools compare the same typed diagnostic sets. Generic tool input and execution errors also distinguish tool names. Each diagnostic canonicalizes `code`, `file`, `path`, `schema_path`, `artifact`, `field`, `repair`, `observation`, and the candidate where needed. The set is sorted and deduplicated. Info and warning diagnostics, causes, hints, positions, and spans are excluded. Valid JSON ignores object order and formatting whitespace while preserving array order and string values. Invalid JSON collapses whitespace runs to one space. Tool candidates include the tool name and input. Checkpoint `repair_progress` stores the fingerprint, occurrence count, and `visits` by fingerprint across Runtime and claim recreation, process restarts, and compaction. `visits` grows with distinct failures, bounded in operation by host budgets, deadlines, optional repair limits, and checkpoint storage limits. The checkpoint accepts only the current format.
 
-`ProgressStop::Validation` は最大4個の64文字以内の大文字ASCII codeを持ち、本文・パス・hintを流出させない。直近の完全な診断はlast_validation／last_tool_validationに残す。無進展停止は費用・停滞を抑える制御であり、診断欠落やowner不備そのものの修正完了を意味しない。反復時はモデル能力よりhost/tool/schema/validatorと検証対象の配線を優先調査し、原因修正後に同じ最小再現で成功を確認する。
+`ProgressStop::Validation` exposes at most four uppercase ASCII codes of up to 64 characters, keeping payloads, paths, and hints private. `last_validation` and `last_tool_validation` retain the latest full diagnostics. A no-progress stop limits cost and stalling. Investigate host, tool, schema, validator, and target wiring when failures recur, then verify the fix with the same minimal reproduction.
 
-通常driverはmetadata.stop_reason=max_tokensを継続可能な応答として扱う。usageを先に精算し、応答のtool callは採用しない。RunSpec.continuationの文面（汎用の短文を既定）を履歴へ追加して別operationを作り、出力枠を再見積りする。回数の固定上限はなく、任意max_continuations・予算・deadlineで停止する。
+The standard driver treats `metadata.stop_reason=max_tokens` as continuable. It settles usage first and discards tool calls from that reply. It appends the `RunSpec.continuation` text, which defaults to a short generic message, then quotes a new operation with a fresh output allowance. The optional `max_continuations`, budget, and deadline govern stopping.
 
-RunSpec.compactionは入力見積りと通常出力上限を除いたcontext余裕の閾値を設定する。ModelPort.compaction_limitsでhostが圧縮モデル・価格・上限を選び、portはrequest.modelでprepare/invoke/lookupを配送する（既定は通常モデル）。送信時の独立した入力上限も `ModelPort.compaction_input_limit` が返す場合は残余の計算に含める。通常loopは新しいmodel要求の前に閾値に応じてcompact_contextを自動実行し、summaryと有効なモデル入力を同じcheckpoint CASで保存する。checkpoint内のContextStoreは元の履歴を保持し、context_ownerでRunへ束縛する。別Runへコピーされたsummaryは再開前に拒否する。圧縮はtool処理が完了したモデル境界で行い、直近のtool交換・Provider継続状態・固定RunSpecと口座は要約に委ねず保持する。保存済み圧縮結果の復旧では再予約・再送せず元operationを照合する。
+`RunSpec.compaction` sets a threshold for context headroom after estimated input and the normal output allowance. The host selects model, price, and limits through `ModelPort.compaction_limits`, defaulting to the regular model. The port routes prepare, invoke, and lookup by `request.model`. The headroom calculation also includes any separate send-time `ModelPort.compaction_input_limit`. Before a new model request, the standard loop can call `compact_context` and save the summary and effective model input in one checkpoint CAS. The checkpoint's `ContextStore` retains original history and binds it to the Run through `context_owner`. A copied summary from another Run is rejected before resume. Compaction runs at a model boundary after tool processing and preserves recent tool exchanges, provider continuation state, pinned `RunSpec`, and account independently of the summary. Recovery reconciles the original compaction operation without another reservation or send.
 
-checkpoint の context は元メッセージを `facts` へ位置順に一度だけ追記する。保存した `checkpoint.payload.context_protocol_len` 以降だけを次の stage で取り込み、文字列の一致では発言を統合しない。有効な `history` は checkpoint.messages から復元し、context 内へ同じ配列を保存しない（context.history は明示的に append した追加 evidence のみ）。圧縮は summary・有効 messages・取込み位置 を同じ CAS で更新し、保持した tail や生成した summary を新しい元発言として再追記しない。元履歴は ContextStore::context の facts で読める。これは現行保存形式であり旧形式の読替えは行わない。
+The checkpoint appends original messages once to `facts` in positional order. The next stage starts at the saved `checkpoint.payload.context_protocol_len`, preserving repeated utterances. Effective history is restored from `checkpoint.messages`. `context.history` holds only explicitly appended evidence. Compaction updates the summary, effective messages, and ingestion cursor in one CAS. Preserved tail messages and generated summaries are not appended as original messages. Read original history from `ContextStore::context` facts. Only the current format is supported.
 
-最終提出・検証済み ACK、読み書き進捗の型、確定時の会話消去の設定と保存境界は
-[Completion and transcript retention](completion.md) を参照。
+See [Completion and transcript retention](completion.md) for final submission, validated ACKs, read/write progress types, and settings and persistence boundaries for conversation erasure at finalization.
 
-成果物bytesはhostが保存adapterで取得し、TargetValidator等から`schema::json_artifact_diagnostics`を利用する。同じ構文診断にArtifact IDを付け、参照のhash/bytesと不一致ならConflictで拒否する。対象選択・保存先・検証基準はhostの責任、構文判定と修正機構は共通基盤。試験の成果物保存はMemory DataStoreで、Postgresは制御checkpoint/操作台帳を担う。
+Hosts fetch artifact bytes with their storage adapter. Validators such as `TargetValidator` can call `schema::json_artifact_diagnostics`, which adds the Artifact ID to syntax diagnostics and returns `Conflict` on hash or byte mismatch. Hosts choose targets, storage, and validation criteria. The shared infrastructure handles syntax checking and repair. Tests use Memory `DataStore` for artifacts and PostgreSQL for control checkpoints and the operation ledger.
 
-## 選択可能な標準ツール（rt-5）
+## Selecting standard tools
 
-正本は[standard_tools.rs](../../crates/runtrell/src/standard_tools.rs)と[execution/tool.rs](../../crates/runtrell/src/execution/tool.rs)。`ToolSet<S>`は空から開始し、`files(store, access)`・`validation(tool)`・`execution(tool)`・`image(tool)`で資源を接続する。接続だけでは有効化しない。`select(StandardTool)`で選び、`disable`で除外する。`ToolPreset(BTreeMap<StandardTool, ToolSettings>)`は集合と設定の既定値。後続の`settings`はそのツールの設定を置換する。timeout・出力上限・予約額・StoredOutputのinline上限を個別に指定できる。Presetと設定型はserde対応で、configuration_digestへ渡す構成本文に含められる。拡張は別途`RegisteredTool::new(custom_tool)`で追加する。通常の標準機能利用に独自Toolの実装は不要。
+See [standard_tools.rs](../../crates/runtrell/src/standard_tools.rs) and [execution/tool.rs](../../crates/runtrell/src/execution/tool.rs). `ToolSet<S>` starts empty. Connect resources with `files(store, access)`, `validation(tool)`, `execution(tool)`, and `image(tool)`. Enable tools with `select(StandardTool)` and exclude them with `disable`. `ToolPreset(BTreeMap<StandardTool, ToolSettings>)` supplies defaults for selection and settings. A subsequent `settings` call replaces the tool's settings. Each tool can specify timeout, output cap, reservation, and stored-output inline cap. Presets and settings support Serde and can participate in `configuration_digest`. Add custom extensions with `RegisteredTool::new(custom_tool)`.
 
-`StandardTool::requirements`が接続・資源を宣言する。`build`は選択済みツールについてのみ不足を検査し、`ConfigDiagnostic {code, location, message, fix}`を全件返す。実行backend未接続は`EXECUTION_BACKEND_MISSING`、他の必須資源不足は`TOOL_RESOURCE_MISSING`、必要制限非対応は`EXECUTION_CAPABILITY_MISSING`。未選択の能力を補完・起動しない。storeは`StandardToolStore`の共通接続型を使うため、読取りだけの場合も同型のArtifact契約を実装するが、未選択のArtifact操作は提示しない。
+`StandardTool::requirements` declares connections and resources. `build` checks selected tools and returns all `ConfigDiagnostic {code, location, message, fix}` entries. A missing execution backend returns `EXECUTION_BACKEND_MISSING`, other missing resources return `TOOL_RESOURCE_MISSING`, and unsupported limits return `EXECUTION_CAPABILITY_MISSING`. Unselected capabilities are neither provisioned nor started. `StandardToolStore` requires the same Artifact contract even for read-only selections, while presenting only selected operations.
 
-三つのゲートを分ける。(1) Cargo featureはコンパイルする能力。現行の標準Rust adapterは常に利用可能で、Python builder/script variantだけ`python`で追加する。(2) ToolSetの選択結果と`pin_catalog(run, policy, tools)`がAgentへ提示する定義。(3) 現在の`Policy::authorize`が個々のdispatch・開始・再開・保存を認可する。featureや選択は認可の代わりにならない。
+Cargo features control compiled capabilities. Standard Rust adapters are always available, and `python` adds the Python builder and script variant. ToolSet selection and `pin_catalog(run, policy, tools)` choose the definitions presented to the agent. Current `Policy::authorize` governs each dispatch, start, resume, and save.
 
-`Tool::operation_kind`は通常Tool、ExecutionToolはSandbox。RegisteredTool・設定adapter・StoredOutputToolはこれを保持する。driverはSandbox toolでも同じcatalog digest・account・version・operation kindを照合して取消・復旧へ配送する。低水準`execute_backend`は引き続きhostが明示的に実行する共通契約であり、モデル向けtoolの互換wrapperではない。hostはExecutionToolとRuntimeへ同じControlStore・Policy・Clockを接続する。
+`Tool::operation_kind` defaults to Tool. `ExecutionTool` uses Sandbox, and registered, configured, and stored-output wrappers preserve it. For Sandbox tools, the driver checks the same catalog digest, account, version, and operation kind before routing cancellation or recovery. Hosts can also call the low-level `execute_backend` contract directly. Connect `ExecutionTool` and Runtime to the same `ControlStore`, `Policy`, and `Clock`.
 
 ## Correctable tool execution failures
 
@@ -276,9 +275,9 @@ for migration, locking and privileges, and [budget](budget.md#price-lines-and-ow
 for accounting checks.
 
 <!-- generated-contracts -->
-## Rust契約定義
+## Rust API contracts
 
-`cargo run -p xtask -- api-doc`で公開ソースから生成。型の全保存フィールド、Result/Errorとenumは[api.rs](../../crates/runtrell/src/api.rs)を参照する。以下は同じ正本の抜粋であり独立した仕様ではない。
+Generated from the public Rust source by `cargo run -p xtask -- api-doc`. See [api.rs](../../crates/runtrell/src/api.rs) for the complete field, result, error, and enum definitions.
 
 ```rust
 pub struct RunSpec {
@@ -1069,7 +1068,8 @@ pub trait OperationStore: Send + Sync {
     ) -> impl std::future::Future<Output = Result<crate::ApprovalEntry>> + Send {
         async { Err(Error::Unsupported("operation approval ledger".into())) }
     }
-    /// Persist a final adapter result under the current claim without settling.
+    /// Persist adapter evidence under the current claim without settling.
+    /// Competing evidence is ordered under the same write lock as `record`.
     /// A complete saved result is immutable and can be recovered by a successor.
     /// The result releases the send slot for models, compaction, tools, and retries.
     /// Incomplete evidence retains reservations; stale observations never authorize
@@ -1113,7 +1113,7 @@ pub trait OperationStore: Send + Sync {
         claim: &Claim,
         id: &str,
         now: u64,
-        _code: &str,
+        _reason: CloseReason,
     ) -> impl std::future::Future<Output = Result<ExternalResult>> + Send {
         self.abort_unsent(claim, id, now)
     }
@@ -1161,7 +1161,7 @@ pub trait OperationStore: Send + Sync {
         run: &RunHandle,
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<Operation>>> + Send;
-    /// Record dispatch while leaving body release to `begin_body`.
+    /// Record dispatch while leaving body release to [`Self::begin_body`].
     /// Every send, including a proven-not-sent replay, requires a fresh fence.
     /// A replay acquires a send slot again if result recording released it.
     /// A resource extension may only be sent before the previous lease expires.
@@ -1178,7 +1178,8 @@ pub trait OperationStore: Send + Sync {
 
     /// Commit body release under the same locks used to settle an expired attempt.
     /// This is the only way to release a body. `now` is read inside that
-    /// transaction; that one instant decides.
+    /// transaction; that one instant decides, and what the gate permits counts
+    /// as sent, whatever happens until the first frame.
     fn begin_body(
         &self,
         claim: &Claim,
@@ -1231,6 +1232,7 @@ pub trait OperationStore: Send + Sync {
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<OwnerReceipt>>> + Send;
     /// Atomic result and settlement. Existing operations remain writable after cancellation.
+    /// A weaker result may be ignored if stronger evidence has already been saved.
     /// A certified allowance debit commits with a new settlement. A resource
     /// extension settles against its pinned resource and expiry.
     fn record(

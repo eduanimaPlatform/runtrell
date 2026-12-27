@@ -749,3 +749,13 @@ fn receipt_flag_cannot_promote_host_or_unknown_diagnostics() {
         }
     });
 }
+
+#[test]
+fn rechecks_ancestor_after_validation_before_finalizer() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(
+        budget_contracts::rechecks_ancestor_after_validation_before_finalizer(Arc::new(
+            MemoryStore::default(),
+        )),
+    );
+}

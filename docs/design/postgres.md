@@ -1,4 +1,4 @@
-# PostgreSQL adapter (schema 12)
+# PostgreSQL adapter (schema 13)
 
 Phase seals are stored on the Run row. The seal transaction retires previous
 attempt payloads under the Run lock, releases the old claim and slot, and queues
@@ -135,7 +135,7 @@ The host owns the `PgPool` and tracing subscriber. It must disable sqlx statemen
 
 For example, a `tracing_subscriber::filter::Targets` filter can set `sqlx` to `LevelFilter::OFF` while enabling `runtrell_postgres::storage` at `LevelFilter::ERROR`. The `sqlx` target prefix covers query and `sqlx::postgres::notice` events. `storage_canary_host_filter_suppresses_sqlx_query_and_notice` exercises this at a TRACE default level with both canary SQL and a PostgreSQL warning.
 
-Provision database schema version 12 in an empty schema. The Run and checkpoint wire schema remains version 1.
+Provision database schema version 13 in an empty schema. The Run and checkpoint wire schema remains version 1.
 
 Call `PgStore::initialize` with a schema owner role to apply migrations, store
 the capacity configuration and seed shared permits in one transaction. To
@@ -161,40 +161,47 @@ returns `Error::Pending("terminal settlement")`. When all operations settle,
 the store clears the retry record. Operation reservations, lookup evidence,
 and owner-authorized settlement retain their existing lifecycle.
 
-## 接続専用入口（connect）と必要権限
+## Connecting to an existing schema and required privileges
 
-`connect(pool, schema, capacity)` verifies schema version 12 and matching
+`connect(pool, schema, capacity)` verifies schema version 13 and matching
 capacity in `schema_config`. It checks for the required tables and columns
 through the PostgreSQL catalog. A missing required table or column returns
-`NotFound`. Initialize version 12 in a fresh schema.
+`NotFound`. Initialize version 13 in a fresh schema.
 
-| 状況 | 結果 |
+| Condition | Result |
 |---|---|
-| schemaまたはtable、`schema_config`行が無い | `NotFound` |
-| schemaへのUSAGE、または`schema_config`のSELECTが無い | `PermissionDenied` |
-| version differs from 11 | `Unsupported("postgres schema")` |
-| 渡したCapacityが保存済みと異なる | `Conflict` |
-| schema識別子が不正 | `Invalid`（SQL実行前） |
+| Schema, table, or `schema_config` row is missing | `NotFound` |
+| Missing schema `USAGE` or `schema_config` `SELECT` | `PermissionDenied` |
+| Version differs from 13 | `Unsupported("postgres schema")` |
+| Supplied capacity differs from stored capacity | `Conflict` |
+| Invalid schema identifier or permit-backed capacity above `bigint` | `Invalid` before SQL execution |
 
-connect自体に必要な権限は次の2つだけで、CREATE・ALTER・ownership・superuserは不要。
+`connect` requires only these two privileges. CREATE, ALTER, ownership, and superuser access are unnecessary.
 
-- 対象schemaへの`USAGE`
-- `<schema>.schema_config`への`SELECT`
+- `USAGE` on the target schema
+- `SELECT` on `<schema>.schema_config`
 
-接続後のstoreでoperationを呼ぶには、そのoperationが触れるtableへの権限が別に要る（例: `get`は`runs`のSELECT、書込み系は該当tableのINSERT/UPDATE、permit取得は`capacity_slots`のSELECT/INSERT/UPDATE）。たとえばpermit取得は、tenant/Run scopeを遅延seedするため`capacity_slots`へのINSERTを伴う。operatorコマンドは、使うoperationに必要なtable権限だけを専用roleへ付与し、広域のDELETEやschema所有権を渡さない。`tests/connect.rs`が、ownerで`initialize`した後にCREATE/ALTER/所有権の無い専用LOGIN roleで`connect`でき、`schema_config`・capacity・DDLが接続前後で不変であること、各種不一致が拒否されることを実PostgreSQLで検証する。
+Subsequent operations require privileges on their tables. For example, `get` needs `SELECT` on `runs`, mutations need the applicable `INSERT` and `UPDATE`, and permit acquisition needs `SELECT`, `INSERT`, and `UPDATE` on `capacity_slots` because tenant and Run permits are seeded on demand. Grant the operator role only permissions required for its commands. `tests/connect.rs` checks on real PostgreSQL that after owner initialization a dedicated LOGIN role without CREATE, ALTER, or ownership can connect, that schema configuration, capacity, and DDL are unaffected, and that mismatches are rejected.
 
-## schemaと検索範囲
+## Schema and query scope
 
-| table | 正本とindex |
+| Table | Authoritative data and indexes |
 |---|---|
-| executions | 所有Run/operationの複合PK、固定request/Workspace入力JSONB、numeric revision、取消要求、最新観測、資源別条件/receipt JSONB、回収済み判定。未回収行の部分index |
-| schema_config | 不変のversion/Capacity。通常の更新ではlockしない |
-| runs | 受付入力request_spec（親期限適用前）と実効spec、Run単位のrevision・generation・owner/lease・checkpoint・終端/停止/回収/精算/配送状態・receipt。PK tenant/id、受付unique tenant/principal/request_key、親検索、session未完了sequenceのindex |
-| sessions | 衝突しないtenant/session key、受付sequence、context_revision |
-| attempts | 安定attempt ID、request/intent、送信世代/回数、result、external ID、usage観測、unsettled_result。Run/操作key/attempt unique、Runへの直接FK、Run未精算index。論理操作keyと有料attemptは区別する |
-| budget_accounts | 親口座、上限・予約・実費の各Amount、unknown件数、exhausted、tokens/costそれぞれの警告配送済み閾値 |
+| executions | Owning Run and operation composite PK, pinned request and Workspace input JSONB, numeric revision, cancellation intent, latest observation, per-resource conditions and receipts, and reclamation status. Partial index for unreclaimed rows |
+| schema_config | Schema version and configured capacity. Normal updates do not lock this row. `initialize` can change capacity |
+| runs | Original `request_spec` before inherited deadline, effective spec, per-Run revision, generation, owner and lease, checkpoint, terminal, stop, reclamation, settlement, delivery, and receipt state. Tenant/ID PK, unique tenant/principal/request key, parent index, and unfinished Session sequence index |
+| sessions | Unique tenant/Session key, admission sequence, and `context_revision` |
+| attempts | Stable attempt ID, intent and request, send generation and count, result, external ID, usage observations, and `unsettled_result`. Unique Run/operation key/attempt, direct Run FK, and unsettled Run index. A logical operation can have multiple paid attempts |
+| budget_accounts | Parent account, limit, reserved and used `Amount`, unknown count, exhaustion, and delivered warning thresholds per token and cost axis |
 | attempt_accounts | One attribution row per distinct reserved account, including the Run account, selected shared accounts, and all their ancestors. The composite primary key and foreign keys preserve the association, and the account index supports account-level lookup. |
 | budget_entries (view) | Joins attribution rows with attempts to report reserved amounts, usage, and settlement state. Read current balances from `budget_accounts`. |
+| slots | Holder key, kind, tenant, and Run. Unique key and Run/kind lookup index |
+| capacity_slots | Finite permits by scope and ordinal, with holder. Global, tenant, and Run scopes per operation kind and global and tenant queue scopes. Partial free-permit index and holder index |
+| queue_entries | Stable key, insertion sequence, tenant, priority, and deadline. Indexes for tenant/priority/order and deadline |
+| queue_tenants / queue_policy | Tenant candidates, last tenant, and consecutive priority selections. Used for dispatch ordering |
+| late_results | Append-only observations keyed by attempt, stale generation, worker, and digest, with time and original result |
+| attempts.recovery | `settle_recovered` audit evidence, including prior usage, pricing, new usage, amount, and time. JSONB or NULL. `initialize` adds the column if absent and only locks for the addition |
+| attempts.superseded_by_outcome_retry | Separates settlement of an unknown attempt from selection of the logical result. |
 
 Unreleased attempts carry their reservation generation and fixed preparation
 limit in `attempts.body_admission`. The first body release and zero-usage
@@ -202,15 +209,8 @@ settlement use the same Run and attempt locks. An expiry sweep rechecks eligible
 rows under those locks before returning account reservations and slot permits.
 Claim takeover and service handoff also settle unreleased attempts under the
 Run lock.
-| slots | 保持key/kind/tenant/Run。key unique、Run/kind検索index |
-| capacity_slots | scope/ordinalごとの有限permitとholder。global・tenant・Runのkind別、queueのglobal・tenant別。空きpermitの部分index、holder検索index |
-| queue_entries | 安定key、挿入順sequence、tenant、優先度、deadline。tenant/優先度/順序とdeadlineのindex |
-| queue_tenants / queue_policy | tenant候補、前回tenantと優先連続数。dispatch順序だけの小さな正本 |
-| late_results | attempt/旧世代/worker/digestのappend-only観測、時刻、元result |
-| attempts.recovery | owner settlement（`settle_recovered`）の監査: 旧usage・価格根拠・新usage・額・時刻（JSONB、無ければNULL）。既存runtimeへは`initialize`が列だけを追加する（lockは列が無い時だけ） |
-| attempts.superseded_by_outcome_retry | Separates settlement of an unknown attempt from selection of the logical result. |
 
-単一の`records(kind,key,data)`台帳は廃止する。revision、generation、sequence、時刻、状態などをentityごとの列に分け、spec・checkpoint・message・request・result・Amountなどの構造化値にはJSONBを使う。tenant、受付key、session、親、ownerの検索列は同じ正本からのgenerated列であり、二重書込みしない。
+Entity-specific columns replace the single `records(kind,key,data)` ledger for revisions, generations, sequences, times, and state. Structured specs, checkpoints, messages, requests, results, and `Amount` use JSONB. Generated columns project tenant, admission key, Session, parent, and owner from their authoritative values.
 
 Updates are scoped to the target Run. Dispatch and observation read the target
 attempt. Reservation reads the attempts for the logical operation. Recording
@@ -220,17 +220,17 @@ in the transition. Session checks read the session and at most one earlier
 unfinished Run. Cancellation propagation reads the target subtree.
 `queue_len`, `slot_count`, and `recovery_candidates` explicitly query across Runs.
 
-## lock順序
+## Lock order
 
-1. 受付identityだけのadvisory lock（start/admit_child）。
-2. 該当session行（sessionの新規業務/確定）。子受付は親/子のsessionをID昇順で先にlockする。
-3. 対象Run行を`FOR UPDATE`。取消・期限/予算終端およびフェーズ付き親の非成功終端の伝播は親から子へlockし、各親のlock取得後に子を検索する。子受付も親行をlockするので、検索中に子孫が抜け落ちない。
+1. Take an admission-identity advisory lock for start or child admission.
+2. Lock participating Session rows for new work or finalization. Child admission locks the parent and child Sessions in ascending ID order.
+3. Lock each target Run with `FOR UPDATE`. Cancellation, deadline or budget termination, and propagation of unsuccessful phased-parent termination lock from parent to child. Each child lookup follows its parent's lock acquisition. Child admission also locks the parent, preventing gaps in subtree discovery.
 4. Lock the participating budget accounts with one `SELECT … FOR UPDATE` in
    ascending account ID order. New reservations expand account chains through
    immutable parent links. Settlement uses the account IDs stored on the attempts.
-5. 更新対象slot/queue、容量permit。slotの直接操作はslot keyだけのadvisory lockも使う。
+5. Lock affected slots, queue entries, and capacity permits. Direct slot operations also take an advisory lock scoped to the slot key.
 
-checkpoint/renewは口座・容量のlockを取らない。全Run共通の更新lockは存在しない。schemaのadvisory lockは`initialize`のDDL初期化時だけ使う。connectはlockしない。
+Checkpoint and renewal need no account or capacity locks. Runs share no global update lock. `initialize` uses the schema advisory lock only for DDL initialization. `connect` takes no advisory lock.
 
 Capacity allocation takes free permits in global, tenant, and Run order using
 `FOR UPDATE SKIP LOCKED`. If it finds none, it waits up to the lock timeout
@@ -242,25 +242,25 @@ Initialization creates the global permits. Tenant and Run permits are created
 only for the required scope. Release locks the holder's permits in scope and
 ordinal order. Lease expiration alone does not release permits.
 
-queueの期限切れentryと通常entryは`FOR UPDATE SKIP LOCKED`で選ぶ。既存契約のtenant round-robinと**tenantをまたぐ**優先連続数を厳密に保つため、通常dispatchには専用の`queue_policy`行を使う。これも`SKIP LOCKED`で取得し、他dispatcherが保持中なら待たずNoneを返す。host workerは一時的な候補なしとしてpollする。**queueの順序決定だけは短いtransactionで一つずつ行う**。Run更新・受付・予算・slot操作はこの行を取得せず、全Runのstore処理を直列化しない。entryを別transactionが保持中でも、空いている別entryを取得できる。
+Expired and regular entries are selected with `FOR UPDATE SKIP LOCKED`. Standard dispatch also takes the dedicated `queue_policy` row with `SKIP LOCKED` to preserve tenant round-robin and the cross-tenant streak of priority selections. Dispatch returns `None` while another dispatcher holds that row, and workers can poll again. Only queue ordering is serialized in a short transaction. Run updates, admission, budgets, and slot operations skip that row. An entry locked by another transaction does not prevent selection of other free entries.
 
-## transactionと保存barrier
+## Transaction and persistence boundaries
 
-| 境界 | 同じtransactionで確定するもの |
+| Boundary | Committed together |
 |---|---|
-| 受付 | request同値照合、Run、session sequence、有限queueとpermit |
-| 子受付 | 親claimのfence、固定入力spec同値照合、新規作成時の取消/終端/絶対期限/session/tenant/口座の検査、子Run/queue/permit、ChildRun slot、親操作のAccepted結果（child Run ID）。同じtransaction内でstartの遷移を再使用し、外部送信はしない |
-| claim | owner/generation/lease、Run revision、active slotとqueue除去 |
-| renew | Run行のlock下で現行owner/generation/expiryを検査し、ownerのlease_untilだけを延長。同じclaimのphase sealによる解放を確認できれば`Released`を返す。いずれもRun revisionを維持 |
-| begin | 現owner/取消/期限/session、全祖先予約、attempt intent、帰属参照、kind別slot |
-| mark_pending_send | 現ownerと新規業務のfence、送信世代/回数、再送保証の世代/scope/期限 |
-| 結果 | 同値二重精算no-op/異値拒否、result/usage、全祖先の精算・unknown、slot解放、配送状態 |
-| wait | Waitingの保存と親の実行用Run slot/permit解放。ChildRun/有料operationのslot・未精算予約は保持 |
-| checkpoint | schema検査、Run revision CAS、履歴/cursor |
-| finalize | 未確定操作・予算・receipt/hash/根拠/設定/検証器版、session context、completion/出力/Run終端 |
-| 取消/回収 | 子孫伝播、queue除去、取消/停止/cleanupの独立状態。未精算予約は保持 |
+| Admission | Request equivalence, Run, Session sequence, bounded queue, and permit |
+| Child admission | Parent claim fence, pinned input equivalence, and cancellation, terminal, deadline, Session, tenant, and account checks for new children. Child Run, queue and permit, ChildRun slot, and accepted parent result containing child ID. Reuses start in the same transaction with no external send |
+| Claim | Owner, generation and lease, Run revision, active slot, and queue removal |
+| Renew | Current owner, generation, and expiry checks under the Run lock, followed by extension of only `lease_until`. Returns `Released` if a same-claim phase seal can be verified. Run revision is preserved |
+| Begin | Current owner, cancellation, deadline and Session checks, reservations for all ancestors, attempt intent, attribution, and kind-specific slot |
+| `mark_pending_send` | Current owner and new-work fences, send generation and count, and replay guarantee generation, scope, and expiry |
+| Result | Idempotent matching settlement, conflicting settlement rejection, result and usage, ancestor settlement and unknown state, slot release, and delivery state |
+| Wait | Waiting state and release of the parent's active Run slot and permit. ChildRun and paid operation slots and unsettled reservations remain held |
+| Checkpoint | Schema validation, Run revision CAS, history, and cursor |
+| Finalize | Open-operation, budget, receipt, hash, basis, configuration, and validator version checks, then Session context, completion, output, and Run terminal state |
+| Cancellation and reclamation | Descendant propagation, queue removal, and separate cancellation, stop, and cleanup state. Unsettled reservations remain held |
 
-親Policyの認可もtransaction外で行う。admit_childの新規受付と既存要求の再照会を分け、取消し・期限後の精算はowner fenceで継続する。フェーズ付きの親では開いているフェーズに限り新規受付・再照会が可能。祖先Sessionと同じSessionを子が使用する受付は拒否する。祖先のSession/親関係は不変なので参照だけを取得し、逆順の祖先Run lockは追加しない。
+Parent policy authorization runs outside the transaction. `admit_child` distinguishes new admission from lookup of existing requests. Settlement after cancellation or expiry continues under the owner fence. A phased parent can admit or look up children only in an open phase. A child cannot use an ancestor's Session. Ancestor Session and parent relationships are immutable, permitting reads without acquiring ancestor locks in reverse order.
 
 Database transactions close before external model or tool I/O.
 `synchronous_commit=on` requires WAL flush before a successful write response.
@@ -270,9 +270,15 @@ Updates use a five-second lock timeout and a 30-second statement timeout.
 Disk loss, asynchronous failover and exactly-once effects against arbitrary
 external APIs remain outside the storage contract.
 
-古いownerのrecord/observe_resultは`late_results`へ耐久保存した後OwnershipLostを返し、残高・slot・成功状態に反映しない。現ownerが照合する。終端Runも残存slot・未完了cleanup/精算から再発見する。
+`record` and `observe_result` from a stale owner durably append to `late_results` and return `OwnershipLost` without changing balances, slots, or success state. The current owner reconciles them. Recovery also finds terminal Runs with remaining slots, incomplete cleanup, or unsettled attempts.
 
-`observe_result`で現ownerのfenceとRun/attempt帰属を検証して保存した完全なApplied/Failedは、driverのdispatch/reconcileがlookupより先に再利用する。十分性は保存されたrequestのprice・quantityとusageから判定し、欠測を0とはしない。不正なusage観測も精算根拠にはせず保持し、後から正しいlookup結果で補える。完全な保存結果は異値observe/recordで置換できず、proven_unsent/mark_pending_sendによる再送も拒否する。現在のclaimと認可を再検証したrecordだけが全祖先を一回精算する。旧ownerのlate_resultsはこの経路に含めない。DBとControlStoreは信頼境界内であり、DB管理者の直接改ざんの検出は保証しない。
+If `observe_result` saves a complete Applied or Failed result after verifying current ownership and Run/attempt attribution, dispatch and reconciliation reuse it before lookup. Completeness depends on the pinned request price and quantities and measured usage. Invalid usage is retained as evidence but cannot settle the attempt. Later valid lookup evidence can complete it. Different observations or records cannot replace a complete result, and `proven_unsent` and `mark_pending_send` reject resending it. Only `record` under a revalidated claim and permission settles all ancestors once. Stale `late_results` follow their separate reconciliation path. The DB and ControlStore are trusted, including DB administration.
+
+Current-owner result writes and observations compare evidence while holding the
+attempt write lock. A stale lookup cannot downgrade saved evidence. Valid
+operation-boundary evidence from an old owner can be appended after settlement
+or while the current owner prepares a replay of the same attempt. The append
+checks the operation and attempt binding and leaves the ledger intact.
 
 The settled result is authoritative. Settlement clears redundant usage
 observations and unsettled results. Pending attempts retain partial evidence
@@ -291,33 +297,33 @@ replaced attempt settled at its reservation. For reconciliation, attribute
 the original reserved tokens, cost, and quantities to each saved account as
 used. The view records the absence of a provider usage receipt.
 
-## 検証と性能計測
+## Validation and performance measurement
 
-Memory/Pg共通51件ずつと既存Pg固有17件を維持する。追加6件は独立Run行lock、独立口座/permit lock、48 Runの共有祖先予約、16 Workerのqueue取り出し、throughput、再open後の巡回/優先順序を検証する（旧schema拒否の試験は旧形式検出を持たない方針により削除）。
+The benchmark baseline included 51 shared tests each on Memory and PostgreSQL and 17 existing PostgreSQL-specific tests. Six additions exercised independent Run locks, independent account and permit locks, ancestor reservations across 48 Runs, queue pulls by 16 workers, throughput, and tenant rotation and priority ordering after reopen.
 
-計測は専用DB `127.0.0.1:55433`、PostgreSQL 18.6、24 Runのrenewを各20回、合計480更新、concurrency=1/8/24で行う。値は当該環境の参考値でありSLO判定は行わない。巨大台帳の長期運用・DB kill/disk障害・非同期failoverは未検証。permit行数は設定容量と利用scope数に比例し、空いたtenant/Run用permit行のGCは今回実装しない。
+The dedicated PostgreSQL 18.6 benchmark used 24 Runs with 20 renewals each, 480 updates per condition, at concurrency 1, 8, and 24. It measured that environment only. Large long-lived ledgers, DB kill, disk failure, and asynchronous failover were outside this run. Permit rows scale with configured capacity and used scopes. Idle tenant and Run permit rows have no garbage collector.
 
-### 2026-10-25の最終結果
+### Results from 2026-10-25
 
-指定DBでMemory/Pg共通102件（51件ずつ、89.03秒）・Pg固有24件が全件成功。workspace全体は609 passed / 0 failed / 1 ignored。ignoreは並行2d側の実隔離ホストを要する1件で、Pgにはignoreなし。build/clippy/fmt/hashes/package --list --allow-dirtyも成功。hashesは87採用ファイルのheaderとbaselineを検証し、RIG_SNAPSHOT未設定のため上流原本hashの再照合は0件。packageのmetadata未記載warningは残る。
+The dedicated database passed all 102 shared Memory and PostgreSQL cases (51 each, 89.03 seconds) and all 24 PostgreSQL-specific cases. Workspace totals were 609 passed, zero failed, and one ignored real-isolation case. Build, Clippy, formatting, hashes, and `cargo package --list --allow-dirty` passed. The historical hash check verified headers and baseline evidence for 87 adopted files. It checked zero upstream source hashes because `RIG_SNAPSHOT` was unset. Package metadata warnings remained.
 
-48 Runを同時に予約させ、20件成功・28件ReservationDenied、共有上限400/400を維持した。独立Run行を別transactionが保持していても別tenantのrenewが1秒以内に成功し、独立口座/占有global permitの保持中にも別tenantのbeginが1秒以内に成功した。16 Workerによる64 queue entryの取り出しは64 unique・重複0・残件0。
+With 48 simultaneous reservations, 20 succeeded and 28 returned `ReservationDenied`, holding the shared limit at 400/400. While another transaction held an independent Run row, a different tenant renewed within one second. While an independent account and occupied global permit were locked, another tenant began within one second. Sixteen workers claimed 64 unique queue entries, with no duplicates or leftovers.
 
-throughput試験だけを選択した実行（24 Run、各20 renew、各条件480件）の結果：
+Isolated throughput test results for 24 Runs, 20 renewals each, and 480 updates per condition.
 
-| concurrency | 件数 | 所要時間 ms | 更新/秒 |
+| Concurrency | Updates | Elapsed ms | Updates/sec |
 |---:|---:|---:|---:|
 | 1 | 480 | 3567.939 | 134.53 |
 | 8 | 480 | 1025.180 | 468.21 |
 | 24 | 480 | 596.839 | 804.24 |
 
-他テストと共走する全Pg試験実行の値とは区別する。プロセス全体やDBの他負荷まで隔離したbenchmarkではなく、SLOの達成判定や本番性能の保証はしない。試験結果は上表の範囲に限定する。
+These figures describe the selected test and can differ when the full suite runs concurrently. The benchmark did not isolate all database or process load and establishes no production SLO.
 
-## 2e：耐久ExecutionLedger
+## 2e: Durable ExecutionLedger
 
-PgStoreはExecutionLedgerを実装し、`0001.sql`で`executions`を作成する。台帳はRunStore/OperationStoreと別の保存境界であり、外部取得前にintentのCOMMITを待つ。通常のSandbox受付・予約後のintent未保存は、既存operationから同じidentityで再照合する。台帳のCOMMITは業務成功や費用精算のreceiptではない。
+PgStore implements ExecutionLedger, and `0001.sql` creates `executions`. The ledger commits intent before external acquisition, independently of RunStore and OperationStore writes. If Sandbox admission and reservation committed but intent persistence did not, use the original operation identity to reconcile. Business success and settlement need their own receipts.
 
-ownerとcontext_operation、requestは不変。tenant/run_idはownerのgenerated列で検索し、全体records復元はしない。insertは同じPKの要求同値だけ冪等に返す。CASは対象行だけをFOR UPDATEし、Memoryと共通のExecutionRecord::advanceでrevision・取消・観測・資源条件/receiptを検証する。reclaimed列は同じtransactionでresourcesから算出し、pending()は未回収部分indexを使える管理検索とする。各資源の解放条件と確認はresources、証拠となる最新backend観測/費用はobservationに保存する。取消だけでは解放しない。
+Owner, `context_operation`, and request are immutable. Indexed generated owner columns support tenant and Run lookup without loading all records. Insert is idempotent only for equal requests with the same primary key. CAS locks the target row and uses the shared `ExecutionRecord::advance` logic to verify revision, cancellation, observations, and the resource conditions and receipts. The transaction computes `reclaimed` from resources. `pending()` can query a partial index for unreclaimed rows. `resources` holds release conditions and confirmation, and `observation` holds the latest backend and cost evidence. Cancellation alone releases nothing.
 
 Ledger writes use `synchronous_commit=on`, a five-second lock timeout and a
 30-second statement timeout. SQL failures and unknown COMMIT outcomes return
@@ -327,9 +333,9 @@ The ledger is an independent host contract without foreign keys to Runs or
 attempts. The host binds the Run and operation and must authorize the claim
 separately from ledger operations.
 
-Memory/Pgに同一6件の契約suiteを適用する（固定入力/identity、CAS/取消/条件、資源別receipt、client再生成後の回収/冪等性、registry全喪失、dispatch再生成後の同値照合/予約精算）。Pg追加試験ではinsert/CASのSQL失敗rollbackと2client同時CASの一勝一敗を確認する。backend再識別の境界は[execution](execution.md)を参照。PgStoreを作り直してもProcessBackendのmemory registryを復元することはできない。
+Memory and PostgreSQL share six contract cases covering pinned input and identity, CAS and cancellation, resource receipts, idempotent recovery with a new client, registry loss, and request matching and settlement after dispatch recreation. PostgreSQL also checks rollback on SQL insert or CAS failure and that concurrent same-revision CAS has one winner. See [execution](execution.md) for backend rediscovery. Recreating PgStore leaves a lost ProcessBackend registry unavailable.
 
-## 予算・受付方針
+## Budget and admission policy
 
 PostgreSQL stores account policy, extra quantity reservations and usage, and
 delivered warnings in JSONB columns on `budget_accounts`. A new reservation
@@ -340,110 +346,60 @@ commits the checked timestamp with the attempt. Release and settlement lock the 
 replacement settlement can also lock the original attempt's accounts.
 Run policy lives in the spec. Priority and fairness weight live in
 `queue_entries.scheduling`. The scheduler uses the same `budget::queue_index`
-as the memory store. Provision schema 12 in an empty namespace.
+as the memory store. Provision schema 13 in an empty namespace.
 
 ## Host-owned transaction
 
 `lock_account_in`、`start_in`、`admit_child_in`、`create_account_in`、`create_account_with_policy_in`、`terminate_in`、
-`finalize_in` は `&mut sqlx::Transaction<'_, Postgres>` に参加する公開 API。
-`start_in` は RunSpec.account で既存口座を指定でき、RunSpec.parent で親子関係を
-指定する。独立した後続 Run も同じ口座を共有できる。受付の同 key・同内容は
-同じ Run を返し、異内容は Conflict。親の期限適用前の受付内容（request_spec）を保存・比較し、元の child spec を再実行できる。
-`admit_child_in(tx, claim, operation_key, spec, now)` は通常の子受付と同じ親fence・固定入力spec照合・slot・親操作保存を一つのsavepoint内で行う。固定入力のdigestは親のChildRun操作、実効受付specは子のrequest_specへ保存する。受付identityは親Run ID・保存用操作key・元request_keyのJSON tupleで分離する。フェーズ付きの親では保存用操作keyにフェーズを含める。
-通常の trait API と同じ遷移・lock・保存処理を使い、hook/callback は持たない。
+`lock_account_in`, `start_in`, `admit_child_in`, `create_account_in`, `create_account_with_policy_in`, `terminate_in`, and `finalize_in` can join `&mut sqlx::Transaction<'_, Postgres>`. Use `RunSpec.account` to select an existing account and `RunSpec.parent` for parentage. Independent later Runs can share the account. An identical admission under the same key returns the same Run. A differing request returns `Conflict`. The store compares the original `request_spec` before applying inherited deadlines so the original child request can be replayed. `admit_child_in(tx, claim, operation_key, spec, now)` applies the normal parent fence, pinned input comparison, slot reservation, and parent operation update inside one savepoint. It pins the input digest on the parent's ChildRun operation and stores the effective admission spec on the child's `request_spec`. Admission identity uses a JSON tuple of parent Run ID, stored operation key, and original request key. For phased parents, the stored key includes the phase. These APIs share transitions, locks, and persistence with the trait methods.
 
-host は同じ transaction で独自の SQL を実行し、最後に commit/rollback する。
-各 API の成功は未 commit の staged write であり、耐久成功ではない。
-API は savepoint を使い、失敗時はその呼出しの部分更新を戻す。host は一連の
-処理のどれかが失敗したら外側も rollback する。外側の rollback では口座・Run・
-queue/permit がすべて消え、予約や外部 I/O は開始しない。
-`terminate_in` は成功以外の終端、`finalize_in` は検証済み成功の既存条件を守る。
+The host can issue its own SQL in the same transaction and then commits or rolls it back. A successful API call stages writes until commit. On failure, its savepoint rolls back partial updates. The host rolls back the outer transaction if any part of its workflow fails. Outer rollback discards staged accounts, Runs, queue, and permit changes before reservations or external I/O start. `terminate_in` follows the unsuccessful termination contract, and `finalize_in` requires the established conditions for validated success.
 
-同じ database/namespace の初期化済み store と通常の READ COMMITTED transaction
-を使う。transaction 全体で既存の lock 順序を守り、SQL の待機は有限とする。
-API は synchronous_commit=on、lock_timeout=5s、statement_timeout=30s を設定する。
-host は commit 前にこれらを弱めず、外部 I/O 中は transaction を保持しない。
+Use an initialized store for the same database and namespace and a normal READ COMMITTED transaction. Follow the lock order throughout. The API sets `synchronous_commit=on`, `lock_timeout=5s`, and `statement_timeout=30s`. Keep those settings through commit and close the transaction before external I/O.
 
-`lock_account_in(tx, tenant, id)` は同じ transaction で対象口座と全祖先を口座ID昇順に FOR UPDATE し、対象の Account（tenant・保存された明示的 policy・limit・現在残高）を返す。対象 tenant の不一致は PermissionDenied、不在は NotFound。policy や上限を既定値へ置換しない。lock は外側の commit/rollback まで保持する。
+`lock_account_in(tx, tenant, id)` locks the target and every ancestor with `FOR UPDATE` in account ID order, returning the target Account with tenant, persisted explicit policy, limits, and current balances. A tenant mismatch returns `PermissionDenied`, and absence returns `NotFound`. Locks remain until outer commit or rollback.
 
-既存 Run を変更する transaction は上記の session → Run → 口座順を守る。既存 Run の finalize_in 等より先に口座を lock しない。口座を先に lock して後続 start_in を行う場合は、既存 Run の親・session を取得しない独立 Run の受付に限定する。同じ transaction 内の未 commit 新規口座・Run は使用できる。複数の独立した口座階層を逆順で追加 lock しない。
+Transactions modifying existing Runs follow Session, Run, then account lock order. Lock the existing Run before locking accounts for operations such as `finalize_in`. If an account is locked before `start_in`, admit only an independent Run that needs no existing parent or Session lock. The same transaction can use its own uncommitted new account or Run. Keep additional account hierarchies in lock order.
 
-子受付の停止境界は`child_restart_across_processes`で検証する。試験adapterが通常のspawn_child/admit_child_inを呼び、子・親操作・queue/slotの未commit書込み後に外側transactionを保持して別OS processからSIGKILLする。DBの親行lock取得をrollback完了の同期証拠とし、部分的な残存がないことを検査する。commit後・応答前、子正常完了後・親join/採用/精算前でもkillし、独立process/poolで同じchild ID・保存completion・一回の親確定と親子の有料精算に収束する。sleepやtimeout延長を同期点には使わない。
+`child_restart_across_processes` calls standard `spawn_child` and `admit_child_in`, then uses SIGKILL from another process while the outer transaction holds uncommitted child, parent operation, queue, and slot writes. Acquisition of the parent row lock proves rollback is complete, and the test checks for partial remnants. It also kills after commit before reply, and after child success before parent join, adoption, and settlement. Independent processes and pools recover the same child ID, saved completion, one parent finalization, and paid settlement for both Runs. Synchronization uses database evidence.
 
-## 試験DB回収のローカル検証（2026-10-27）
+## Local test database reclamation (2026-10-27)
 
-所有境界・起動・回収・環境別設定と正式18コマンドは[README](../../README.md#local-validation)を参照。
-基準は `cb9b22c`、Rust 1.98.0、PostgreSQL 18、ローカル `/dev/shm=1 GiB`。
-試験環境の runner を追加し、ライブラリの schema／pool close と再開処理は変更していない。
-正式18コマンドはすべて成功し、test 2コマンドの追加反復を含む20実行が終了コード0。
-runnerの最終修正後にfmtとworkspace clippyの既定・featuresを再実行し、いずれも成功した。
+See [local validation](../../README.md#local-validation) for ownership, setup, reclamation, environment, and the 18 validation commands. The baseline was `cb9b22c` with Rust 1.98.0, PostgreSQL 18, and local `/dev/shm=1 GiB`. All 18 commands succeeded. Two additional test repeats brought the total to 20 successful invocations. Formatting and default and feature workspace Clippy passed after the final runner change.
 
-workspace test を既定→features→既定→featuresの順に実行した実測値：
+Workspace tests ran in default, features, default, features order.
 
-| 終了時点 | maintenance DBのschema数 | 全client接続数（観測用接続含む） | 所有suite DB残留 | libtest成功／失敗／ignored |
+| Checkpoint | Maintenance DB schemas | Client connections including observer | Suite-owned DBs remaining | libtest passed / failed / ignored |
 |---|---:|---:|---:|---|
-| 開始前 | 323 | 1 | 0 | — |
-| 既定1回目 | 325 | 18 | 0 | 816 / 0 / 12 |
-| features 1回目 | 324 | 9 | 0 | 881 / 0 / 13 |
-| 既定2回目 | 323 | 1 | 0 | 816 / 0 / 12 |
-| features 2回目 | 323 | 9 | 0 | 881 / 0 / 13 |
+| Before | 323 | 1 | 0 | — |
+| Default 1 | 325 | 18 | 0 | 816 / 0 / 12 |
+| Features 1 | 324 | 9 | 0 | 881 / 0 / 13 |
+| Default 2 | 323 | 1 | 0 | 816 / 0 / 12 |
+| Features 2 | 323 | 9 | 0 | 881 / 0 / 13 |
 
-共有サーバーの別jobが同時に動作しており、全schema／接続数にはその変動を含む。
-suite終了後の所有DBは各回0で、そのDBへの残留接続も0。開始時のschema名一覧は保持され、
-全体の増減をrunnerの資源増加・削除へ帰属していない。containerは11→11、volumeは34→34で
-一覧も同一。このrunnerが作成・削除したcontainer／volumeは0。
-成功数はlibtest出力の集計で、子processの報告やfeature別の重複を含む。
-1組1,697、2組3,394を独立した試験数・保証数としない。uniqueな試験identityの総数は未集計。
-ignoredは通常suiteで実行していない隔離試験等であり、成功件数へ含めない。
+Other jobs on the shared server contributed to total schema and connection changes. Every suite ended with zero owned databases and zero connections to those databases, and the original schema names were preserved. The same 11 containers and 34 volumes were present before and after. Libtest totals include child output and overlapping feature runs. The 1,697 successes per pair and 3,394 across both pairs are invocation totals. Unique test identities were not counted, and ignored isolation tests are excluded from passing totals.
 
-別途、正常終了・通常失敗・SIGABRTを各2回実行し、各回の所有DBを回収した。
-Rust panicは終了コード101を返し、当該DB残留0を確認した。
-管理runnerのみSIGKILLした後は生存中の子のDBを保護し、子もSIGKILLした後の次回実行で
-回収した。並行suite、同prefixでも所有記録のないDB、異なるendpointのintentは保持した。
-DB作成後comment前の停止相当（完全なintent＋未comment DB）は回収し、
-DB作成前の停止相当（intentのみ）も回収した。実際の電源断・Postgres自体の再起動ではない。
+Separate probes ran normal exit, ordinary failure, and SIGABRT twice each and reclaimed all owned databases. A Rust panic returned 101 and left no database. After killing only the runner with SIGKILL, a later invocation protected the live child's database. It reclaimed it after the child was also killed. The runner preserved other active suites, matching-prefix databases lacking ownership, and intents for another endpoint. It recovered both a complete intent with an uncommented database and an intent before creation. These probes cover process stops around database creation.
 
-生ログ・probe source・snapshotはローカル `target/rt-db-validation/` に保存し、保持期限は
-2026-11-03とする。確認後にこのdirectoryだけを削除する。失敗DBを証拠目的では保存しない。
-SIGKILLからの回収に必要な `target/test-db-intents/` はこのログdirectoryと別であり、
-回収前に削除しない。Hosted CI、実Linux／macOS隔離試験の追加実行はこの記録の対象外。
 
-### runner 自身の回帰試験
+### Runner regression tests
 
-上記は当時の手動 probe の記録であり、example 内の所有判定テストが通常の
-`cargo test --workspace` で実行された証拠ではない。CI は runner の事前 build 後に
-`cargo test -p runtrell-postgres --locked --example test_db_runner` を明示実行する。
-対象は [runner の試験 module](../../crates/runtrell-postgres/examples/test_db_runner/tests.rs)。
-他の実装の試験結果はこの表の証拠に含めない。
+CI explicitly runs `cargo test -p runtrell-postgres --locked --example test_db_runner` after building the runner. The [runner test module](../../crates/runtrell-postgres/examples/test_db_runner/tests.rs) verifies the following behavior separately from the historical manual probes.
 
-| 振る舞い | 実行する test 名と検査内容 |
+| Behavior | Test and checks |
 |---|---|
-| 所有印の厳密な形式 | `accepts_only_exact_ownership_marker`：完全一致・異なる形式の拒否 |
-| 相対 target directory の入口 | `entrypoint_resolves_relative_target_from_crate_directory`：Cargo と同じ crate 作業ディレクトリから root 相対の target を解決。DB を使わない入口の probe |
-| 親 SIGKILL、子の生存中、次回回収 | `live_child_survives_other_runner_then_sigkill_is_reclaimed`：実 runner を kill、子の生存中は別 runner が保持、子の終了後に DB と intent を回収 |
-| CREATE と COMMENT の間 | `creation_gap_requires_lock_and_exact_intent`：同じ作成手順の未 comment DB を用意、作成 lock 保持中と intent 不一致では保持、lock 解放後に完全一致で回収。実際の電源断ではない |
-| 通常失敗、cleanup 失敗、利用中接続 | `ordinary_failure_cleans_up_but_active_connection_reports_cleanup_failure`：子の終了コード 37 を保持して回収、専用接続が残る間は cleanup エラーと DB 保持、自分の接続を閉じた後に次回回収 |
-| 異なる印、他の owner role | `foreign_marker_and_other_owner_are_preserved`：自作の専用 DB と role を用意し、回収関数と実 runner の両方で保持を検査。その fixture だけを試験終了時に削除 |
+| Exact ownership marker | `accepts_only_exact_ownership_marker` accepts only a complete match and rejects other formats |
+| Relative target directory | `entrypoint_resolves_relative_target_from_crate_directory` resolves the repository-relative target from the crate working directory used by Cargo, without a database |
+| Parent SIGKILL and surviving child | `live_child_survives_other_runner_then_sigkill_is_reclaimed` kills the runner, verifies another runner preserves the living child's DB, then reclaims the DB and intent after the child exits |
+| Between CREATE and COMMENT | `creation_gap_requires_lock_and_exact_intent` creates an uncommented DB, preserves it during the creation lock or intent mismatch, and reclaims it on an exact match after lock release |
+| Failure and active connections | `ordinary_failure_cleans_up_but_active_connection_reports_cleanup_failure` preserves child exit code 37 and reclaims when possible. Active connections yield cleanup failure and preserve the DB until a later invocation after disconnection |
+| Foreign marker and owner | `foreign_marker_and_other_owner_are_preserved` tests both reclamation and the runner against dedicated fixtures. Only those fixtures are deleted afterward |
 
-DB 試験は module 内で直列化し、子 runner では Cargo を起動しない。事前 build と
-Unix／`CARGO_TARGET_DIR` の実行条件は [README](../../README.md#local-validation) を参照。
-名前・comment は fixture の識別情報であり、権限や本番判定の代用ではない。
-接続先・owner・advisory lock・process 生存・利用中接続・intent の照合を維持し、
-強制切断・FORCE DROP・回収範囲の拡大は加えていない。
+Database tests are serialized within the module. Child runners do not invoke Cargo. See [local validation](../../README.md#local-validation) for build order, Unix, and `CARGO_TARGET_DIR` requirements. Fixture names and comments identify test records. Reclamation checks endpoint, owner, advisory lock, process liveness, active connections, and intent. It leaves active sessions connected and does not use FORCE DROP.
 
-相対 `CARGO_TARGET_DIR` では Cargo が test を crate ディレクトリから起動するため、
-従来の入口が build 済み runner を見失う不整合を fresh checkout で再現した。
-入口で repository root 基準へ解決する修正と上記の回帰試験を追加した。
+Cargo starts these tests from the crate directory. The runner resolves relative `CARGO_TARGET_DIR` from the repository root so it can find the built binary from that entry point.
 
-ローカル再検証（2026-10-27、基準 HEAD `4331b3a` の未 commit tree）：macOS、
-Rust 1.98.0、使い捨て PostgreSQL 18.6、`CARGO_INCREMENTAL=0`、固定 Rig snapshot で
-正式18コマンドと上記の明示実行がすべて終了コード0。明示実行は6 passed／0 failed／
-0 ignored。fresh checkout でも文書の build 順序を通し、絶対・相対 `CARGO_TARGET_DIR`
-の双方で6件成功した。未 build 時は説明付きで失敗し、別経路へ fallback しない。
-入口の回帰試験は旧 script で失敗し、修正版で成功した。
-終了時の suite DB・専用 role・intent 残留は0、maintenance DBの既存schema一覧は保持。
-生ログは `target/rt-run-validation/`（保持期限2026-11-03）。Hosted CI と Linux での
-追加試験実行は未確認であり、ローカル成功をその代わりにはしない。commit・push は未実施。
+On 2026-10-27, a local run based on `4331b3a` passed all 18 documented commands plus the explicit runner test with six passes, zero failures, and zero ignored tests. It used macOS, Rust 1.98.0, disposable PostgreSQL 18.6, `CARGO_INCREMENTAL=0`, and a pinned Rig snapshot. A fresh checkout passed all six cases with absolute and relative `CARGO_TARGET_DIR`. A missing build produced an explicit failure. The relative-path regression test failed before the fix and passed with it. The run left no suite DB, dedicated role, or intent and preserved the existing maintenance DB schema list.
 
 ## Shared allowance ledger
 

@@ -56,7 +56,7 @@ whether expiry advances to the next reviewer.
 | `deny` | `reject_once` | Reject this send |
 | `escalate` | `reject_once` | Forward to the next configured reviewer |
 
-The escalation option, labeled `引き継ぐ`, appears when the chain has a next reviewer. Escalation
+The option to hand off the review appears when the chain has a next reviewer. Escalation
 records the routing decision and keeps the operation unsent while the next
 reviewer decides. Ordinary permission, claim, deadline and budget checks still
 apply. A disconnected or cancelled reviewer cannot authorize a send. Tool
