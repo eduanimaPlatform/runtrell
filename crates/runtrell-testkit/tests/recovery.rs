@@ -291,3 +291,58 @@ fn cancelled_unsent_compaction_releases_reservations() {
         recovery_contracts::cancel_unsent_compaction(store.clone(), store).await;
     });
 }
+
+#[test]
+fn tool_lookup_preserves_the_observed_boundary() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(
+        recovery_contracts::tool_lookup_preserves_the_observed_boundary(Arc::new(
+            MemoryStore::default(),
+        )),
+    );
+}
+
+#[test]
+fn evidence_stale_lookup_preserves_stronger_boundary() {
+    runtrell_testkit::block_on(
+        runtrell_testkit::recovery_contracts::stale_lookup_preserves_stronger_boundary(
+            std::sync::Arc::new(runtrell::memory::MemoryStore::default()),
+        ),
+    );
+}
+
+#[test]
+fn evidence_observation_preserves_stronger_boundary() {
+    runtrell_testkit::block_on(
+        runtrell_testkit::recovery_contracts::observation_preserves_stronger_boundary(
+            std::sync::Arc::new(runtrell::memory::MemoryStore::default()),
+        ),
+    );
+}
+
+#[test]
+fn evidence_accepted_tool_boundary() {
+    runtrell_testkit::block_on(
+        runtrell_testkit::recovery_contracts::accepted_tool_boundary_evidence(std::sync::Arc::new(
+            runtrell::memory::MemoryStore::default(),
+        )),
+    );
+}
+
+#[test]
+fn evidence_failed_lookup_race() {
+    runtrell_testkit::block_on(
+        runtrell_testkit::recovery_contracts::stale_lookup_preserves_failed(std::sync::Arc::new(
+            runtrell::memory::MemoryStore::default(),
+        )),
+    );
+}
+
+#[test]
+fn evidence_boundary_then_tool_acceptance() {
+    block_on(
+        runtrell_testkit::recovery_contracts::boundary_then_tool_acceptance(std::sync::Arc::new(
+            MemoryStore::default(),
+        )),
+    );
+}

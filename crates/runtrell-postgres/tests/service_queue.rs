@@ -1315,7 +1315,7 @@ async fn worker_retries_transient_claim_and_renewal_until_confirmed_expiry() {
 #[tokio::test]
 async fn worker_releases_unsent_reservation_when_its_lease_expires() {
     for recorded in [false, true] {
-        let (control, _pool, store) = worker_storage_fixture().await;
+        let (control, pool, store) = worker_storage_fixture().await;
         let clock = TestClock::default();
         clock.set(1);
         let (worker, stop, mut claims) = worker_with_pending_handler(control, clock.clone());
@@ -1343,6 +1343,8 @@ async fn worker_releases_unsent_reservation_when_its_lease_expires() {
             request.reserve
         );
 
+        // Keep the expired worker from settling through its single control connection.
+        let connection = pool.acquire().await.unwrap();
         stop.send(true).unwrap();
         clock.set(claim.lease_until);
         assert!(
@@ -1356,6 +1358,20 @@ async fn worker_releases_unsent_reservation_when_its_lease_expires() {
             .unwrap()
             .unwrap()
             .unwrap();
+        assert_eq!(
+            store.account(&account).await.unwrap().reserved,
+            request.reserve
+        );
+        drop(connection);
+
+        // Takeover settles before-body reservations in the claim transaction.
+        let replacement = store
+            .claim_next("replacement", clock.now(), 300)
+            .await
+            .unwrap()
+            .expect("the expired run must be available to a different worker");
+        assert_eq!(replacement.run, claim.run);
+        assert_eq!(replacement.generation, claim.generation + 1);
 
         let op = store
             .operation(&claim.run, "waiting")

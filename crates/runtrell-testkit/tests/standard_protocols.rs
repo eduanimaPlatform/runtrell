@@ -234,7 +234,7 @@ impl Transcript {
             json!([
                 {"optionId":"allow-once","name":"Allow once","kind":"allow_once"},
                 {"optionId":"deny","name":"Deny","kind":"reject_once"},
-                {"optionId":"escalate","name":"引き継ぐ","kind":"reject_once"}
+                {"optionId":"escalate","name":"Send to next reviewer","kind":"reject_once"}
             ])
         );
         (request["id"].clone(), tool)

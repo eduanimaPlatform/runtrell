@@ -504,7 +504,7 @@ async fn handle_reviews(
         if request.has_next {
             options.push(PermissionOption::new(
                 "escalate",
-                "引き継ぐ",
+                "Send to next reviewer",
                 PermissionOptionKind::RejectOnce,
             ));
         }

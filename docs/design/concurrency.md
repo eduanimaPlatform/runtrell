@@ -1,4 +1,4 @@
-# 共有予約・並列制御
+# Shared reservations and concurrency
 
 Configure global, tenant, and Run limits for each operation kind through
 `Capacity`. Starting work and work awaiting confirmed stop occupy slots. A
@@ -18,11 +18,11 @@ arrives. The store atomically admits the body or closes the unreleased attempt
 at zero usage and returns its reservation and dispatch slot. Once the body is
 admitted, its accounting follows the external result and recovery path.
 
-ModelLimitsはcontext/max_output/min_max_output_tokensと価格snapshotを持つ。Shrink選択時だけ残予算へ出力capを縮め、hostのmin_output_budget_tokensと接続先が受理するmax_output指定下限の両方を守る。いずれも実生成token数の下限は保証しない。他の方針は物理上限までの要求が予約できなければ拒否する。費用は整数で計算し、自動価格取得はしない。警告到達とSystemNoteは同じtransactionで保存する。閾値を飛び越えた場合は最高値を通知し、再開・別Runで再配送しない。
+`ModelLimits` holds context and output limits, `min_max_output_tokens`, and a price snapshot. Only Shrink reduces the output cap to fit the remaining budget. It respects both the host’s `min_output_budget_tokens` and the provider’s minimum accepted output cap. The minimums apply to the cap and give no guarantee about actual output length. Other policies deny requests whose full cap cannot be reserved. Costs use integer arithmetic and prices come from the snapshot. The store records each crossed warning threshold and its SystemNote in one transaction. When a charge crosses multiple thresholds, it reports the highest and does not redeliver it on resume or in another Run.
 
-queueは全体・tenant上限、待機deadline、SchedulingPolicy(priority, weight)を保存する。tenant巡回を最優先し、tenant内では高いpriorityを先にする。従来同様scheduler全体の連続優先選択を数え、weight（正の有限値）だけ連続優先した後は、最も古い低優先要求を選び飢餓を防ぐ。等priorityはFIFO。優先度をpurpose等の業務文字列から推測しない。MemoryとPostgresは同じqueue_indexを使い、巡回位置・連続選択数を保存する。期限切れはQueueTimeoutで除去、取消も除去する。slot不足でI/Oを始めず、呼出し元へ機械的Waitingを返す。lease切れだけでは外部停止と扱わず、照合確認前に再割当しない。
+The queue stores global and tenant limits, the waiting deadline, and `SchedulingPolicy(priority, weight)`. Tenant rotation takes precedence, then higher priority within a tenant. After a consecutive priority streak of the configured positive finite weight, the scheduler selects the oldest lower-priority request to prevent starvation. Equal priorities use FIFO. Priority is explicit and independent of business strings such as purpose. Memory and PostgreSQL share `queue_index` and persist rotation and streak state. An expired entry is removed with QueueTimeout, and cancellation also removes an entry. When no slot is available, callers receive a machine-readable Waiting result before any I/O. Lease expiry alone cannot confirm an external stop. Reconcile before reassigning the slot.
 
-障害retryはpolicyで最大attempt数、backoff、累積待機時間を設定し、provider rate limitを尊重する。Runのturn/tool回数の既定上限は置かない。hostの既定deadlineも設定しない。非同期jobはPendingを返しworker占有を解く。厳密なCPU/RAM/停止保証が必要なnative toolは適合ExecutionBackendへ配置する。
+Retry policy sets the maximum attempts, backoff, and cumulative wait, subject to provider rate limits. Run turns, tool calls, and host deadlines have no default limit. Async jobs return Pending and release the worker. Use a compatible `ExecutionBackend` for native tools that require strict CPU, RAM, or stop guarantees.
 Follow the [provider retry contract](providers.md#explicit-transient-http-failures)
 for explicitly transient Model failures. An ambiguous result requires outcome
 recovery before any replay. Recording the completed send frees concurrency
@@ -31,9 +31,9 @@ permits, while unknown usage keeps the attempt's cost reserved.
 For scheduling after a lost model response, see
 [unknown outcome recovery](execution-boundary.md#recovering-an-unknown-model-outcome).
 
-## 参照adapterの配置
+## Reference adapters
 
-MemoryStoreのmutexは短いtransactionだけを保護し、モデル/toolのawait中には保持しない。独立したRunのI/O全体をglobalに直列化しない。実DB adapterではaccount祖先の安定したlock順、Run/operation CAS、共有slotのunique制約を実装し、複数processから試験する。
+The MemoryStore mutex protects short transactions and is released before awaiting a model or tool. Independent Runs can perform I/O concurrently. Database adapters use a consistent lock order for account ancestors, CAS for Runs and operations, and unique constraints for shared slots. Test those guarantees across processes.
 
 Check the finite queue capacity at admission. The scheduler orders work by
 tenant rotation and priority. Workers claim a selected Run, and a recovery
@@ -42,15 +42,15 @@ the durable intent. Work still executing externally holds its permit through
 completion or confirmed stop. A ChildRun holds its lifetime slot until it
 reaches a confirmed terminal state.
 
-Clockの時刻・deadline・timeout・lease・backoff・retry_after・retentionは同じ単位、すなわちUTC Unix millisecond（期間はmillisecond）としてhostが実装する。秒を混ぜない（詳細は[api](api.md#時刻と期間の単位)）。fake clockは0起点の仮想時刻である。leaseの延長、jobの照会、retry待機はRoot Run期限や共有予算を新しくしない。Clock::wait_untilによりI/O待機を打ち切っても、外部停止とは扱わない。2dの[ExecutionBackend](execution.md)は対応能力を照会し、非対応の厳密なCPU/RAM/停止要件を拒否する。Future timeoutは実停止のreceiptではない。
+Hosts use UTC Unix milliseconds for clock readings and deadlines, and milliseconds for timeouts, leases, backoff, retry delays, and retention. See [time and duration units](api.md#time-and-duration-units). Test clocks start at zero. Renewing a lease, looking up a job, and waiting to retry leave the root Run deadline and shared budget in place. `Clock::wait_until` can end an I/O wait. An external stop requires its own receipt. [ExecutionBackend](execution.md) reports capabilities and rejects unsupported strict CPU, RAM, and stop requirements.
 
-2bのファイルtoolはRun内で既定直列。descriptor.conflict_scopeはnamespace、operation.scopeは提示descriptor全体のdigestを固定し、復旧時も実装版/account/schema/認可scopeを照合する。ファイルの競合はnamespace revisionとfile revision CASで拒否する。memoryのmap lockはnamespaceの検索だけ、localのroot gateはnamespace directoryを開くまでで、実データI/O中はnamespace別lockだけを保持する。並行Run全体のglobal I/O lockは置かない。
+File tools run sequentially within a Run by default. The descriptor’s conflict scope is the namespace, and the operation scope pins the full descriptor digest. Recovery also checks implementation version, account, schema, and authorization scope. Namespace and file revision CAS reject conflicting edits. Memory holds the map lock only for namespace lookup. The local root gate covers opening the namespace directory. Data I/O holds only the namespace lock.
 
 
-## I/Oを待つ境界
+## Asynchronous I/O
 
-ControlStore・WorkspaceStore・ArtifactStore・ContextStore・Tool/ModelPort等のfutureはSendを保証する。RegisteredToolの型消去後も維持する。RuntimeはArc所有のValidator/Finalizerをspawn_blockingへ出し、EvidenceStoreの同期I/OがTokio workerを占有しない。ValidationToolも同じ境界を使う。DataStoreは同期NamespaceBackendを使う参照実装として、async経路の同期CAS/readをblocking poolへ出す。native async保存adapterは保存traitを直接実装する。同期APIの直接呼出しやhost提供のPolicy・Observer・input_upper_bound等の短い同期callbackでnetwork I/Oを行う場合はhost側で境界を用意する。
+Futures from ControlStore, WorkspaceStore, ArtifactStore, ContextStore, Tool, and ModelPort are Send, including after RegisteredTool erases the type. Runtime sends Arc-owned validators and finalizers to `spawn_blocking` so synchronous EvidenceStore I/O leaves Tokio workers available. ValidationTool uses the same boundary. DataStore uses a synchronous NamespaceBackend and offloads CAS and reads on the async path to the blocking pool. Native async adapters implement the storage traits directly. Hosts provide their own blocking boundary for direct synchronous calls or network I/O in callbacks such as Policy, Observer, and `input_upper_bound`.
 
-`heterogeneous_runs_yield_during_async_storage_and_sync_evidence_io`はworker 1本のmulti-thread Tokioで6 Runをspawnし、同期計算Tool・非同期job・標準FileToolと、Barrierおよびtimerを実際にawaitするfake WorkspaceStoreを組み合わせる。同期validator/finalizerの遅延中もheartbeatが進むことを確認する。これはboundedな進行保証試験であり、大量・長時間の性能benchmarkではない。
+`heterogeneous_runs_yield_during_async_storage_and_sync_evidence_io` starts six Runs on a multi-threaded Tokio runtime with one worker. It combines synchronous computation, asynchronous jobs, standard file tools, and a fake WorkspaceStore that awaits a barrier and a timer. The test checks that heartbeats progress during synchronous validator and finalizer delays. It measures bounded progress.
 
-子待機はRuntime::join_childまたはdriveの標準Waitingへ戻り、親の実行用Run slotを同じstore transactionで返す。Workerはそのslotでqueueの子を実行できるため、対応最小構成はRun/Model/Tool/ChildRun各1・queue1である。子の寿命slotは終端・精算・停止/cleanup確認まで保持し、親の実行slotと混同しない。親の再開は現在claimでjoin/driveする。祖先と同じSessionを子へ渡す構成は受付前にInvalidで拒否し、Session先行待ちと親joinの循環を作らない。
+Waiting on a child through `Runtime::join_child` or drive uses the standard Waiting state and releases the parent’s execution slot in the same transaction. A worker can use that slot to run the queued child. One Run, Model, Tool, and ChildRun slot each and one queue entry are sufficient. The child’s lifetime slot stays held until terminal state, settlement, and stop and cleanup confirmation. Resume the parent with the current claim. Admission rejects a child that shares a Session with an ancestor as Invalid, preventing a cycle between Session ordering and the parent’s join.

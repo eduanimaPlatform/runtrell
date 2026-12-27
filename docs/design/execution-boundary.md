@@ -1,15 +1,15 @@
-# 実行境界（基準設計§7.2）
+# Execution boundaries
 
-| 手順/barrier | 先に保存するもの | 成功応答 / 復旧 |
+| Step | Persist first | Success response and recovery |
 |---|---|---|
-| 1 受付 | request key+digest、実効設定、期限、session入力順 | commit後のみ受付。重複は元Run、別payloadはConflict |
-| 2 所有権移管 | generation+lease、Run revision | commit後claim返却、その後get。古い読取を再利用しない |
-| 3 照合 | 未完了operation・予約・失効・既存結果 | 新規判断前にlookup。結果不明を未実行とみなさない |
-| 4 実行許可 | 現在policy、descriptor/account版、期限、共有枠 | 不許可は新規I/Oなし。model/tool/compaction/子/retry共通 |
+| 1 Admit | Request key and digest, effective settings, deadline, Session input order | Acknowledge after commit. A duplicate returns the original Run, and a different payload conflicts. |
+| 2 Transfer ownership | Generation, lease, and Run revision | Return the claim after commit, then fetch fresh state. |
+| 3 Reconcile | Outstanding operations, reservations, revocations, and existing results | Look up existing operations before making new decisions. Unknown outcomes may have executed. |
+| 4 Authorize | Current policy, descriptor and account versions, deadline, and shared capacity | Denied model calls, tools, compaction, children, and retries start no new I/O. |
 | 5 Reserve and admit the body | Request, identity, attempt, price, and account reservations | Record dispatch after reservation. Release the body after the store gate commits. |
 | 6 Record result | Result, external ID, usage, settlement and slot state | Identical duplicates are no-ops. On recording failure, use lookup before replay. Unknown usage retains the reservation. Recording a completed provider send releases the concurrency permits. |
-| 7 checkpoint | protocol状態、公開履歴、operation cursor、context版 | CAS commit後次判断。結果保存済み/CP未保存なら台帳結果を再適用 |
-| 8 確定 | 検証hash/入力版/設定版、安定completion ID、Run終端 | Finalizer後CAS。Artifact seal、Run、業務反映・配送は別receipt |
+| 7 Checkpoint | Protocol state, public history, operation cursor, and context revision | Make the next decision after the CAS commits. If only the result was saved, reapply it from the ledger. |
+| 8 Finalize | Validation hash, input and configuration revisions, stable completion ID, and terminal Run state | Perform CAS after the finalizer. Artifact sealing, Run completion, business application, and delivery have separate receipts. |
 
 Host waits use the open attempt's earliest Run, retry, attempt, repair, or
 resource deadline. The attempt timeout starts at the saved reservation time.
@@ -65,9 +65,9 @@ An adapter with priced usage receives `ToolContext::managed_send` and must
 release its body through it before it sends. A billed or accepted result
 without that release is recorded as ambiguous and keeps its reservation.
 
-NotFound再送は、同じscope・retention内の未実行保証がある場合だけ。同じrequest bytes、output cap、attempt、予約を再利用する。Lookup後に所有権・取消・deadline・認可を再検査する。古いowner更新はOwnershipLost。遅延外部応答は破棄せず現ownerのlookupへ収束させる。任意外部サービスのexactly-onceは保証しない。別Run間の効果key/digestは業務ownerが冪等処理し、runtimeの操作台帳とは別に検証する。
+Resend after NotFound only with proof of nonexecution in the same scope and retention window. Reuse the request bytes, output cap, attempt, and reservation. After lookup, recheck ownership, cancellation, deadline, and authorization. Stale owner updates return OwnershipLost. The current owner reconciles late replies through lookup. Arbitrary external services have no exactly-once guarantee. For effects across Runs, the business owner verifies the effect key and digest and supplies idempotency separately from the runtime ledger.
 
-取消・期限後は新規送信を止める。lookup/record/settlement/cleanupは業務開始と別の継続経路。停止不能・未知料金・残diskは終端Runと独立して未完了を残す。保存失敗の注入はtransaction適用前に失敗させ、部分更新を残さない。MemoryStoreのclone共有はworker再生成を試験するだけでOS再起動を試験しない。
+Cancellation and deadline expiry block new sends. Lookup, recording, settlement, and cleanup continue independently. Unconfirmed stop, unknown charges, and residual disk remain pending even after the Run ends. Injected storage failures occur before the transaction applies and leave no partial updates. Tests that share a cloned MemoryStore simulate worker recreation within one process.
 
 ## Recovering an unknown model outcome
 
@@ -111,14 +111,14 @@ attempt cannot be reserved within the budget, report `BudgetReached`
 (`budget_reached` in the service status) and keep the original attempt available
 for usage lookup.
 
-2b: copyの入力はWorkspaceSnapshot全体で固定する。回収mergeは現行snapshot完全一致と各file期待revisionの双方を検査し、write/deleteを1回commitする。保存済みデータを古いcopyで上書きしない。2dは[ExecutionBackend](execution.md)を追加。OS process backendと試験用FakeExecutionBackendを提供し、実隔離確認には実行環境制約がある。Artifact確定は現在のmanifest/hashとstore保存evidence・必要validator版をnamespace transactionで確認する。DataFinalizerのcompletion保存後、2aのRunStore.finalizeがRun終端を別に保存する。安定IDで再照会でき、業務owner反映の代わりにはしない。
+Pin the entire WorkspaceSnapshot as copy input. On collection, verify that the current snapshot and every expected file revision match, then commit writes and deletes together. Stale copies cannot overwrite saved data. [ExecutionBackend](execution.md) includes OS process backends and a FakeExecutionBackend for tests. Real isolation tests require a capable host. Artifact finalization verifies the current manifest and hash, persisted evidence, and required validator versions in the namespace transaction. DataFinalizer saves completion before RunStore.finalize commits the terminal Run separately. The stable ID supports lookup. Business application requires its own receipt.
 
-## 検証不合格と修正（rt-3c）
+## Validation failure and repair
 
-検証の失敗結果は`passed=false`のreceiptと構造化diagnostics。`Validator::repairable`がseverity/codeを業務方針に照らして判定する。権限拒否・保存障害・receiptのhash/根拠版/構成版/検証器版不一致はErrorであり修正候補にしない。driverは最終候補でもreceiptを照合してから分類する。
+Failed validation returns a receipt with `passed=false` and structured diagnostics. `Validator::repairable` uses severity and code to apply business policy. Authorization denial, storage failure, and mismatches in receipt hash or basis, configuration, or validator revision are errors. The driver verifies the receipt before classifying any candidate, including the final candidate.
 
-修正可能なら、候補・失敗receipt・開始時刻・修正回数・次のprotocol状態・モデル入力へ追加する診断を一つのcheckpoint CASで保存してmachine waitに移る。実行slotは解放し、hostの通常の再pollで再開する。checkpoint失敗時は追加モデルを呼ばない。Worker再起動でも同じ修正番号のoperation keyを用い、送信済み呼出しは通常のlookup経路で照合する。修正結果は毎回Validatorへ戻し、古いreceiptを転用しない。
+If repair is allowed, one checkpoint CAS saves the candidate, failing receipt, start time, repair count, next protocol state, and diagnostics for the next model input. The driver returns a machine-readable wait and releases the execution slot. The host resumes by polling. Checkpoint failure prevents another model call. A restarted worker uses the operation key for the same repair number and reconciles previous sends through normal lookup. Each repaired candidate is validated with fresh evidence.
 
-`RepairPolicy`の回数/経過時間上限はhostが供給し、既定はどちらもNone（回数上限を設けない方針）。無進展回数上限は既定Some(3)、用途ごとにNoneで無効化またはSome(N)で置換できる。RepairPolicy全体をcheckpointに固定し、再開時の差替えを拒否する。Runの予算・期限・取消・所有権・認可は常時適用する。経過時間上限は次のpoll開始時にも照合し、修正モデル呼出しのtimeoutにも反映する。候補での上限到達/修正不能は最新候補とreceiptを`last_validation`へ保存して理由付きFailed、予算/Run期限は既存の終端理由へ収束する。無料確定を許す口座でも追加LLMは`dispatch`の通常予約対象。保存障害・証跡不整合はErrorとしてhostへ返し、成功や修正待ちへ変換しない。
+The host supplies RepairPolicy count and elapsed-time limits. Both default to None. The independent no-progress limit defaults to Some(3) and can be disabled with None or set to Some(N). The checkpoint pins the entire policy and rejects replacement on resume. Run budget, deadline, cancellation, ownership, and authorization always apply. Check elapsed time at the next poll and include it in the repair model timeout. If repair is impossible or its limit is reached, save the latest candidate and receipt in last_validation and fail with a reason. Budget and Run deadlines use their established terminal outcomes. Additional model calls use normal dispatch reservations even if the account allows free finalization. Storage and evidence errors are returned to the host.
 
-予約拒否Waitはstateを保存してdriveを返す。待機中にDB transaction・lock・実行slotを保持しない。hostは期限内に再pollし、同じ許可検査/全祖先予約を繰り返す。Shrinkは`max(接続先min_max_output_tokens, host min_output_budget_tokens)`を満たす予約枠だけを採用する。
+On reservation denial with Wait, save state and return from drive. Release database transactions, locks, and execution slots while waiting. The host polls before the deadline, repeating authorization and all ancestor reservations. Shrink reserves only an output allowance that satisfies the larger of the provider’s min_max_output_tokens and the host’s min_output_budget_tokens.

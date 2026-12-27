@@ -1,21 +1,21 @@
-# 依存とライセンス
+# Dependencies and licenses
 
-## 採用したRig由来コード
+## Rig-derived code
 
-MIT。Copyright (c) 2024, Playgrounds Analytics Inc. 原文は`LICENSES/MIT-Rig.txt`。元root LICENSEと同一SHA-256: `42cf0f78132fe1de338cbff947bf5b9f7d2d8a377cb827c9df9e90b4b9499ef7`。新規・改変部分Apache-2.0と区別し、crate全体は`MIT AND Apache-2.0`。
+MIT. Copyright (c) 2024, Playgrounds Analytics Inc. The original text is in `LICENSES/MIT-Rig.txt` and has the same SHA-256 as the upstream root LICENSE, `42cf0f78132fe1de338cbff947bf5b9f7d2d8a377cb827c9df9e90b4b9499ef7`. New and modified portions are Apache-2.0. The crate as a whole declares `MIT AND Apache-2.0`.
 
-## 初回抽出時の推移依存license宣言集計（現在のworkspace総数ではない）
+## Transitive dependency licenses at extraction
 
-cargo metadata --locked --format-version 1のresolve graphを起点crateから巡回。runtimeはnormal/build、test集合はdevも含む。name/version別。全target候補とnativeのmetadataを分ける。manifestの宣言集計であり、全配布物の法律監査や他targetのbuild成立を示さない。
+The counts follow the resolve graph from the root crate in `cargo metadata --locked --format-version 1`. Runtime includes normal and build dependencies. Tests also include dev dependencies. Packages are counted by name and version, with native and all-target metadata reported separately. These manifest declarations cover the initial extraction and provide no assurance about distribution licensing or builds on other targets.
 
-| 集合 | 外部package数 | license不明 | Rig内部crate |
+| Set | External packages | Unknown license | Internal Rig crates |
 | --- | ---: | ---: | ---: |
 | all-targets/runtime | 79 | 0 | 0 |
 | all-targets/tests | 112 | 0 | 0 |
 | native/runtime | 42 | 0 | 0 |
 | native/tests | 72 | 0 | 0 |
 
-| name | version | license宣言 | 集合 |
+| Name | Version | Declared license | Set |
 | --- | --- | --- | --- |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 | all-targets/runtime, all-targets/tests |
 | autocfg | 1.5.0 | Apache-2.0 OR MIT | all-targets/tests, native/tests |
@@ -130,26 +130,26 @@ cargo metadata --locked --format-version 1のresolve graphを起点crateから�
 | zerocopy-derive | 0.8.50 | BSD-2-Clause OR Apache-2.0 OR MIT | all-targets/tests |
 | zmij | 1.0.21 | MIT | all-targets/runtime, all-targets/tests, native/runtime, native/tests |
 
-Tokio/HTTP/native transportは通常依存にない。tracingは原本の診断イベント用でありtelemetry backendは含めない。tracing-subscriberとproptestは継承testsだけ。FORK-04: metadataとcargo treeでrig-*は0、manifestの[patch]/git依存は0、.gitmodules/submoduleなし。Cargo.lockで独立依存を固定する。
+At extraction, normal dependencies excluded Tokio, HTTP, and native transports. The inherited diagnostic events use tracing without a telemetry backend. Only inherited tests use tracing-subscriber and proptest. Cargo metadata and cargo tree show zero rig-* dependencies (FORK-04). Manifests have no patches or Git dependencies, and the repository has no submodules. Cargo.lock pins independent dependencies.
 
-直接依存の理由: serde/serde_json=message/state/optionsの往復とJSON補助、schemars=構造化出力/schema、thiserror=分類付き失敗、base64=履歴のmultimodal扱い、sha2=canonical fingerprint、uuid/fastrand=call/message ID、web-time=会話時刻。完全な源流条件・選択肢は上表のAND/ORを維持する。
+Direct dependencies provide message, state, and option serialization and JSON helpers (serde and serde_json), structured output and schemas (schemars), typed errors (thiserror), multimodal history (base64), canonical fingerprints (sha2), call and message IDs (uuid and fastrand), and conversation timestamps (web-time). The table preserves declared AND and OR license terms.
 
-## 2bの直接依存追加
+## Filesystem dependencies
 
-`runtrell`が既存lockfileの `rustix 1.1.4` を通常依存（fs feature）として利用し、NOFOLLOW/openat/flock/rename/fsyncをsafe Rustから呼ぶ。宣言は `Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR MIT`。`tempfile 3.27.0` はdev依存のみ（MIT OR Apache-2.0）。新しいクラウドSDKや外部Agent実装を追加しない。上の抽出時集計は当時の範囲であり、並行追加中のruntrell-postgresを含む現workspace全体の再監査値ではない。
+`runtrell` uses `rustix 1.1.4` with the fs feature for safe Rust calls to NOFOLLOW, openat, flock, rename, and fsync. Its declared license is `Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR MIT`. `tempfile 3.27.0` is a dev dependency (MIT OR Apache-2.0). The extraction counts above do not include the current workspace or runtrell-postgres.
 
-## 2dの直接依存追加
+## Process supervision dependencies
 
-2dではprocess supervisorのため`tokio 1.54.1`（MIT）を`runtrell`の通常依存へ追加する。既存lockfile内の版を使用し、HTTP/クラウドtransportは追加しない。新規lock entryは`signal-hook-registry 1.4.8`（MIT OR Apache-2.0、crate manifest確認）のみ。`rustix`へprocess featureを追加し、専用helperのsetrlimit/execに利用する。`libc 0.2.186`（MIT OR Apache-2.0）は既存の推移依存から直接依存へ追加し、新しいhelper process内だけで継承raw FDをcloseするために利用する。ライブラリ本体はunsafe禁止を維持する。上の旧「Tokioは通常依存にない」は初回抽出時の記録。
+The process supervisor uses `tokio 1.54.1` (MIT), with `signal-hook-registry 1.4.8` (MIT OR Apache-2.0). The rustix process feature supplies setrlimit and exec for the dedicated helper. The helper alone uses `libc 0.2.186` (MIT OR Apache-2.0) to close inherited raw file descriptors. The library forbids unsafe code.
 
 
-## rt-3c Schema評価器
+## Schema evaluator
 
-`jsonschema = { version = "0.49", default-features = false }`、lockは0.49.9、MIT、MSRV 1.85。採用元の[0.49.9ドキュメント](https://docs.rs/jsonschema/0.49.9/jsonschema/)とキャッシュ済みCargo.toml/README/LICENSEを確認。公開の[保守元](https://github.com/Stranger6667/jsonschema)では後続版も公開されており、採用系列と最新版は区別する。HTTP/file resolver・TLSの既定featureを無効化し、追加依存はキャッシュからオフライン解決した。独自評価器の保守をやめ、共通の標準評価器へ委譲する。未知keyword/外部参照/別dialectを前処理で拒否する方針はRuntrell側が保守する。
+The schema evaluator uses `jsonschema = { version = "0.49", default-features = false }`, locked to 0.49.9, with MIT licensing and MSRV 1.85. See the [0.49.9 documentation](https://docs.rs/jsonschema/0.49.9/jsonschema/) and [upstream repository](https://github.com/Stranger6667/jsonschema). Default HTTP, file resolver, and TLS features are disabled. Runtrell rejects unknown keywords, external references, and other dialects before handing instance evaluation to jsonschema.
 
-今回lockへ追加した依存のmanifest license宣言（全配布物の法律監査ではない）：
+Manifest license declarations for the dependencies introduced with the evaluator follow.
 
-| package | version | license宣言 |
+| Package | Version | Declared license |
 |---|---|---|
 | ahash | 0.8.12 | MIT OR Apache-2.0 |
 | aho-corasick | 1.1.5 | Unlicense OR MIT |

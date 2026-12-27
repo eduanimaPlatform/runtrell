@@ -230,6 +230,7 @@ fn img26_owner_recovery_prices_author_without_losing_known_image_cost() {
         usage_observations: vec![],
         lookup_failure: None,
         unsettled_result: None,
+        accepted_external_id: None,
         recovery: None,
     };
     cfg.capabilities.images.svg_author_prices = vec![runtrell::SvgAuthorPrice {
@@ -371,6 +372,7 @@ fn img26_zero_cache_prices_image_and_author_evidence() {
         usage_observations: vec![],
         lookup_failure: None,
         unsettled_result: None,
+        accepted_external_id: None,
         recovery: None,
     };
     let recovery = SettlementRecovery {

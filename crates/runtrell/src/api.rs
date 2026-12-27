@@ -1275,6 +1275,23 @@ pub enum AmbiguityEvidence {
     DispatchRecorded,
     ReceiptWriteAttempted,
     ReceiptObserved,
+    /// An observation tied to the durable identity of the original attempt.
+    OperationBoundary {
+        operation: String,
+        attempt: u32,
+        boundary: OperationBoundary,
+    },
+}
+
+/// The boundary at which an operation's effect became uncertain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OperationBoundary {
+    /// Commit was issued or observed, and its reply was lost.
+    CommitReplyLost,
+    /// An observed receipt could not be validated against the operation.
+    ReceiptUnverified,
+    /// A successor found a released send with no recorded result or no-send proof.
+    DispatchInterrupted,
 }
 
 /// Why the effect is unresolved. Usage has its own classification.
@@ -1304,6 +1321,13 @@ impl AmbiguousOutcome {
 
     pub fn reason(&self) -> AmbiguityReason {
         self.reason
+    }
+
+    pub fn operation_boundary(&self) -> Option<OperationBoundary> {
+        match self.evidence {
+            AmbiguityEvidence::OperationBoundary { boundary, .. } => Some(boundary),
+            _ => None,
+        }
     }
 }
 
@@ -1428,8 +1452,42 @@ pub enum ExternalResult {
     Ambiguous(AmbiguousOutcome),
 }
 impl ExternalResult {
+    fn evidence_rank(&self) -> u8 {
+        match self {
+            Self::Applied { .. } | Self::Failed { .. } => 5,
+            Self::Ambiguous(outcome) => match outcome.operation_boundary() {
+                Some(OperationBoundary::ReceiptUnverified) => 3,
+                Some(OperationBoundary::CommitReplyLost) => 2,
+                Some(OperationBoundary::DispatchInterrupted) => 1,
+                None if outcome.reason() == AmbiguityReason::InteractiveInputRequired => 4,
+                None => 0,
+            },
+            Self::Accepted { .. } => 0,
+        }
+    }
+
     pub fn ambiguous(evidence: AmbiguityEvidence, reason: AmbiguityReason) -> Self {
         Self::Ambiguous(AmbiguousOutcome { evidence, reason })
+    }
+
+    /// Report a concrete uncertainty boundary for the original operation and attempt.
+    pub fn operation_unknown(operation: String, attempt: u32, boundary: OperationBoundary) -> Self {
+        let evidence = AmbiguityEvidence::OperationBoundary {
+            operation,
+            attempt,
+            boundary,
+        };
+        match boundary {
+            OperationBoundary::CommitReplyLost => {
+                Self::ambiguous(evidence, AmbiguityReason::ReceiptCommitUnconfirmed)
+            }
+            OperationBoundary::ReceiptUnverified => {
+                Self::ambiguous(evidence, AmbiguityReason::ResponseIdentityUnverified)
+            }
+            OperationBoundary::DispatchInterrupted => {
+                Self::ambiguous(evidence, AmbiguityReason::InvocationInterrupted)
+            }
+        }
     }
 
     pub fn ambiguity(&self) -> Option<&AmbiguousOutcome> {
@@ -1554,6 +1612,9 @@ pub struct Operation {
     pub finished_at: Option<u64>,
     pub usage_observations: Vec<Usage>,
     pub unsettled_result: Option<ExternalResult>,
+    /// External job ID returned when this attempt was accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_external_id: Option<String>,
     /// Most recent lookup failure, recorded separately from the invocation receipt.
     #[serde(default)]
     pub lookup_failure: Option<LookupFailure>,
@@ -1564,6 +1625,182 @@ pub struct Operation {
     pub recovery: Option<Box<SettlementRecord>>,
 }
 impl Operation {
+    /// Reject boundary evidence for a different attempt or an unreleased send.
+    #[doc(hidden)]
+    pub fn validate_result_binding(&self, result: &ExternalResult) -> Result<()> {
+        self.validate_boundary_binding(result, || {
+            self.send_count > 0 && self.body_admission.is_none() && !self.before_body()
+        })
+    }
+
+    /// Bind a late observation to its attempt even if a successor is preparing another send.
+    #[doc(hidden)]
+    pub fn validate_late_result_binding(
+        &self,
+        result: &ExternalResult,
+        generation: u64,
+    ) -> Result<()> {
+        if self
+            .body_admission
+            .as_ref()
+            .is_some_and(|admission| generation < admission.generation)
+        {
+            // Only a pending send has already incremented the send count.
+            let pending = u32::from(self.state == OperationState::Sent);
+            return self.validate_boundary_binding(result, || self.send_count > pending);
+        }
+        self.validate_result_binding(result)
+    }
+
+    fn validate_boundary_binding(
+        &self,
+        result: &ExternalResult,
+        body_released: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        if let Some(outcome) = result.ambiguity()
+            && let AmbiguityEvidence::OperationBoundary {
+                operation,
+                attempt,
+                boundary,
+            } = outcome.evidence()
+            && (operation != &self.id
+                || *attempt != self.request.attempt
+                || !body_released()
+                || match boundary {
+                    OperationBoundary::CommitReplyLost => {
+                        outcome.reason() != AmbiguityReason::ReceiptCommitUnconfirmed
+                    }
+                    OperationBoundary::ReceiptUnverified => {
+                        outcome.reason() != AmbiguityReason::ResponseIdentityUnverified
+                    }
+                    OperationBoundary::DispatchInterrupted => {
+                        outcome.reason() != AmbiguityReason::InvocationInterrupted
+                    }
+                })
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    /// The strongest saved result for this attempt.
+    #[doc(hidden)]
+    pub fn preferred_result(&self) -> Option<&ExternalResult> {
+        [self.result.as_ref(), self.unsettled_result.as_ref()]
+            .into_iter()
+            .flatten()
+            .reduce(|recorded, observed| {
+                let recorded_rank = recorded.evidence_rank();
+                let observed_rank = observed.evidence_rank();
+                if observed_rank > recorded_rank
+                    || (observed_rank == recorded_rank
+                        && matches!(
+                            observed,
+                            ExternalResult::Applied { .. } | ExternalResult::Failed { .. }
+                        ))
+                {
+                    observed
+                } else {
+                    recorded
+                }
+            })
+    }
+
+    /// A confirmed effect can acquire corrected usage without changing its disposition.
+    #[doc(hidden)]
+    pub fn can_adopt_result(&self, result: &ExternalResult) -> bool {
+        self.preferred_result().is_none_or(|saved| match saved {
+            ExternalResult::Applied { .. } => matches!(result, ExternalResult::Applied { .. }),
+            ExternalResult::Failed { .. } => matches!(result, ExternalResult::Failed { .. }),
+            _ => result.evidence_rank() >= saved.evidence_rank(),
+        })
+    }
+
+    /// An acceptance can supply a tool receipt ID while boundary evidence remains preferred.
+    pub(crate) fn additional_acceptance<'a>(&self, result: &'a ExternalResult) -> Option<&'a str> {
+        if let ExternalResult::Accepted { external_id } = result
+            && self.request.kind == OperationKind::Tool
+            && !self.settled
+            && self.accepted_external_id.is_none()
+            && self
+                .preferred_result()
+                .and_then(ExternalResult::ambiguity)
+                .and_then(AmbiguousOutcome::operation_boundary)
+                .is_some()
+        {
+            Some(external_id)
+        } else {
+            None
+        }
+    }
+
+    /// Save a tool receipt alongside stronger evidence without changing settlement.
+    #[doc(hidden)]
+    pub fn retain_additional_acceptance<'a>(
+        &mut self,
+        result: &'a ExternalResult,
+    ) -> Result<Option<&'a str>> {
+        let external_id = self.additional_acceptance(result);
+        if let Some(external_id) = external_id {
+            self.validate_result_send()?;
+            self.accepted_external_id = Some(external_id.to_owned());
+        }
+        Ok(external_id)
+    }
+
+    /// Validate and select a result under the store's current attempt write lock.
+    #[doc(hidden)]
+    pub fn accepts_result_update(&self, result: &ExternalResult) -> Result<bool> {
+        self.validate_result_binding(result)?;
+        if self.settled {
+            return if self.result.as_ref() == Some(result) {
+                Ok(false)
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        if self
+            .saved_settlement_result()?
+            .is_some_and(|saved| saved != result)
+        {
+            return Err(Error::Conflict);
+        }
+        let adopt = self.can_adopt_result(result);
+        if !adopt
+            && result
+                .ambiguity()
+                .and_then(AmbiguousOutcome::operation_boundary)
+                .is_some()
+            && matches!(
+                self.preferred_result(),
+                Some(ExternalResult::Applied { .. } | ExternalResult::Failed { .. })
+            )
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(adopt)
+    }
+
+    /// Retain evidence from an adopted result while settlement is outstanding.
+    #[doc(hidden)]
+    pub fn retain_unsettled_result(&mut self, result: ExternalResult) {
+        if let ExternalResult::Accepted { external_id } = &result {
+            self.accepted_external_id = Some(external_id.clone());
+        }
+        // A later generic result can describe the latest lookup while the first
+        // observation still carries its transport diagnostic.
+        if matches!(
+            result,
+            ExternalResult::Applied { .. } | ExternalResult::Failed { .. }
+        ) || self
+            .unsettled_result
+            .as_ref()
+            .is_none_or(|saved| result.evidence_rank() > saved.evidence_rank())
+        {
+            self.unsettled_result = Some(result);
+        }
+    }
+
     /// Whether the body of the present send has not been released, so that the
     /// attempt can be closed at zero usage. An intent has no present send: it
     /// is new, or its earlier send was proven not to have run.
@@ -1772,16 +2009,6 @@ impl Operation {
             )
     }
 
-    pub(crate) fn accepted_remote_id(&self) -> Option<&str> {
-        [self.result.as_ref(), self.unsettled_result.as_ref()]
-            .into_iter()
-            .flatten()
-            .find_map(|result| match result {
-                ExternalResult::Accepted { external_id } => Some(external_id.as_str()),
-                _ => None,
-            })
-    }
-
     /// Tests the identity of an existing reservation independently of a new account selection.
     #[doc(hidden)]
     pub fn matches_reservation(&self, mut request: DispatchRequest) -> bool {
@@ -1945,7 +2172,7 @@ impl Operation {
     }
     /// Usage evidence in the context of the durable operation and its settlement.
     pub fn usage_outcome(&self) -> UsageOutcome<'_> {
-        let Some(result) = self.unsettled_result.as_ref().or(self.result.as_ref()) else {
+        let Some(result) = self.preferred_result() else {
             return UsageOutcome::Pending;
         };
         match result.usage_outcome() {
@@ -2050,10 +2277,14 @@ pub enum LookupFailure {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Lookup {
+    /// An authoritative result or a verified observation of an uncertainty
+    /// boundary for this operation and attempt.
     Found(ExternalResult),
     Pending,
     Unknown,
-    NotFound { scope: String },
+    NotFound {
+        scope: String,
+    },
     Unavailable(LookupFailure),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2191,7 +2422,7 @@ impl ManagedSend {
                 external_id: Some(id),
                 ..
             }) => Some(id.as_str()),
-            _ => op.accepted_remote_id(),
+            _ => op.accepted_external_id.as_deref(),
         }?;
         let mut grant = Self::new(claim, op)?;
         grant.poll_id = Some(id.to_owned());
@@ -2979,7 +3210,8 @@ pub trait OperationStore: Send + Sync {
     ) -> impl std::future::Future<Output = Result<crate::ApprovalEntry>> + Send {
         async { Err(Error::Unsupported("operation approval ledger".into())) }
     }
-    /// Persist a final adapter result under the current claim without settling.
+    /// Persist adapter evidence under the current claim without settling.
+    /// Competing evidence is ordered under the same write lock as `record`.
     /// A complete saved result is immutable and can be recovered by a successor.
     /// The result releases the send slot for models, compaction, tools, and retries.
     /// Incomplete evidence retains reservations; stale observations never authorize
@@ -3142,6 +3374,7 @@ pub trait OperationStore: Send + Sync {
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<OwnerReceipt>>> + Send;
     /// Atomic result and settlement. Existing operations remain writable after cancellation.
+    /// A weaker result may be ignored if stronger evidence has already been saved.
     /// A certified allowance debit commits with a new settlement. A resource
     /// extension settles against its pinned resource and expiry.
     fn record(

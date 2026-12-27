@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Adapter-independent budget guarantees and selectable policy contracts.
-use crate::SendBody;
+use crate::{BusinessTool, DecisionValidator, FakeModel, FakePolicy, SendBody, TestClock};
 use runtrell::test_outcomes::{OutcomeException, expect_operations};
 use runtrell::*;
 use serde_json::json;
+use std::sync::Arc;
 
 pub async fn policies<S: ControlStore>(s: &S) {
     let policy = AccountPolicy {
@@ -3053,4 +3054,176 @@ async fn compaction_limit_failure<S: ControlStore>(store: std::sync::Arc<S>, suc
         .abort_unsent(&next_claim, &next.id, 10)
         .await
         .unwrap();
+}
+
+struct CompletionRace<S> {
+    store: Arc<S>,
+    claim: Claim,
+    operation: String,
+    result: ExternalResult,
+    settle_in_finalizer: bool,
+    finalizer_started: std::sync::atomic::AtomicBool,
+}
+
+impl<S: ControlStore> CompletionRace<S> {
+    fn settle(&self) -> Result<()> {
+        let recorded = tokio::runtime::Handle::current().block_on(self.store.record(
+            &self.claim,
+            &self.operation,
+            self.result.clone(),
+            0,
+        ));
+        if matches!(
+            self.result.usage_outcome(),
+            UsageOutcome::Unresolved {
+                reason: UsageIssue::Missing,
+                ..
+            }
+        ) {
+            assert_eq!(recorded, Err(Error::UsageUnknown));
+            return Ok(());
+        }
+        recorded
+    }
+}
+
+impl<S: ControlStore> Validator for CompletionRace<S> {
+    fn validate(
+        &self,
+        run: &RunRecord,
+        candidate: &serde_json::Value,
+    ) -> Result<ValidationReceipt> {
+        if !self.settle_in_finalizer {
+            self.settle()?;
+        }
+        DecisionValidator::default().validate(run, candidate)
+    }
+}
+
+impl<S: ControlStore> Finalizer for CompletionRace<S> {
+    fn finalize(
+        &self,
+        run: &RunRecord,
+        candidate: serde_json::Value,
+        receipt: ValidationReceipt,
+    ) -> Result<Completion> {
+        self.finalizer_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            self.settle_in_finalizer,
+            "finalizer started after the ancestor stopped admitting completion"
+        );
+        self.settle()?;
+        crate::DecisionFinalizer.finalize(run, candidate, receipt)
+    }
+}
+
+pub async fn rechecks_ancestor_after_validation_before_finalizer<S: ControlStore + 'static>(
+    store: Arc<S>,
+) {
+    for settle_in_finalizer in [false, true] {
+        for (case, usage) in [
+            ("tokens", Usage::measured(96, 0, 1)),
+            ("cost", Usage::measured(1, 0, 96)),
+            ("unknown", Usage::default()),
+        ] {
+            let label = format!("{case}-{settle_in_finalizer}");
+            let parent = store
+                .create_account("tenant", Amount::new(100, 100), None)
+                .await
+                .unwrap();
+            let child = store
+                .create_account("tenant", Amount::new(100, 100), Some(parent.clone()))
+                .await
+                .unwrap();
+            let running = store
+                .start(RunSpec::new("tenant", &label, child, "judge"))
+                .await
+                .unwrap();
+            let claim = store.claim(&running, "worker", 0, 100).await.unwrap();
+            let sibling = store
+                .start(RunSpec::new(
+                    "tenant",
+                    &format!("{label}-sibling"),
+                    parent.clone(),
+                    "judge",
+                ))
+                .await
+                .unwrap();
+            let sibling = store.claim(&sibling, "sibling", 0, 100).await.unwrap();
+            let request = DispatchRequest::new(
+                "settlement",
+                OperationKind::Tool,
+                "tool",
+                json!({}),
+                Amount::new(75, 75),
+            );
+            let op = store.begin(&sibling, request, 0).await.unwrap();
+            if case == "unknown" {
+                expect_operations(
+                    &sibling.run,
+                    [OutcomeException {
+                        operator_action: true,
+                        ..OutcomeException::unresolved_usage(
+                            "settlement",
+                            OperationKind::Tool,
+                            OperationState::Applied,
+                            UsageIssue::Missing,
+                        )
+                    }],
+                );
+            }
+            let result = ExternalResult::Applied {
+                physical_evidence: None,
+                output: json!({}),
+                usage,
+                external_id: None,
+            };
+            let race = Arc::new(CompletionRace {
+                store: store.clone(),
+                claim: sibling,
+                operation: op.id,
+                result,
+                settle_in_finalizer,
+                finalizer_started: std::sync::atomic::AtomicBool::new(false),
+            });
+            let rt = Runtime {
+                store: store.clone(),
+                model: FakeModel::scripted(vec![FakeModel::decision(json!({"decision":"done"}))]),
+                tools: Vec::<BusinessTool>::new(),
+                policy: FakePolicy::default(),
+                clock: TestClock::default(),
+                validator: race.clone(),
+                finalizer: race.clone(),
+            };
+            let record = rt.drive(&claim).await.unwrap();
+            assert_eq!(
+                race.finalizer_started
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                settle_in_finalizer
+            );
+            assert!(record.completion.is_none());
+            let parent_account = store.account(&parent).await.unwrap();
+            assert_eq!(
+                parent_account.used,
+                match case {
+                    "tokens" => Amount::new(100, 5),
+                    "cost" => Amount::new(5, 100),
+                    _ => Amount::new(4, 4),
+                }
+            );
+            assert_eq!(
+                parent_account.admission(true),
+                Err(if case == "unknown" {
+                    Error::UsageUnknown
+                } else {
+                    Error::BudgetAtLimit
+                }),
+            );
+            assert!(!matches!(
+                record.state,
+                RunState::Terminal(Terminal::Succeeded)
+            ));
+        }
+    }
 }

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.13.0-rc.20
+
+- Recheck the Run account and its ancestors immediately before starting the
+  finalizer. Completion still checks admission in the store transaction, since
+  another attempt can settle while the finalizer is running.
+- Preserve operation-bound evidence for lost commit replies, unverified receipts,
+  and interrupted dispatches. Tool recovery retains this evidence with the
+  original operation and attempt across failed lookups. See
+  [the migration guide](docs/operation-boundary-migration.md) for adapter changes.
+- For a same-claim tool send with no saved result, a failed lookup's dispatch
+  error changes from `UsageUnknown` to `Pending("external reconciliation")`.
+  Continue lookup on the same operation and attempt. Receipt evidence can take
+  precedence over acceptance while retaining the tool's accepted external ID.
+- Provision PostgreSQL schema version 13 for the per-attempt accepted external ID.
+- The design, adoption and requirement documents are now in English. The ACP
+  handover option reads "Send to next reviewer".
+
 ## 0.13.0-rc.19
 
 ### Changed

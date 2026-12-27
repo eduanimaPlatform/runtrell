@@ -192,6 +192,7 @@ impl MemoryStore {
             }
             if op.superseded_by_outcome_retry
                 || op.request.outcome_retry
+                || (op.request.kind == OperationKind::Tool && op.accepted_external_id.is_some())
                 || op.request.replay_scope() != Some(scope)
                 || !op.request.recovery_until.is_some_and(|t| now < t)
             {
@@ -605,6 +606,7 @@ fn admit_child(
             finished_at: None,
             usage_observations: vec![],
             unsettled_result: None,
+            accepted_external_id: None,
             lookup_failure: None,
             recovery: None,
         },
@@ -1251,35 +1253,19 @@ impl OperationStore for MemoryStore {
             if op.retired {
                 return Err(Error::Closed);
             }
-            if !op.settled {
-                op.validate_result_send()?;
-                op.settlement_allowance(&result, now)?;
+            if !op.accepts_result_update(&result)? {
+                op.retain_additional_acceptance(&result)?;
+                return Ok(());
             }
-            if op.settled {
-                return if op.result.as_ref() == Some(&result) {
-                    Ok(())
-                } else {
-                    Err(Error::Conflict)
-                };
-            }
-            if let Some(saved) = op.saved_settlement_result()?
-                && saved != &result
-            {
-                return Err(Error::Conflict);
-            }
+            op.validate_result_send()?;
+            op.settlement_allowance(&result, now)?;
             if let ExternalResult::Applied { usage, .. } | ExternalResult::Failed { usage, .. } =
                 &result
                 && !op.usage_observations.contains(usage)
             {
                 op.usage_observations.push(usage.clone());
             }
-            if matches!(
-                result,
-                ExternalResult::Applied { .. } | ExternalResult::Failed { .. }
-            ) || op.unsettled_result.is_none()
-            {
-                op.unsettled_result = Some(result);
-            }
+            op.retain_unsettled_result(result);
             if op.request.kind.uses_send_slot() {
                 s.slots.remove(id);
             }
@@ -1483,6 +1469,7 @@ impl OperationStore for MemoryStore {
                         .map(|old| old.usage_observations.clone())
                         .unwrap_or_default(),
                     unsettled_result: None,
+                    accepted_external_id: None,
                     lookup_failure: None,
                     recovery: None,
                 };
@@ -1623,11 +1610,7 @@ impl OperationStore for MemoryStore {
             if old.retired {
                 return Err(Error::Closed);
             }
-            if let Some(saved) = old.saved_settlement_result()?
-                && saved != &result
-            {
-                return Err(Error::Conflict);
-            }
+            let adopt = old.accepts_result_update(&result)?;
             if old.state != OperationState::Sent && old.result.as_ref() == Some(&result) {
                 return Ok(
                     if old.unknown_usage
@@ -1642,8 +1625,14 @@ impl OperationStore for MemoryStore {
                     },
                 );
             }
-            if old.settled {
-                return Err(Error::Conflict);
+            if !adopt {
+                let op = s.operations.get_mut(id).unwrap();
+                if let Some(external_id) = op.retain_additional_acceptance(&result)?
+                    && !old.superseded_by_outcome_retry
+                {
+                    get_mut(s, &c.run)?.delivery = Delivery::Accepted(external_id.to_owned());
+                }
+                return Ok(Ok(()));
             }
             old.validate_result_send()?;
             let allowance = old.settlement_allowance(&result, now)?;
@@ -1684,9 +1673,7 @@ impl OperationStore for MemoryStore {
             }
             let op = s.operations.get_mut(id).unwrap();
             if amount.is_none() {
-                if usage.is_some() || op.unsettled_result.is_none() {
-                    op.unsettled_result = Some(result.clone());
-                }
+                op.retain_unsettled_result(result.clone());
                 if let Some(usage) = usage
                     && !op.usage_observations.contains(usage)
                 {

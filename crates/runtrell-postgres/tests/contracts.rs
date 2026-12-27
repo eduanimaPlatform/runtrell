@@ -325,3 +325,67 @@ async fn cut_off_settlement_is_repeated_by_regular_recovery() {
         .unwrap();
     store.abort_unsent(&claim, &attempt.id, 100).await.unwrap();
 }
+
+#[test]
+fn rechecks_ancestor_after_validation_before_finalizer() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(
+        runtrell_testkit::budget_contracts::rechecks_ancestor_after_validation_before_finalizer(
+            std::sync::Arc::new(support::TestPg::default()),
+        ),
+    );
+}
+#[test]
+fn tool_lookup_preserves_the_observed_boundary() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(
+        runtrell_testkit::recovery_contracts::tool_lookup_preserves_the_observed_boundary(
+            std::sync::Arc::new(support::TestPg::default()),
+        ),
+    );
+}
+
+#[test]
+fn evidence_stale_lookup_preserves_stronger_boundary() {
+    support::block_on(
+        runtrell_testkit::recovery_contracts::stale_lookup_preserves_stronger_boundary(
+            std::sync::Arc::new(support::TestPg::default()),
+        ),
+    );
+}
+
+#[test]
+fn evidence_observation_preserves_stronger_boundary() {
+    support::block_on(
+        runtrell_testkit::recovery_contracts::observation_preserves_stronger_boundary(
+            std::sync::Arc::new(support::TestPg::default()),
+        ),
+    );
+}
+
+#[test]
+fn evidence_accepted_tool_boundary() {
+    support::block_on(
+        runtrell_testkit::recovery_contracts::accepted_tool_boundary_evidence(std::sync::Arc::new(
+            support::TestPg::default(),
+        )),
+    );
+}
+
+#[test]
+fn evidence_failed_lookup_race() {
+    support::block_on(
+        runtrell_testkit::recovery_contracts::stale_lookup_preserves_failed(std::sync::Arc::new(
+            support::TestPg::default(),
+        )),
+    );
+}
+
+#[test]
+fn evidence_boundary_then_tool_acceptance() {
+    support::block_on(
+        runtrell_testkit::recovery_contracts::boundary_then_tool_acceptance(std::sync::Arc::new(
+            support::TestPg::default(),
+        )),
+    );
+}

@@ -936,7 +936,7 @@ impl PgStore {
         }
         for (k, o) in &s.operations {
             if before.operations.get(k) != Some(o) {
-                self.put(conn,"attempts","id,run,request,state,result,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases","id",encode_operation(o)?).await?;
+                self.put(conn,"attempts","id,run,request,state,result,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id","id",encode_operation(o)?).await?;
                 let attributed = before.operations.get(k).map(|old| &old.budget_accounts);
                 if attributed != Some(&o.budget_accounts) {
                     // A re-admitted attempt may be charged to other shared accounts.

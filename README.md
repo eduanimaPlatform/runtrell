@@ -63,7 +63,7 @@ the Final class retention before deletion. A Run without a deadline waits
 seconds would turn the default retention into 1000 days while a 60 s default wait
 becomes 60 ms. Conversions from seconds (HTTP `Retry-After`, host
 settings) happen once at the boundary. Table and details:
-[docs/design/api.md](docs/design/api.md#時刻と期間の単位).
+[docs/design/api.md](docs/design/api.md#time-and-duration-units).
 
 ## Unsettled usage and owner recovery
 
@@ -98,7 +98,7 @@ they touch; see [docs/design/postgres.md](docs/design/postgres.md).
 
 ## Execution service
 
-Provision a fresh PostgreSQL schema version 12 with
+Provision a fresh PostgreSQL schema version 13 with
 `runtrell_service::Store::initialize`. Mount both transports from a single
 `runtrell_service::Service` with a host policy that authenticates callers,
 derives runtime specifications from verified submission bodies and authorizes artifact references.
@@ -337,7 +337,7 @@ Environment and validation limits:
   The modified Linux tests have not yet been executed in this revision.
   Production requires both cgroup v2 delegation and a trusted management process
   with tmpfs mount/unmount authority in the recovery mount namespace; see the
-  [production conditions](docs/design/execution.md#linux本番管理processと受入条件).
+  [production conditions](docs/design/execution.md#linux-production-supervisor-and-acceptance-criteria).
   Payloads require a user namespace, uid/gid 65534, no capabilities and no_new_privs.
 - macOS Seatbelt isolation depends on the host. It has only been reported successful
   in explicit runs outside an enclosing sandbox; the real-isolation test remains
@@ -375,7 +375,7 @@ the job. This workflow is prepared but has no confirmed hosted run yet.
 A hosted success will establish that runner configuration only. Production
 kernel/runtime images, delegation, mounts, recovery storage and actual provider
 connections still require deployment-specific acceptance. See
-[execution acceptance](docs/design/execution.md#github-hosted-ciの受入境界).
+[execution acceptance](docs/design/execution.md#github-hosted-ci-acceptance-boundary).
 
 ## Origin and licenses
 

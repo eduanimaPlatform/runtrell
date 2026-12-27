@@ -4,6 +4,10 @@ crates/runtrell-providers/src/adapter.rs send_at_with_usage TransportAfterPossib
 crates/runtrell-providers/src/adapter.rs send_at_with_usage ResponseByteLimit 1
 crates/runtrell-providers/src/adapter.rs send_at_with_usage ResponseLost 1
 crates/runtrell-providers/src/adapter.rs send_at_with_usage ResponseDecode 1
+# Operation-bound observations retain their original attempt across recovery.
+crates/runtrell/src/api.rs operation_unknown ReceiptCommitUnconfirmed 1
+crates/runtrell/src/api.rs operation_unknown ResponseIdentityUnverified 1
+crates/runtrell/src/api.rs operation_unknown InvocationInterrupted 1
 crates/runtrell/src/driver.rs dispatch_inner InvocationInterrupted 1
 crates/runtrell/src/driver.rs record_unconfirmed RecoveryUnconfirmed 1
 # The accepted model response has a durable ID but retrieval returned 404 or 410.
