@@ -173,6 +173,7 @@ fn settle(
     }
     let op = s.operations.get_mut(id).unwrap();
     op.result = Some(result);
+    op.usage_receipt = None;
     op.settled = true;
     op.unknown_usage = false;
     op.unsettled_result = None;

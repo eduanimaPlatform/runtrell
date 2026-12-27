@@ -183,7 +183,7 @@ impl<S: StandardToolStore + Clone + 'static> ToolSet<S> {
     pub fn image<
         I: images::ImagePort + 'static,
         P: Policy + 'static,
-        R: RunStore + 'static,
+        R: RunStore + OperationStore + 'static,
         C: Clock + 'static,
     >(
         mut self,

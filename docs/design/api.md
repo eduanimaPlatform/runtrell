@@ -1081,6 +1081,14 @@ pub trait OperationStore: Send + Sync {
         result: ExternalResult,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Persist usage separately from response bodies under the current claim.
+    fn observe_usage_receipt(
+        &self,
+        claim: &Claim,
+        id: &str,
+        usage: Usage,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Record a failed lookup under the active claim, without changing the receipt.
     fn record_lookup_failure(
         &self,

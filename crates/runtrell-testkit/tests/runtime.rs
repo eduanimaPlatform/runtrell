@@ -1856,3 +1856,9 @@ async fn unsuccessful_terminal_transcript_contract() {
     runtrell_testkit::transcript_contracts::body_storage_limits_end_run(std::sync::Arc::new(store))
         .await;
 }
+
+#[tokio::test]
+async fn image_storage_limit_preserves_settlement() {
+    runtrell_testkit::settlement_contracts::image_storage_limit(Arc::new(MemoryStore::default()))
+        .await;
+}

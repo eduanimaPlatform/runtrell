@@ -178,6 +178,18 @@ impl<S: ControlStore> OperationStore for Faulty<S> {
         self.pass("approval")?;
         self.inner.approval(claim, operation, update, now).await
     }
+    async fn observe_usage_receipt(
+        &self,
+        claim: &Claim,
+        id: &str,
+        usage: Usage,
+        now: u64,
+    ) -> Result<()> {
+        self.inner
+            .observe_usage_receipt(claim, id, usage, now)
+            .await
+    }
+
     async fn observe_result(
         &self,
         claim: &Claim,

@@ -33,10 +33,20 @@ storage and host callbacks. SQLSTATE `55P03` remains a transient lock failure.
 
 The rejected transaction rolls back. For an admitted Run, the driver records
 `Terminal::StorageByteLimit` in a separate fenced transition that only updates
-terminal metadata and leaves the previous checkpoint and attempts intact.
-Apply byte accounting to body changes and permit terminal metadata, queue
-cleanup and settlement records even when the limit is full. Keep charging
+terminal metadata and leaves the previous checkpoint and attempt bodies intact.
+Unsent attempts release reservations and permits in that transition. Existing
+Run and attempt rows update only changed columns, so lease and cleanup changes
+leave unchanged body columns alone.
+
+Apply byte accounting to body growth. Permit reductions and deletion as well
+as queue cleanup, ownership changes, and control metadata even when the limit
+is full. In particular, `runs.transcript_purge`, `attempts.control_result` and
+`attempts.usage_receipt` carry purge and accounting metadata. Keep charging
 retained bodies until they are removed. A rejected admission has no Run to end.
+
+Rerun `Store::initialize` on schema 13 before starting workers with this release.
+It installs the control columns and moves existing transcript purge markers from
+checkpoints into their Run rows.
 
 ## Service capacity waits
 

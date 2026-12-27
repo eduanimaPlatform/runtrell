@@ -173,6 +173,19 @@ impl<
         op: &Operation,
         result: ExternalResult,
     ) -> Result<ExternalResult> {
+        let result = bx(|| self.persist_result_inner(c, op, result)).await;
+        if result == Err(Error::StorageByteLimit) {
+            bx(|| self.settle_usage_at_storage_limit(c, op)).await?;
+        }
+        result
+    }
+
+    async fn persist_result_inner(
+        &self,
+        c: &Claim,
+        op: &Operation,
+        result: ExternalResult,
+    ) -> Result<ExternalResult> {
         let now = self.clock.now();
         if matches!(&result, ExternalResult::Applied { usage, .. } if usage.provider_allowance.is_some())
         {
@@ -196,6 +209,16 @@ impl<
         bx(|| self.observe_operation(op)).await;
         current.preferred_result().cloned().ok_or(Error::Conflict)
     }
+    async fn settle_usage_at_storage_limit(&self, c: &Claim, op: &Operation) -> Result<()> {
+        let current = bx(|| self.current_attempt(c, op)).await?;
+        if !current.settled
+            && let Some(result) = current.storage_limit_result()
+        {
+            bx(|| self.persist_result_inner(c, &current, result)).await?;
+        }
+        Ok(())
+    }
+
     async fn model_budget(&self, c: &Claim, input: u64) -> Result<(u64, Amount)> {
         let r = bx(|| self.store.check(c, self.clock.now(), true)).await?;
         self.model_cap(c, input, &self.model.limits(), &r.spec.budget)
@@ -1403,6 +1426,9 @@ impl<
         let invocation = invocation.await;
         let invoked = match invocation {
             Ok(Err(Error::StorageByteLimit)) | Err(Error::StorageByteLimit) => {
+                if started {
+                    bx(|| self.settle_usage_at_storage_limit(c, &op)).await?;
+                }
                 return Err(Error::StorageByteLimit);
             }
             // The adapter gave up before the body for a reason that says nothing

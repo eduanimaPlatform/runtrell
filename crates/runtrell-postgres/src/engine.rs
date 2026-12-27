@@ -293,6 +293,7 @@ fn start(s: &mut Ledger, mut spec: RunSpec, admitted_child: bool) -> Result<RunH
             generation: 0,
             state: RunState::Queued,
             checkpoint: None,
+            transcript_purge: None,
             cancel: None,
             stop: Progress::NotRequired,
             cleanup: Progress::NotRequired,
@@ -403,6 +404,8 @@ fn admit_child(
             budget_accounts,
             request,
             state: OperationState::Accepted,
+            result_metadata_only: false,
+            usage_receipt: None,
             result: Some(ExternalResult::Accepted {
                 external_id: child.id.clone(),
             }),
@@ -1006,6 +1009,24 @@ impl OperationStore for PgStore {
         .await
     }
 
+    async fn observe_usage_receipt(
+        &self,
+        c: &Claim,
+        id: &str,
+        usage: Usage,
+        now: u64,
+    ) -> Result<()> {
+        self.tx(Scope::Attempt(&c.run, id, false), |s| {
+            fence(s, c, now, false)?;
+            let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
+            if op.run != c.run {
+                return Err(Error::PermissionDenied);
+            }
+            op.observe_usage_receipt(usage)
+        })
+        .await
+    }
+
     async fn observe_result(
         &self,
         c: &Claim,
@@ -1065,7 +1086,7 @@ impl OperationStore for PgStore {
             {
                 return Err(Error::UsageUnknown);
             }
-            if op.settled || op.saved_settlement_result()?.is_some() {
+            if op.settled || op.usage_receipt.is_some() || op.saved_settlement_result()?.is_some() {
                 return Err(Error::Conflict);
             }
             op.state = OperationState::Intent;
@@ -1271,6 +1292,8 @@ impl OperationStore for PgStore {
                     request,
                     state: OperationState::Intent,
                     result: None,
+                    result_metadata_only: false,
+                    usage_receipt: None,
                     settled: false,
                     unknown_usage: false,
                     send_generation: None,
@@ -1482,6 +1505,7 @@ impl OperationStore for PgStore {
                 };
                 let amount = old.request.settlement_result(&result)?;
                 let incomplete = amount.is_none() && usage.is_some();
+                let metadata_only = old.storage_limit_result().as_ref() == Some(&result);
                 let state = match &result {
                     ExternalResult::Applied { .. } => OperationState::Applied,
                     ExternalResult::Accepted { .. } => OperationState::Accepted,
@@ -1507,7 +1531,7 @@ impl OperationStore for PgStore {
                     }
                 }
                 let op = s.operations.get_mut(id).unwrap();
-                if amount.is_none() {
+                if amount.is_none() && !metadata_only {
                     op.retain_unsettled_result(result.clone());
                     if let Some(usage) = usage
                         && !op.usage_observations.contains(usage)
@@ -1518,9 +1542,11 @@ impl OperationStore for PgStore {
                 if amount.is_some() {
                     op.unsettled_result = None;
                     op.usage_observations.clear();
+                    op.usage_receipt = None;
                 }
                 op.state = state;
                 op.result = Some(result.clone());
+                op.result_metadata_only = metadata_only;
                 op.settled = amount.is_some();
                 op.unknown_usage = unknown;
                 op.finished_at = Some(now);
@@ -1744,9 +1770,7 @@ impl PgStore {
                     r.state = RunState::Terminal(t.clone());
                     r.revision += 1;
                 }
-                if t != Terminal::StorageByteLimit {
-                    settle_run_before_body(s, &h, now)?;
-                }
+                settle_run_before_body(s, &h, now)?;
                 let outstanding = s
                     .operations
                     .values()

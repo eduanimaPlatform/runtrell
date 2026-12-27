@@ -389,6 +389,55 @@ async fn fixture<S: ControlStore + 'static>(store: Arc<S>, key: &str) -> Fixture
     }
 }
 
+/// An image body and its result receipt share the same settlement contract.
+pub async fn image_storage_limit<S: ControlStore + 'static>(store: Arc<S>) {
+    let mut balance = None;
+    let image_bytes = crate::image_contracts::png().len();
+    for (stage, class, limit, preload) in [
+        ("image-stage", DataClass::Intermediate, 1, false),
+        ("image-save", DataClass::Intermediate, image_bytes, true),
+        ("receipt-stage", DataClass::Checkpoint, 1, false),
+    ] {
+        let mut f = fixture(store.clone(), &format!("image-storage-{stage}")).await;
+        f.provider.usage = Usage::measured(3, 5, 8);
+        let mut policy = StoragePolicy::default();
+        policy.classes.get_mut(&class).unwrap().max_bytes = limit;
+        f.data = DataStore::memory(policy);
+        if preload {
+            f.data
+                .put(&f.access, &vec![0; limit], class, 0)
+                .await
+                .unwrap();
+        }
+        let claim = store.claim(&f.handle, "worker", 0, 10).await.unwrap();
+        let runtime = f.runtime(store.clone());
+        let record = runtime.drive(&claim).await.unwrap();
+        assert_eq!(
+            record.state,
+            RunState::Terminal(Terminal::StorageByteLimit),
+            "{stage}"
+        );
+        assert_eq!(record.settlement, Progress::Confirmed);
+        let op = f.op(&*store).await;
+        assert!(op.settled && op.result_metadata_only);
+        assert!(op.usage_receipt.is_none());
+        assert!(
+            matches!(op.result, Some(ExternalResult::Failed { code, usage, .. })
+            if code == "STORAGE_BYTE_LIMIT" && usage.amount() == Ok(Amount::new(8, 8)))
+        );
+        let account = store.account(&f.account).await.unwrap();
+        assert_eq!(account.reserved, Amount::default());
+        assert_eq!(account.unknown, 0);
+        if let Some(previous) = balance {
+            assert_eq!(account.used, previous);
+        }
+        balance = Some(account.used);
+        runtime.reconcile(&claim).await.unwrap();
+        assert_eq!(store.account(&f.account).await.unwrap(), account);
+        assert_eq!(f.provider.sends.load(Ordering::SeqCst), 1);
+    }
+}
+
 const DAY: u64 = 86_400_000;
 
 /// The Run stops at the operator-action wait with the reservation held, nothing

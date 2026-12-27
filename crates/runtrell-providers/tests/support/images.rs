@@ -3,7 +3,7 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use runtrell::{data::*, images::*, memory::MemoryStore};
 use runtrell_testkit::{
-    DecisionFinalizer, DecisionValidator, FakePolicy, TestClock, image_contracts::png,
+    DecisionFinalizer, DecisionValidator, FakePolicy, SendBody, TestClock, image_contracts::png,
 };
 use std::sync::Arc;
 
@@ -58,7 +58,7 @@ fn image_response() -> Value {
     json!({"modelVersion":"host-model","candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":STANDARD.encode(png())}}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":5,"thoughtsTokenCount":0,"promptTokensDetails":[{"modality":"IMAGE","tokenCount":2}],"candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":5}]}})
 }
 type TestTool = ImageTool<Images, DataStore, FakePolicy, MemoryStore, TestClock>;
-async fn fixture(mut c: Config, action: ImageAction) -> (TestTool, ToolContext) {
+async fn image_run_fixture(mut c: Config, action: ImageAction) -> (TestTool, ToolContext) {
     let store = Arc::new(MemoryStore::default());
     let account = store
         .create_account("tenant", Amount::new(100_000, 300_000), None)
@@ -79,6 +79,24 @@ async fn fixture(mut c: Config, action: ImageAction) -> (TestTool, ToolContext) 
         account_binding: "images".into(),
         ..context()
     };
+    (tool, context)
+}
+async fn fixture(c: Config, action: ImageAction) -> (TestTool, ToolContext) {
+    let (tool, mut context) = image_run_fixture(c, action).await;
+    let store = &tool.runs;
+    let mut request = DispatchRequest::new(
+        "direct-image", OperationKind::Tool, "image", Value::Null, Amount::default(),
+    );
+    request.account_binding = "images".into();
+    let operation = store.begin(&context.claim, request, 0).await.unwrap().id;
+    store.mark_sent(&context.claim, &operation, 0).await.unwrap();
+    runtrell::test_outcomes::expect_operations(
+        &context.claim.run,
+        vec![runtrell::test_outcomes::OutcomeException::unsettled(
+            "direct-image", OperationKind::Tool, OperationState::Sent,
+        )],
+    );
+    context.operation = operation;
     (tool, context)
 }
 fn image_tool<S: ControlStore>(

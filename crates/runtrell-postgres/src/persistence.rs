@@ -876,6 +876,37 @@ impl PgStore {
             .bind(value).execute(conn).await.map_err(|e| storage("PgStore::put", e))?;
         Ok(())
     }
+    /// Update only changed columns of an existing row. Lifecycle transitions
+    /// must not enter the body write path just because they change ownership.
+    pub(crate) async fn update_changed(
+        &self,
+        conn: &mut PgConnection,
+        table: &str,
+        columns: &str,
+        key: &str,
+        old: &Value,
+        new: Value,
+    ) -> Result<()> {
+        let updates = columns
+            .split(',')
+            .filter(|column| old[*column] != new[*column])
+            .map(|column| format!("{column}=x.{column}"))
+            .collect::<Vec<_>>();
+        if !updates.is_empty() {
+            sqlx::query(&format!(
+                "UPDATE {schema}.{table} t SET {updates}
+                 FROM jsonb_populate_record(NULL::{schema}.{table},$1) x WHERE {key}",
+                schema = self.schema,
+                updates = updates.join(","),
+            ))
+            .bind(new)
+            .execute(conn)
+            .await
+            .map_err(|e| storage("PgStore::update_changed", e))?;
+        }
+        Ok(())
+    }
+
     async fn prepare_unsuccessful_purge(
         &self,
         conn: &mut PgConnection,
@@ -950,26 +981,26 @@ impl PgStore {
                         .runs
                         .get(k)
                         .is_some_and(|run| matches!(run.state, RunState::Terminal(_)));
-                if newly_terminal && r.state == RunState::Terminal(Terminal::StorageByteLimit) {
-                    // Do not target body columns, including in UPDATE OF triggers.
-                    sqlx::query(&format!(
-                        "UPDATE {}.runs SET state=$3, revision=$4::text::numeric, stop=$5, cleanup=$6 WHERE tenant=$1 AND id=$2",
-                        self.schema
-                    ))
-                    .bind(&r.handle.tenant)
-                    .bind(&r.handle.id)
-                    .bind(json!(r.state))
-                    .bind(r.revision.to_string())
-                    .bind(json!(r.stop))
-                    .bind(json!(r.cleanup))
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(|e| storage("terminal storage byte limit", e))?;
+                const COLUMNS: &str = "handle,spec,request_spec,service_root,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,settlement_retry,delivery,output,receipt,completion,phase,transcript_purge";
+                let value = |ledger: &Ledger, run: &RunRecord| -> Result<Value> {
+                    let mut value = json!(run);
+                    value["request_spec"] = json!(ledger.requests.get(k).ok_or(Error::Storage)?);
+                    value["service_root"] = json!(ledger.service_roots.contains(k));
+                    Ok(value)
+                };
+                let new = value(s, r)?;
+                if let Some(old) = before.runs.get(k) {
+                    self.update_changed(
+                        conn,
+                        "runs",
+                        COLUMNS,
+                        "t.tenant=x.handle->>'tenant' AND t.id=x.handle->>'id'",
+                        &value(before, old)?,
+                        new,
+                    )
+                    .await?;
                 } else {
-                    let mut value = json!(r);
-                    value["request_spec"] = json!(s.requests.get(k).ok_or(Error::Storage)?);
-                    value["service_root"] = json!(s.service_roots.contains(k));
-                    self.put(conn,"runs","handle,spec,request_spec,service_root,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,settlement_retry,delivery,output,receipt,completion,phase","tenant,id",value).await?;
+                    self.put(conn, "runs", COLUMNS, "tenant,id", new).await?;
                 }
                 if newly_terminal {
                     self.clear_capacity_wait(conn, &r.handle).await?;
@@ -1017,7 +1048,21 @@ impl PgStore {
         }
         for (k, o) in &s.operations {
             if before.operations.get(k) != Some(o) {
-                self.put(conn,"attempts","id,run,request,state,result,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id","id",encode_operation(o)?).await?;
+                const COLUMNS: &str = "id,run,request,state,result,control_result,usage_receipt,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id";
+                let new = encode_operation(o)?;
+                if let Some(old) = before.operations.get(k) {
+                    self.update_changed(
+                        conn,
+                        "attempts",
+                        COLUMNS,
+                        "t.id=x.id",
+                        &encode_operation(old)?,
+                        new,
+                    )
+                    .await?;
+                } else {
+                    self.put(conn, "attempts", COLUMNS, "id", new).await?;
+                }
                 let attributed = before.operations.get(k).map(|old| &old.budget_accounts);
                 if attributed != Some(&o.budget_accounts) {
                     // A re-admitted attempt may be charged to other shared accounts.

@@ -13,7 +13,7 @@ impl PgStore {
         lock: bool,
     ) -> Result<()> {
         let sql = format!(
-            "SELECT erasure IS NOT NULL OR ($3 AND COALESCE(checkpoint->'payload' ? 'transcript_purge',false)) FROM {}.runs WHERE tenant=$1 AND id=$2{}",
+            "SELECT erasure IS NOT NULL OR ($3 AND transcript_purge IS NOT NULL) FROM {}.runs WHERE tenant=$1 AND id=$2{}",
             self.schema,
             if lock { " FOR UPDATE" } else { "" }
         );

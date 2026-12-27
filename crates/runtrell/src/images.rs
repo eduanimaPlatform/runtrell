@@ -1389,7 +1389,7 @@ struct Receipt {
     binding: String,
     result: ExternalResult,
 }
-impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock>
+impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore + OperationStore, C: Clock>
     ImageTool<I, S, P, R, C>
 {
     fn name(&self) -> &str {
@@ -1524,7 +1524,16 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock>
             .await
         {
             Ok(s) => s,
-            Err(Error::NotFound) => return Ok(Lookup::Unknown),
+            Err(Error::NotFound) => {
+                let receipt = self
+                    .runs
+                    .list_operations(&c.claim.run)
+                    .await?
+                    .into_iter()
+                    .find(|op| op.id == c.operation && op.request.attempt == c.attempt)
+                    .and_then(|op| op.storage_limit_result());
+                return Ok(receipt.map_or(Lookup::Unknown, Lookup::Found));
+            }
             Err(e) => return Err(e),
         };
         if staged.expires_at <= self.clock.now() {
@@ -1547,7 +1556,7 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock>
         Ok(Lookup::Found(receipt.result))
     }
 }
-impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock> Tool
+impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore + OperationStore, C: Clock> Tool
     for ImageTool<I, S, P, R, C>
 {
     async fn authorize_result(&self, run: &RunRecord, output: &Value) -> Result<()> {
@@ -1646,8 +1655,17 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock> Tool
             ),
             ImageResponse::Ambiguous(outcome) => return Ok(ExternalResult::Ambiguous(outcome)),
         };
-        // Unknown usage is never normalized to free. Preserve known results too;
-        // Runtime retains the reservation until the usage can be settled.
+        let not_sent = failure.is_some()
+            && images.is_empty()
+            && provider_diagnostic.as_ref().is_some_and(|diagnostic| {
+                diagnostic.send_certainty == ProviderSendCertainty::DefinitelyNotSent
+            });
+        if !not_sent {
+            // Usage survives independently of both the image and the result receipt.
+            self.runs
+                .observe_usage_receipt(&c.claim, &c.operation, usage.clone(), self.clock.now())
+                .await?;
+        }
         let binding = self.binding(c, &input);
         let repair_hint = failure.as_ref().and(repair_hint);
         let mut failure = failure;
@@ -1728,6 +1746,9 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock> Tool
                 external_id: None,
             }
         };
+        if not_sent {
+            return Ok(result);
+        }
         let receipt = serde_json::to_vec(&Receipt {
             binding: binding.clone(),
             result: result.clone(),
@@ -1747,6 +1768,9 @@ impl<I: ImagePort, S: StandardToolStore, P: Policy, R: RunStore, C: Clock> Tool
                 self.clock.now(),
             )
             .await;
+        if matches!(stored, Err(Error::StorageByteLimit)) {
+            return Err(Error::StorageByteLimit);
+        }
         if stored.is_err() {
             let usage = match result {
                 ExternalResult::Applied { usage, .. } | ExternalResult::Failed { usage, .. } => {

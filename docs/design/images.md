@@ -120,12 +120,17 @@ to Run, operation, attempt, request, adapter/config identity, limits and namespa
 Raster `image_inputs` feed subsequent model turns and `image.edit`. SVG references
 are returned separately in `svg_outputs`, with empty `image_inputs`, so XML is not
 silently forwarded into raster/model input. Both are authorized on lookup/replay.
-An owner-only
-Checkpoint staging record stores result and usage under the same binding before
-return. Lookup reads this record and Artifacts, reauthorizes and verifies hashes,
-and never invokes the Provider. Missing/expired records return Unknown, never a
-NotFound proof allowing another paid send. Hosts retain staging receipts for at
-least the recovery window and do not purge them during active recovery.
+On receipt of a provider response, the adapter first saves the reported usage
+in the fenced attempt's accounting metadata. It then saves the images and an
+owner-only Checkpoint staging record with the result and references. A storage
+byte limit at either body write ends the Run with `StorageByteLimit` and settles
+the measured usage from the attempt receipt.
+
+Lookup reads the result and Artifacts, reauthorizes access and verifies hashes.
+If the result was never staged, saved usage can settle the attempt without
+recovering the image. Expired records and missing records without a usage receipt
+return Unknown. These lookups never authorize another paid send. Hosts retain
+staging receipts for at least the recovery window and during active recovery.
 Successful ledger replay runs `Tool::authorize_result` before exposing results.
 
 Known usage with invalid Base64, MIME, byte count, image container structure, dimensions,

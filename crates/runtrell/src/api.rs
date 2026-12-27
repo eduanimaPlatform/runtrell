@@ -862,6 +862,13 @@ pub struct SettlementRetry {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptPurge {
+    pub request: String,
+    pub completion: Option<String>,
+    pub at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunRecord {
     pub handle: RunHandle,
     pub spec: RunSpec,
@@ -872,6 +879,8 @@ pub struct RunRecord {
     pub generation: u64,
     pub state: RunState,
     pub checkpoint: Option<Checkpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_purge: Option<TranscriptPurge>,
     pub cancel: Option<String>,
     pub stop: Progress,
     pub cleanup: Progress,
@@ -1607,6 +1616,13 @@ pub struct Operation {
     pub budget_accounts: Vec<String>,
     pub state: OperationState,
     pub result: Option<ExternalResult>,
+    /// Whether the outcome carries only store-generated settlement metadata.
+    #[doc(hidden)]
+    #[serde(default)]
+    pub result_metadata_only: bool,
+    /// Usage observed before an adapter saves its response body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_receipt: Option<Box<Usage>>,
     pub settled: bool,
     pub unknown_usage: bool,
     pub send_generation: Option<u64>,
@@ -1633,6 +1649,40 @@ pub struct Operation {
     pub recovery: Option<Box<SettlementRecord>>,
 }
 impl Operation {
+    /// Save only accounting fields. Receipt replays must agree.
+    #[doc(hidden)]
+    pub fn observe_usage_receipt(&mut self, mut usage: Usage) -> Result<()> {
+        if self.retired || self.settled {
+            return Err(Error::Closed);
+        }
+        if self.before_body() || self.send_count == 0 {
+            return Err(Error::Conflict);
+        }
+        usage.clear_transcript();
+        if self
+            .usage_receipt
+            .as_deref()
+            .is_some_and(|saved| saved != &usage)
+        {
+            return Err(Error::Conflict);
+        }
+        self.usage_receipt = Some(Box::new(usage));
+        Ok(())
+    }
+
+    /// Settlement evidence when the response body could not be committed.
+    #[doc(hidden)]
+    pub fn storage_limit_result(&self) -> Option<ExternalResult> {
+        Some(ExternalResult::Failed {
+            physical_evidence: None,
+            code: "STORAGE_BYTE_LIMIT".into(),
+            usage: self.usage_receipt.as_deref()?.clone(),
+            retry_after: None,
+            repair_hint: None,
+            provider_diagnostic: None,
+        })
+    }
+
     /// Reject boundary evidence for a different attempt or an unreleased send.
     #[doc(hidden)]
     pub fn validate_result_binding(&self, result: &ExternalResult) -> Result<()> {
@@ -2001,6 +2051,8 @@ impl Operation {
         self.unsettled_result = None;
         self.state = OperationState::Failed;
         self.result = Some(result.clone());
+        self.result_metadata_only = true;
+        self.usage_receipt = None;
         self.settled = true;
         self.finished_at = Some(now);
         self.body_admission = None;
@@ -3229,6 +3281,14 @@ pub trait OperationStore: Send + Sync {
         claim: &Claim,
         id: &str,
         result: ExternalResult,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Persist usage separately from response bodies under the current claim.
+    fn observe_usage_receipt(
+        &self,
+        claim: &Claim,
+        id: &str,
+        usage: Usage,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Record a failed lookup under the active claim, without changing the receipt.

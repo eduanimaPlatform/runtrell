@@ -25,17 +25,7 @@ impl RunSpec {
 
 impl RunRecord {
     pub fn transcript_purged(&self) -> bool {
-        self.purge_marker().is_some()
-    }
-    fn purge_marker(&self) -> Option<&Value> {
-        match &self.state {
-            RunState::Terminal(Terminal::Succeeded) if self.spec.transcript.purges_success() => {}
-            RunState::Terminal(terminal)
-                if !matches!(terminal, Terminal::Succeeded | Terminal::StorageByteLimit)
-                    && self.spec.transcript == TranscriptPolicy::PurgeOnTerminal => {}
-            _ => return None,
-        }
-        self.checkpoint.as_ref()?.payload.get("transcript_purge")
+        self.transcript_purge.is_some()
     }
     #[doc(hidden)]
     pub fn unsuccessful_purge_candidate(&self) -> bool {
@@ -57,17 +47,11 @@ impl RunRecord {
         }
         self.output = None;
         self.receipt = None;
-        let mut marker = json!({"request": request});
-        if let Some((completion, now)) = completion {
-            marker["completion"] = json!(digest(&json!(completion)));
-            marker["at"] = json!(now);
-        }
-        self.checkpoint = Some(Checkpoint {
-            schema: 1,
-            revision: self.revision,
-            cursor: self.checkpoint.as_ref().map_or(0, |cp| cp.cursor),
-            messages: vec![],
-            payload: json!({"transcript_purge": marker}),
+        self.checkpoint = None;
+        self.transcript_purge = Some(TranscriptPurge {
+            request,
+            completion: completion.map(|(value, _)| digest(&json!(value))),
+            at: completion.map(|(_, now)| now),
         });
     }
 
@@ -76,14 +60,15 @@ impl RunRecord {
         if let Some(original) = self.phase_request_digest() {
             return digest(&json!(spec)) == original;
         }
-        self.purge_marker()
-            .is_some_and(|marker| marker["request"] == digest(&json!(spec)))
+        self.transcript_purge
+            .as_ref()
+            .is_some_and(|marker| marker.request == digest(&json!(spec)))
     }
     #[doc(hidden)]
     pub fn matches_completion(&self, completion: &Completion) -> bool {
         self.completion.as_ref() == Some(&completion.id)
-            && if let Some(marker) = self.purge_marker() {
-                marker["completion"] == digest(&json!(completion))
+            && if let Some(marker) = self.transcript_purge.as_ref() {
+                marker.completion.as_deref() == Some(&digest(&json!(completion)))
             } else {
                 self.output.as_ref() == Some(&completion.output)
                     && self.receipt.as_ref() == Some(&completion.receipt)
@@ -135,6 +120,9 @@ impl Operation {
             recovery.settled.clear_transcript();
         }
         self.unsettled_result = None;
+        if let Some(usage) = &mut self.usage_receipt {
+            usage.clear_transcript();
+        }
     }
 }
 

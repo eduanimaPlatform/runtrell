@@ -84,9 +84,7 @@ pub async fn unsuccessful_transcript_purge(store: &impl ControlStore) {
         } else {
             assert!(record.transcript_purged());
             assert!(record.spec.input.is_empty());
-            let redacted = record.checkpoint.unwrap();
-            assert_eq!(redacted.cursor, checkpoint.cursor);
-            assert!(redacted.payload.get("body").is_none());
+            assert!(record.checkpoint.is_none());
             assert!(after.request.input.is_null());
             assert_eq!(after.finished_at, attempt.finished_at);
             assert!(matches!(after.result, Some(ExternalResult::Applied {
@@ -148,7 +146,13 @@ pub async fn body_storage_limits_end_run<S: ControlStore>(store: Arc<S>) {
         Access, ContextItem, DataClass, DataStore, Namespace, Source, StoragePolicy,
     };
 
-    for context in [false, true] {
+    for class in [
+        DataClass::Workspace,
+        DataClass::Intermediate,
+        DataClass::Final,
+        DataClass::Checkpoint,
+        DataClass::Log,
+    ] {
         let account = store
             .create_account("t", Amount::new(1000, 1000), None)
             .await
@@ -156,7 +160,7 @@ pub async fn body_storage_limits_end_run<S: ControlStore>(store: Arc<S>) {
         let run = store
             .start(RunSpec::new(
                 "t",
-                &format!("body-store-{context}"),
+                &format!("body-store-{class:?}"),
                 account,
                 "input",
             ))
@@ -168,16 +172,11 @@ pub async fn body_storage_limits_end_run<S: ControlStore>(store: Arc<S>) {
             agent: "main".into(),
         });
         let mut policy = StoragePolicy::default();
-        policy
-            .classes
-            .get_mut(&DataClass::Checkpoint)
-            .unwrap()
-            .max_bytes = 256;
-        policy
-            .classes
-            .get_mut(&DataClass::Intermediate)
-            .unwrap()
-            .max_bytes = 4;
+        policy.classes.get_mut(&class).unwrap().max_bytes = if class == DataClass::Checkpoint {
+            256
+        } else {
+            4
+        };
         let data = DataStore::memory(policy);
         let runtime = Runtime {
             store: store.clone(),
@@ -188,7 +187,7 @@ pub async fn body_storage_limits_end_run<S: ControlStore>(store: Arc<S>) {
             validator: Arc::new(DecisionValidator::default()),
             finalizer: Arc::new(DecisionFinalizer),
         };
-        if context {
+        if class == DataClass::Checkpoint {
             let previous = data
                 .append_context(
                     &access,
@@ -221,9 +220,12 @@ pub async fn body_storage_limits_end_run<S: ControlStore>(store: Arc<S>) {
                         request,
                         "save",
                         |_| async {
-                            data.put(&access, b"too much", DataClass::Intermediate, 0)
-                                .await?;
-                            panic!("artifact write should exceed the storage byte limit")
+                            if class == DataClass::Workspace {
+                                data.write(&access, "large.txt", None, b"too much").await?;
+                            } else {
+                                data.put(&access, b"too much", class, 0).await?;
+                            }
+                            panic!("body write should exceed the storage byte limit")
                         },
                         |_| async { Ok(Lookup::Unknown) },
                     )

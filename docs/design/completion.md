@@ -101,7 +101,9 @@ In these cases the transition still commits, and the host can use Run erasure
 later when recovery is complete. A storage byte limit also retains the last
 committed bodies so the limit can be diagnosed without another body write.
 
-`RunRecord::transcript_purged()` exposes the purge marker. After successful
+Purging deletes the checkpoint and records the request fingerprint and any
+completion fingerprint on the Run. `RunRecord::transcript_purged()` exposes
+that state. After successful
 purge the host reads its adopted output from its own store. Child admission
 retains the identity and fingerprint needed for idempotence.
 

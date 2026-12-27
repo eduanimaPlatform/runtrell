@@ -120,10 +120,12 @@ mod preparation {
     use runtrell::images::*;
     use runtrell::preparation::{MemoryBudget, MemoryReservation};
     use runtrell::{
-        Amount, BudgetAuthority, ModelPort, ModelRequest, RunRecord, RunSpec, RunStore, Tool,
-        ToolContext,
+        Amount, BudgetAuthority, DispatchRequest, ModelPort, ModelRequest, OperationKind,
+        OperationStore, RunRecord, RunSpec, RunStore, Tool, ToolContext,
     };
-    use runtrell_testkit::{FakeModel, FakePolicy, TestClock, image_contracts::FakeImages};
+    use runtrell_testkit::{
+        FakeModel, FakePolicy, SendBody, TestClock, image_contracts::FakeImages,
+    };
     use serde_json::json;
     use std::future::{Future, poll_fn};
     use std::num::NonZeroUsize;
@@ -336,10 +338,27 @@ mod preparation {
         // Two retained base64 images, their JSON fields, and the serialized request.
         let capacity = NonZeroUsize::new(6 * encoded).unwrap();
         let (runs, run, access, reference, resolver, budget, source) = fixture(capacity).await;
+        let claim = runs.claim(&run.handle, "worker", 0, 100).await.unwrap();
+        let input = json!({"prompt": "edit", "references": [reference.clone(), reference]});
+        let operation = runs
+            .begin(
+                &claim,
+                DispatchRequest::new(
+                    "edit",
+                    OperationKind::Tool,
+                    "image.edit",
+                    input.clone(),
+                    Amount::new(32, 32),
+                ),
+                0,
+            )
+            .await
+            .unwrap();
+        runs.mark_sent(&claim, &operation.id, 0).await.unwrap();
         let context = ToolContext {
-            claim: runs.claim(&run.handle, "worker", 0, 100).await.unwrap(),
+            claim,
             principal: run.spec.principal.clone(),
-            operation: "edit".into(),
+            operation: operation.id,
             attempt: 1,
             deadline: None,
             permission: "image.edit".into(),
@@ -364,7 +383,6 @@ mod preparation {
                 timeout: 30,
             },
         };
-        let input = json!({"prompt": "edit", "references": [reference.clone(), reference]});
         let occupied = budget.reserve_memory(capacity).await.unwrap();
         let mut waiting = pin!(tool.invoke(&context, input));
         poll_fn(|cx| {
@@ -379,6 +397,10 @@ mod preparation {
             .unwrap()
             .unwrap();
         assert!(matches!(result, runtrell::ExternalResult::Applied { .. }));
+        tool.runs
+            .record(&context.claim, &context.operation, result, 0)
+            .await
+            .unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 2);
         assert_eq!(provider.sends.load(Ordering::SeqCst), 1);
         assert!(
