@@ -169,6 +169,10 @@ impl<S: ControlStore> BudgetAuthority for Faulty<S> {
     }
 }
 impl<S: ControlStore> OperationStore for Faulty<S> {
+    async fn budget_selection_time(&self) -> Result<u64> {
+        self.inner.budget_selection_time().await
+    }
+
     async fn approval(
         &self,
         claim: &Claim,

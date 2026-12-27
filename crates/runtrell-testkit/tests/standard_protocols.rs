@@ -296,6 +296,17 @@ impl Transcript {
             updates.push(message["params"]["update"].clone());
         }
     }
+
+    async fn expect_closed(&mut self) {
+        let mut trailing = String::new();
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, self.0.read_line(&mut trailing))
+                .await
+                .expect("the server must close the connection")
+                .unwrap(),
+            0,
+        );
+    }
 }
 
 async fn start(
@@ -733,8 +744,7 @@ async fn acp_cancellation_of_mcp_send_does_not_claim_physical_stop() {
         true
     );
     assert_eq!(done["result"]["_meta"]["runtrell/stopConfirmed"], false);
-    client.prompt(4, &session).await;
-    assert_eq!(client.next().await["error"]["data"]["reason"], "agent_busy");
+    client.expect_closed().await;
     let ops = operations(&host, 0).await;
     assert_eq!(
         ops.iter()
@@ -863,16 +873,14 @@ async fn verify_acp_retry(cancel: bool) {
 }
 
 #[tokio::test]
-async fn regression_acp_blocks_next_prompt_after_unconfirmed_terminal() {
+async fn regression_acp_closes_connection_after_unconfirmed_terminal() {
     let tool = RegisteredTool::new(BusinessTool::new("fixture"));
     let (_, mut client, agent) = start(ToolSetup::Unconfirmed(tool), false).await;
     let session = client.session(2).await;
     client.prompt(3, &session).await;
     let (_, response) = client.until_response(3).await;
     assert_eq!(response["error"]["data"]["reason"], "run_did_not_complete");
-    client.prompt(4, &session).await;
-    let (_, response) = client.until_response(4).await;
-    assert_eq!(response["error"]["data"]["reason"], "agent_busy");
+    client.expect_closed().await;
     close(client, agent).await;
 }
 

@@ -1226,3 +1226,51 @@ async fn account_lock_wait_invalidates_selection() {
     assert_eq!(op.created_at, 9);
     e.store.abort_unsent(&claim, &op.id, 9).await.unwrap();
 }
+
+#[tokio::test]
+async fn expired_selection_is_retried_even_if_the_account_has_unknown_usage() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let e = env().await;
+    let (_, run, claim) = run(&e, "expired-period").await;
+    let account = e
+        .store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "UPDATE {}.budget_accounts SET unknown=1 WHERE id=$1",
+        e.schema
+    ))
+    .bind(&account)
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    let mut request = DispatchRequest::new(
+        "job",
+        OperationKind::Tool,
+        "job",
+        json!({}),
+        Amount::new(1, 1),
+    );
+    request.shared_budget_accounts = vec![account.clone()];
+    for (window, expected) in [
+        (0..1, Error::SelectBudgetAgain),
+        (1..u64::MAX, Error::UsageUnknown),
+    ] {
+        assert_eq!(
+            e.store
+                .begin_with(
+                    &claim,
+                    request.clone(),
+                    ReservationOptions::new(&|| 9, Some(window))
+                )
+                .await,
+            Err(expected),
+        );
+    }
+    assert!(e.store.list_operations(&run).await.unwrap().is_empty());
+    assert_eq!(
+        e.store.account(&account).await.unwrap().reserved,
+        Amount::default()
+    );
+}

@@ -915,7 +915,12 @@ impl<
         let now = || self.clock.now();
         let mut selections_left = 3;
         loop {
-            let selection = bx(|| self.policy.shared_budget_accounts(&r, &request, now())).await?;
+            let selection_time = bx(|| self.store.budget_selection_time()).await?;
+            let selection = bx(|| {
+                self.policy
+                    .shared_budget_accounts(&r, &request, selection_time)
+            })
+            .await?;
             if retry_deadline.is_some_and(|deadline| now() >= deadline) {
                 return Err(Error::Invalid("RETRY_EXHAUSTED: total elapsed".into()));
             }

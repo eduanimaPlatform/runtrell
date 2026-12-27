@@ -1159,6 +1159,10 @@ impl PgStore {
 }
 
 impl OperationStore for PgStore {
+    async fn budget_selection_time(&self) -> Result<u64> {
+        crate::persistence::reservation_clock(&self.pool).await
+    }
+
     async fn record_lookup_failure(
         &self,
         c: &Claim,
@@ -1349,16 +1353,13 @@ impl OperationStore for PgStore {
 
         let request_kind = request.kind;
         let provider_quota_group = request.provider_quota_group.clone();
-        let capacity_deadline = [
-            options.body_admission(c).limit.map(|(at, _)| at),
-            request.recovery_until,
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        let options = &options;
-        let reserve = |mut request: DispatchRequest| async move {
-            self.reserve_operation(c, &request.clone(), options, |s| {
+        let preparation_limit = options.body_admission(c).limit;
+        let mut replaying = false;
+        let mut reclaimed = false;
+        let result = loop {
+            let mut request = request.clone();
+            let selected_request = request.clone();
+            let stage = |s: &mut Ledger| {
                 let now = options.now();
                 let r = fence(s, c, now, true)?;
                 if matches!(request.kind, OperationKind::Tool | OperationKind::Sandbox)
@@ -1391,6 +1392,9 @@ impl OperationStore for PgStore {
                     }
                     None => None,
                 };
+                replaying = released
+                    .as_ref()
+                    .is_some_and(|op| op.replay_proof_generation.is_some());
                 if let Some(proof) = &request.recovery_proof {
                     proof.validate(now)?;
                     if request
@@ -1503,12 +1507,10 @@ impl OperationStore for PgStore {
                 s.operations.insert(id, op.clone());
                 get_mut(s, &c.run)?.settlement = Progress::Pending;
                 Ok((op, Some(commit_fence)))
-            })
-            .await
-        };
-        let mut reclaimed = false;
-        let result = loop {
-            let result = reserve(request.clone()).await;
+            };
+            let result = self
+                .reserve_operation(c, &selected_request, &options, stage)
+                .await;
             if reclaimed
                 || !matches!(
                     result,
@@ -1525,12 +1527,28 @@ impl OperationStore for PgStore {
             reclaimed = true;
         };
         if result == Err(Error::Backpressure) {
+            let now = options.now();
+            if replaying && request.recovery_until.is_some_and(|until| now >= until) {
+                return Err(Error::Invalid("RECOVERY_PROOF_EXPIRED".into()));
+            }
+            let preparation_deadline = match preparation_limit {
+                Some((at, code)) if now >= at => return Err(Error::Invalid(code)),
+                Some((at, _)) => Some(at),
+                None => None,
+            };
+            let recovery_deadline = request
+                .recovery_until
+                .filter(|_| request.recovery_proof.is_some() || replaying);
+            let capacity_deadline = preparation_deadline
+                .into_iter()
+                .chain(recovery_deadline)
+                .min();
             self.remember_capacity_wait(
                 c,
                 request_kind,
                 provider_quota_group.as_deref(),
                 capacity_deadline,
-                options.now(),
+                now,
             )
             .await?;
         }

@@ -67,9 +67,9 @@ Send `session/cancel` for the session that owns the active prompt. The
 notification has no reply. The eventual prompt response reports
 `stopReason: "cancelled"`. Two optional fields in `_meta` distinguish store
 acceptance (`runtrell/cancellationAccepted`) from confirmed physical stop
-(`runtrell/stopConfirmed`). When work may still be running, prompt admission
-stays closed for that connection, including when a Run ends with an
-unconfirmed stop. The runtime host retains the Run for reconciliation.
+(`runtrell/stopConfirmed`). If a prompt finishes without confirmation that
+the work stopped, the agent closes the connection after the prompt response.
+The runtime host retains the Run for reconciliation.
 The built-in runtime turn keeps the prompt open during retry backoff and
 drives it again when the retry is due or a Run or claim deadline is reached.
 On a clean connection close the adapter cancels the active turn and drains the

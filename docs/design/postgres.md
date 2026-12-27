@@ -372,11 +372,12 @@ PostgreSQL stores account policy, extra quantity reservations and usage, and
 delivered warnings in JSONB columns on `budget_accounts`. A new reservation
 locks the Run and selected shared account chains in account ID order, then
 saves the effective set in `attempt_accounts` with the intent and balances.
-It checks the selection window with PostgreSQL's wall clock after acquiring
-the account and capacity locks. An expired window rolls back the attempt and
-its permits so the host can select accounts again. Budget and capacity refusals
-also refresh the selection when its window has expired. Attempt and lease timestamps
-use the runtime clock. Release and settlement lock the stored accounts in the same order. Successful
+The driver supplies PostgreSQL wall time to the account selector. The store
+samples the same clock again with the reservation locks held, so crossing a
+period boundary while waiting for locks rolls back the reservation and its
+permits. Budget and capacity refusals, including unknown usage, also trigger
+reselection if the window has expired. Attempt and lease timestamps use the
+runtime clock. Release and settlement lock the stored accounts in the same order. Successful
 replacement settlement can also lock the original attempt's accounts.
 Run policy lives in the spec. Priority and fairness weight live in
 `queue_entries.scheduling`. The scheduler uses the same `budget::queue_index`

@@ -355,7 +355,8 @@ pub async fn serve(
                 let host = host.clone();
                 let peer = connection.clone();
                 connection.spawn(async move {
-                    let result = prompt(&*host, session, request, &peer, foreground).await;
+                    let mut foreground = foreground;
+                    let result = prompt(&*host, session, request, &peer, &mut foreground).await;
                     if peer.is_incoming_closed() {
                         return Ok(());
                     }
@@ -379,14 +380,18 @@ pub async fn serve(
             agent_client_protocol::on_receive_notification!(),
         )
         .connect_with(transport, async move |connection| {
-            connection.incoming_closed().await;
-            while matches!(
-                *close_active.state.lock().unwrap(),
-                ForegroundState::Running(..)
-            ) {
-                close_active.finished.notified().await;
+            loop {
+                let incoming_closed = connection.is_incoming_closed();
+                match *close_active.state.lock().unwrap() {
+                    ForegroundState::StopUnconfirmed => return Ok(()),
+                    ForegroundState::Idle if incoming_closed => return Ok(()),
+                    _ => {}
+                }
+                tokio::select! {
+                    () = connection.incoming_closed(), if !incoming_closed => {}
+                    () = close_active.finished.notified() => {}
+                }
             }
-            Ok(())
         })
         .await
 }
@@ -396,7 +401,7 @@ async fn prompt<H: SessionHost>(
     session: Arc<H::Session>,
     request: PromptRequest,
     connection: &ConnectionTo<Client>,
-    mut foreground: ForegroundTurn,
+    foreground: &mut ForegroundTurn,
 ) -> agent_client_protocol::Result<PromptResponse> {
     let mut text = String::new();
     for block in request.prompt {

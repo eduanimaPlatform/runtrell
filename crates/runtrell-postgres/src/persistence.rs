@@ -53,6 +53,15 @@ pub(crate) struct ReservationFence {
     pub deadline: Option<u64>,
 }
 
+pub(crate) async fn reservation_clock<'e>(executor: impl sqlx::PgExecutor<'e>) -> Result<u64> {
+    let millis: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
+            .fetch_one(executor)
+            .await
+            .map_err(|error| storage("PgStore::reservation clock", error))?;
+    u64::try_from(millis).map_err(|_| Error::Storage)
+}
+
 impl PgStore {
     pub(crate) async fn read<R>(
         &self,
@@ -99,16 +108,11 @@ impl PgStore {
                         Ok((_, Some(_)))
                             | Err(Error::BudgetAtLimit
                                 | Error::ReservationDenied
+                                | Error::UsageUnknown
                                 | Error::Backpressure)
                     )
                 {
-                    let wall_time: i64 = sqlx::query_scalar(
-                        "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint",
-                    )
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| storage("PgStore::reservation clock", e))?;
-                    options.validate_time(u64::try_from(wall_time).map_err(|_| Error::Storage)?)?;
+                    options.validate_time(reservation_clock(&mut *tx).await?)?;
                 }
                 let (mut op, bounds) = staged?;
                 if let Some(fence) = bounds {

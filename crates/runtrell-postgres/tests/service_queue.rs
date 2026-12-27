@@ -1427,15 +1427,20 @@ async fn worker_stops_on_permanent_claim_and_renewal_errors() {
 
 #[tokio::test]
 async fn regression_capacity_wait_ends_at_recovery_deadline() {
-    verify_capacity_wait(Some(12)).await;
+    verify_capacity_wait(Some(12), true).await;
 }
 
 #[tokio::test]
 async fn capacity_wait_is_eligible_only_when_matching_permits_are_free() {
-    verify_capacity_wait(None).await;
+    verify_capacity_wait(None, false).await;
 }
 
-async fn verify_capacity_wait(recovery_until: Option<u64>) {
+#[tokio::test]
+async fn capacity_wait_does_not_wake_at_a_lookup_only_deadline() {
+    verify_capacity_wait(Some(12), false).await;
+}
+
+async fn verify_capacity_wait(recovery_until: Option<u64>, has_proof: bool) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
     let pool = runtrell_postgres::pool_options()
         .connect(&url)
@@ -1503,6 +1508,13 @@ async fn verify_capacity_wait(recovery_until: Option<u64>) {
     );
     dispatch.provider_quota_group = Some("shared".into());
     dispatch.recovery_until = recovery_until;
+    if has_proof {
+        dispatch.recovery_proof = Some(RecoveryProof {
+            generation: "fixture".into(),
+            bytes: vec![1],
+            expires_at: recovery_until.unwrap(),
+        });
+    }
     assert_eq!(
         store.begin(&claim, dispatch.clone(), 1).await.unwrap_err(),
         Error::Backpressure
@@ -1543,24 +1555,33 @@ async fn verify_capacity_wait(recovery_until: Option<u64>) {
         store.claim_next("worker", 11, 100).await.unwrap().is_none(),
         "an unrelated release and elapsed retry time must not re-drive the run"
     );
-    let wake_at = if let Some(deadline) = recovery_until {
-        deadline
-    } else {
+    let wake_at = recovery_until.unwrap_or(11);
+    if !has_proof {
+        assert!(
+            store
+                .claim_next("worker", wake_at, 100)
+                .await
+                .unwrap()
+                .is_none()
+        );
         store.release_slot(&blocker.key).await.unwrap();
-        11
-    };
+    }
     let resumed = store
         .claim_next("worker", wake_at, 100)
         .await
         .unwrap()
         .unwrap();
-    if recovery_until.is_some() {
-        assert_eq!(resumed.run, run);
-        return;
-    }
     assert_eq!(resumed.run, run);
     assert!(resumed.generation > claim.generation);
-    store.begin(&resumed, dispatch, 11).await.unwrap();
+    let result = store.begin(&resumed, dispatch, wake_at).await;
+    if has_proof {
+        assert_eq!(
+            result,
+            Err(Error::Invalid("recovery proof bounds/expiry".into()))
+        );
+    } else {
+        result.unwrap();
+    }
 }
 
 struct CapacityWorkerFixture {

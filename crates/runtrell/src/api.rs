@@ -1128,7 +1128,7 @@ impl<'a> ReservationOptions<'a> {
         self.window.as_ref()
     }
 
-    /// Checks the reservation timestamp against the selection window.
+    /// Checks the selection window against the reservation store's clock.
     pub fn validate_time(&self, now: u64) -> Result<()> {
         if self
             .window
@@ -2789,11 +2789,11 @@ pub trait Policy: Send + Sync {
         Ok(None)
     }
     /// Selects shared budget accounts just before a new dispatch reservation.
-    /// The timestamp is the host Clock's Unix milliseconds. The store checks
-    /// any returned window against the recorded reservation time. The driver
-    /// retries selection if that time falls outside the window. Replays use the
-    /// saved reservation. By default, this returns the accounts on the request
-    /// with no time restriction. For a dynamically quoted model request under
+    /// The timestamp is the reservation store's Unix milliseconds. The store
+    /// checks any returned window with the same clock under its admission locks.
+    /// The driver retries selection if that time falls outside the window.
+    /// Replays use the saved reservation. By default, this returns the accounts
+    /// on the request with no time restriction. For a dynamically quoted model request under
     /// Shrink, the reserve and output limit are provisional. The store computes
     /// both from the locked balances of the selected and Run account chains.
     fn shared_budget_accounts(
@@ -3305,6 +3305,9 @@ pub trait BudgetAuthority: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Vec<Warning>>> + Send;
 }
 pub trait OperationStore: Send + Sync {
+    /// Samples the store clock used to select and validate shared budget windows.
+    fn budget_selection_time(&self) -> impl std::future::Future<Output = Result<u64>> + Send;
+
     /// Atomic append or resolution under the operation and owner fence.
     fn approval(
         &self,
@@ -3388,7 +3391,8 @@ pub trait OperationStore: Send + Sync {
                 .await
         }
     }
-    /// Samples the reservation timestamp with the admission locks held.
+    /// Samples the runtime clock for the attempt timestamp and checks the
+    /// selection window with the store clock under the admission locks.
     /// A window mismatch returns SelectBudgetAgain and rolls back admission.
     /// An existing attempt uses its stored account set, timestamp and quote.
     fn begin_with(
