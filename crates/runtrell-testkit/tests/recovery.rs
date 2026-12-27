@@ -321,6 +321,15 @@ fn evidence_observation_preserves_stronger_boundary() {
 }
 
 #[test]
+fn evidence_observation_keeps_number_representation() {
+    runtrell_testkit::block_on(
+        runtrell_testkit::recovery_contracts::observation_keeps_number_representation(
+            &runtrell::memory::MemoryStore::default(),
+        ),
+    );
+}
+
+#[test]
 fn evidence_accepted_tool_boundary() {
     runtrell_testkit::block_on(
         runtrell_testkit::recovery_contracts::accepted_tool_boundary_evidence(std::sync::Arc::new(

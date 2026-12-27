@@ -1906,3 +1906,44 @@ pub async fn observation_preserves_stronger_boundary<S: ControlStore>(store: Arc
         stronger,
     );
 }
+
+/// A later observation replaces the retained one even when they differ only in
+/// how a JSON number is written.
+pub async fn observation_keeps_number_representation(store: &impl ControlStore) {
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "observe-number", account, "judge"))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+    let request = DispatchRequest::new(
+        "read",
+        OperationKind::Tool,
+        "job",
+        json!({}),
+        Amount::new(10, 10),
+    );
+    let operation = store.begin(&claim, request, 0).await.unwrap();
+    store.mark_sent(&claim, &operation.id, 0).await.unwrap();
+    for output in [json!(1), json!(1.0)] {
+        let result = ExternalResult::Applied {
+            output,
+            usage: Usage {
+                model: "model".into(),
+                input: Some(5),
+                ..Usage::default()
+            },
+            external_id: None,
+            physical_evidence: None,
+        };
+        store
+            .observe_result(&claim, &operation.id, result.clone(), 0)
+            .await
+            .unwrap();
+        let saved = store.operation(&run, "read").await.unwrap().unwrap();
+        assert_eq!(saved.unsettled_result, Some(result));
+    }
+}

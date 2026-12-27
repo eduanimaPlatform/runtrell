@@ -896,8 +896,9 @@ impl PgStore {
             .bind(value).execute(conn).await.map_err(|e| storage("PgStore::put", e))?;
         Ok(())
     }
-    /// Compare with the locked row using PostgreSQL's column types. Only the
-    /// names of distinct columns come back, including when a shadowed body is cleared.
+    /// Compare the stored text with the locked row: jsonb equality treats 1 and 1.0
+    /// as the same value. Only the names of distinct columns come back, including
+    /// when a shadowed body is cleared.
     pub(crate) async fn update_attempt<'a>(
         &self,
         conn: &mut PgConnection,
@@ -907,7 +908,7 @@ impl PgStore {
         let comparisons = columns
             .into_iter()
             .map(|column| {
-                format!("CASE WHEN t.{column} IS DISTINCT FROM x.{column} THEN '{column}' END")
+                format!("CASE WHEN t.{column}::text IS DISTINCT FROM x.{column}::text THEN '{column}' END")
             })
             .collect::<Vec<_>>()
             .join(",");
