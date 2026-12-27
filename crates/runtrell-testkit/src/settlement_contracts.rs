@@ -440,6 +440,14 @@ pub async fn image_storage_limit<S: ControlStore + 'static>(store: Arc<S>) {
 
 /// A successor can recover an image and its usage even if the response outlives the lease.
 pub async fn image_response_after_lease_expiry<S: ControlStore + 'static>(store: Arc<S>) {
+    image_response_after_lease_expiry_with_prior_result(store, false).await;
+}
+
+/// Recover the image with or without an existing result from an interrupted dispatch.
+pub async fn image_response_after_lease_expiry_with_prior_result<S: ControlStore + 'static>(
+    store: Arc<S>,
+    has_prior_result: bool,
+) {
     let mut f = fixture(store.clone(), "late-image-response").await;
     f.provider.usage = Usage::measured(3, 5, 8);
     let clock = f.clock.clone();
@@ -450,6 +458,25 @@ pub async fn image_response_after_lease_expiry<S: ControlStore + 'static>(store:
     let held = store.account(&f.account).await.unwrap();
     assert_eq!(held.reserved, Amount::new(1_000, 50_000));
     let successor = store.claim(&f.handle, "second", 10, 100).await.unwrap();
+    let prior = f.op(&*store).await;
+    assert!(prior.result.is_none() && prior.unsettled_result.is_none());
+    if has_prior_result {
+        store
+            .record(
+                &successor,
+                &prior.id,
+                ExternalResult::operation_unknown(
+                    prior.id.clone(),
+                    prior.request.attempt,
+                    OperationBoundary::DispatchInterrupted,
+                ),
+                10,
+            )
+            .await
+            .unwrap();
+        let saved = f.op(&*store).await;
+        assert!(saved.result.is_some() && saved.unsettled_result.is_some());
+    }
     let runtime = f.runtime(store.clone());
     runtime.reconcile(&successor).await.unwrap();
     let op = f.op(&*store).await;

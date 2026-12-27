@@ -552,10 +552,6 @@ fn decode_operation(mut value: Value) -> Result<Operation> {
     value["result_metadata_only"] = json!(!control.is_null());
     if !control.is_null() {
         value["result"] = control;
-        if value["settled"] == true {
-            value["unsettled_result"] = Value::Null;
-            value["usage_observations"] = json!([]);
-        }
     }
     if let Some(request) = value.get_mut("request").and_then(Value::as_object_mut)
         && let Some(input) = request.remove("model_input_json")

@@ -1109,6 +1109,309 @@ async fn full_body_store_allows_cancellation_handoff_takeover_and_erasure() {
 }
 
 #[tokio::test]
+async fn full_attempt_store_allows_cancellation_and_readmission_after_release() {
+    let mut outcomes = Vec::new();
+    for cancel in [true, false] {
+        let (pool, schema, store) = open().await;
+        let account = store
+            .create_account("t", Amount::new(100, 100), None)
+            .await
+            .unwrap();
+        let mut spec = RunSpec::new("t", "released", account.clone(), "body");
+        spec.transcript = TranscriptPolicy::PurgeOnTerminal;
+        let mut tx = pool.begin().await.unwrap();
+        let run = store
+            .start_service_in(&mut tx, spec, "test", 0)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let claim = store.claim_next("worker", 0, 10).await.unwrap().unwrap();
+        let request = DispatchRequest::new(
+            "unsent",
+            OperationKind::Tool,
+            "test",
+            json!("input"),
+            Amount::new(5, 5),
+        );
+        let attempt = store.begin(&claim, request.clone(), 1).await.unwrap();
+        store
+            .abort_unsent_at_limit(&claim, &attempt.id, 2, CloseReason::WorkerStopped)
+            .await
+            .unwrap();
+        assert!(store.list_operations(&run).await.unwrap()[0].released_by_worker());
+        reject_attempt_body_writes(&pool, &schema, false).await;
+
+        let outcome = if cancel {
+            async {
+                store.cancel_claim(&claim, "stop", 3).await?;
+                let record = store.get(&run).await?;
+                assert_eq!(
+                    record.state,
+                    RunState::Terminal(Terminal::Cancelled("stop".into()))
+                );
+                assert!(record.transcript_purged());
+                assert_eq!(store.account(&account).await?.reserved, Amount::default());
+                Ok(())
+            }
+            .await
+        } else {
+            async {
+                let readmitted = store.begin(&claim, request, 3).await?;
+                assert_eq!(readmitted.id, attempt.id);
+                assert_eq!(readmitted.state, OperationState::Intent);
+                assert!(readmitted.result.is_none() && !readmitted.settled);
+                assert_eq!(store.account(&account).await?.reserved, Amount::new(5, 5));
+                Ok(())
+            }
+            .await
+        };
+        outcomes.push(outcome);
+    }
+    assert_eq!(
+        outcomes,
+        [Ok::<(), Error>(()), Ok(())],
+        "cancellation, readmission"
+    );
+}
+
+async fn reject_attempt_body_writes(pool: &sqlx::PgPool, schema: &str, unchanged_only: bool) {
+    sqlx::query(&format!(
+        "CREATE FUNCTION {schema}.reject_attempt_body() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'attempt body full' USING ERRCODE='53400'; END $$"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    for column in ["result", "unsettled_result", "usage_observations"] {
+        let condition = if unchanged_only {
+            format!("WHEN (NEW.{column} IS NOT DISTINCT FROM OLD.{column})")
+        } else {
+            String::new()
+        };
+        sqlx::query(&format!(
+            "CREATE TRIGGER reject_unchanged_{column}
+             BEFORE UPDATE OF {column} ON {schema}.attempts
+             FOR EACH ROW {condition} EXECUTE FUNCTION {schema}.reject_attempt_body()"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn attempt_transitions_update_only_changed_body_columns() {
+    use runtrell::data::{DataStore, StoragePolicy};
+
+    for path in [
+        "settlement",
+        "terminal",
+        "release",
+        "reproof",
+        "cancel",
+        "readmission",
+        "erasure",
+    ] {
+        for has_body in [false, true] {
+            let (pool, schema, store) = open().await;
+            let account = store
+                .create_account("t", Amount::new(100, 100), None)
+                .await
+                .unwrap();
+            let mut spec = RunSpec::new("t", path, account.clone(), "body");
+            if path == "cancel" {
+                spec.transcript = TranscriptPolicy::PurgeOnTerminal;
+            }
+            let mut tx = pool.begin().await.unwrap();
+            let run = store
+                .start_service_in(&mut tx, spec, "test", 0)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let claim = store.claim_next("worker", 0, 20).await.unwrap().unwrap();
+            let mut request = DispatchRequest::new(
+                "attempt",
+                OperationKind::Tool,
+                "test",
+                json!("input"),
+                Amount::new(5, 5),
+            );
+            request.scope = Some("scope".into());
+            request.recovery_until = Some(90);
+            let op = store.begin(&claim, request.clone(), 1).await.unwrap();
+            if has_body || matches!(path, "settlement" | "reproof") {
+                store.mark_sent(&claim, &op.id, 2).await.unwrap();
+            }
+            if has_body {
+                store
+                    .record(
+                        &claim,
+                        &op.id,
+                        ExternalResult::operation_unknown(
+                            op.id.clone(),
+                            op.request.attempt,
+                            OperationBoundary::DispatchInterrupted,
+                        ),
+                        3,
+                    )
+                    .await
+                    .unwrap();
+                if !matches!(path, "settlement" | "reproof") {
+                    store
+                        .proven_unsent(&claim, &op.id, "scope", 4)
+                        .await
+                        .unwrap();
+                }
+            }
+            match path {
+                "settlement" => {
+                    let usage = Usage::measured(1, 2, 3);
+                    if has_body {
+                        store
+                            .observe_result(
+                                &claim,
+                                &op.id,
+                                ExternalResult::Applied {
+                                    physical_evidence: None,
+                                    output: json!("saved response"),
+                                    usage: usage.clone(),
+                                    external_id: None,
+                                },
+                                4,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    store
+                        .observe_usage_receipt(&claim, &op.id, usage, 5)
+                        .await
+                        .unwrap();
+                }
+                "cancel" | "readmission" | "erasure" => {
+                    store
+                        .abort_unsent_at_limit(&claim, &op.id, 5, CloseReason::WorkerStopped)
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+            if path == "erasure" {
+                store
+                    .terminate(&claim, Terminal::StorageByteLimit, 6)
+                    .await
+                    .unwrap();
+            }
+            let body_query = format!(
+                "SELECT jsonb_build_array(result,unsettled_result,usage_observations)
+                 FROM {schema}.attempts WHERE id=$1"
+            );
+            let bodies = || {
+                sqlx::query_scalar::<_, serde_json::Value>(&body_query)
+                    .bind(&op.id)
+                    .fetch_one(&pool)
+            };
+            let empty = json!([null, null, []]);
+            let before = bodies().await.unwrap();
+            assert_eq!(before != empty, has_body, "{path}");
+            reject_attempt_body_writes(&pool, &schema, true).await;
+
+            let result = match path {
+                "settlement" => store.settle_storage_limit(&claim, &op.id, 7).await,
+                "terminal" => store.terminate(&claim, Terminal::StorageByteLimit, 7).await,
+                "release" => store
+                    .abort_unsent_at_limit(&claim, &op.id, 7, CloseReason::WorkerStopped)
+                    .await
+                    .map(|_| ()),
+                "reproof" => store.proven_unsent(&claim, &op.id, "scope", 7).await,
+                "cancel" => store.cancel_claim(&claim, "stop", 7).await,
+                "readmission" => store.begin(&claim, request, 7).await.map(|readmitted| {
+                    assert_eq!(readmitted.id, op.id);
+                }),
+                "erasure" => {
+                    store
+                        .erase_run(
+                            &run,
+                            &DataStore::memory(StoragePolicy::default()),
+                            claim.lease_until,
+                        )
+                        .await
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(result, Ok(()), "{path}, stored body: {has_body}");
+            let after = bodies().await.unwrap();
+            if matches!(path, "cancel" | "readmission" | "erasure") {
+                assert_eq!(after, empty, "{path}");
+            } else {
+                assert_eq!(after, before, "{path}");
+            }
+
+            match path {
+                "settlement" => {
+                    let account = store.account(&account).await.unwrap();
+                    assert_eq!(account.reserved, Amount::default());
+                    assert_eq!(account.used, Amount::new(3, 3));
+                    assert_eq!(
+                        store.list_operations(&run).await.unwrap()[0].state,
+                        OperationState::StorageByteLimit
+                    );
+                }
+                "terminal" => {
+                    assert_eq!(
+                        store.get(&run).await.unwrap().state,
+                        RunState::Terminal(Terminal::StorageByteLimit)
+                    );
+                    assert_eq!(
+                        store.account(&account).await.unwrap().reserved,
+                        Amount::default()
+                    );
+                }
+                "release" => {
+                    assert!(store.list_operations(&run).await.unwrap()[0].released_by_worker());
+                    assert_eq!(
+                        store.account(&account).await.unwrap().reserved,
+                        Amount::default()
+                    );
+                }
+                "reproof" => {
+                    let attempts = store.list_operations(&run).await.unwrap();
+                    assert_eq!(attempts[0].replay_proof_generation, Some(claim.generation));
+                    assert_eq!(
+                        store.account(&account).await.unwrap().reserved,
+                        Amount::new(5, 5)
+                    );
+                }
+                "cancel" => {
+                    let record = store.get(&run).await.unwrap();
+                    assert_eq!(
+                        record.state,
+                        RunState::Terminal(Terminal::Cancelled("stop".into()))
+                    );
+                    assert!(record.transcript_purged());
+                }
+                "readmission" => {
+                    assert_eq!(
+                        store.list_operations(&run).await.unwrap()[0].state,
+                        OperationState::Intent
+                    );
+                    assert_eq!(
+                        store.account(&account).await.unwrap().reserved,
+                        Amount::new(5, 5)
+                    );
+                }
+                "erasure" => {
+                    assert_eq!(
+                        store.erasure_status(&run).await.unwrap(),
+                        Some(runtrell_postgres::RunErasureState::Done)
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn initialization_moves_existing_purge_markers_out_of_checkpoints() {
     let (pool, schema, store) = open().await;
     let account = store
@@ -1154,11 +1457,15 @@ async fn initialization_moves_existing_purge_markers_out_of_checkpoints() {
 
 #[tokio::test]
 async fn image_response_after_lease_expiry() {
-    let (_, _, store) = open().await;
-    runtrell_testkit::settlement_contracts::image_response_after_lease_expiry(std::sync::Arc::new(
-        store,
-    ))
-    .await;
+    for has_body in [false, true] {
+        let (pool, schema, store) = open().await;
+        reject_attempt_body_writes(&pool, &schema, true).await;
+        runtrell_testkit::settlement_contracts::image_response_after_lease_expiry_with_prior_result(
+            std::sync::Arc::new(store),
+            has_body,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

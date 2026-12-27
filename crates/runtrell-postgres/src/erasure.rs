@@ -240,7 +240,7 @@ impl PgStore {
             .await
             .map_err(|e| storage("PgStore::erase_run", e))?;
             for value in attempts {
-                let mut op = decode_operation(value.clone())?;
+                let mut op = decode_operation(value)?;
                 op.request.input = Value::Null;
                 op.request.target.clear();
                 op.request.version.clear();
@@ -261,12 +261,9 @@ impl PgStore {
                 op.usage_receipt = None;
                 op.lookup_failure = None;
                 op.accepted_external_id = None;
-                self.update_changed(
+                self.update_attempt(
                     &mut tx,
-                    "attempts",
                     "request,result,usage_observations,recovery,control_result,usage_receipt,unsettled_result,lookup_failure,accepted_external_id".split(','),
-                    "t.id=x.id",
-                    &value,
                     encode_operation(&op)?,
                 )
                 .await?;

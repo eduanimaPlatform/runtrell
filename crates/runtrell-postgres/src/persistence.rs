@@ -7,6 +7,8 @@ use execution::WRITE_SETTINGS;
 pub(crate) const SETTLEMENT_DUE: &str =
     "COALESCE((r.settlement_retry->>'next_at')::numeric <= $1::text::numeric, true)";
 
+const ATTEMPT_COLUMNS: &str = "id,run,request,state,result,control_result,usage_receipt,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id";
+
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
     Bare,
@@ -101,15 +103,14 @@ impl PgStore {
                         return Err(Error::Deadline);
                     }
                     if now != op.created_at {
-                        sqlx::query(&format!(
-                            "UPDATE {}.attempts SET created_at=$2::text::numeric WHERE id=$1",
-                            self.schema
-                        ))
-                        .bind(&op.id)
-                        .bind(now.to_string())
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| storage("PgStore::reserve_operation", e))?;
+                        self.update_attempt(
+                            &mut tx,
+                            ["created_at"],
+                            json!({
+                                "id": op.id, "created_at": now,
+                            }),
+                        )
+                        .await?;
                         op.created_at = now;
                     }
                 }
@@ -283,8 +284,27 @@ impl PgStore {
             .map_err(|e| storage("PgStore::rows", e))
     }
     pub(crate) fn attempt_projection(&self, alias: &str) -> String {
+        // Shadowed bodies are only needed by SQL when comparing stored values.
+        let control = format!("{alias}.control_result <> 'null'::jsonb");
+        let fields = ATTEMPT_COLUMNS
+            .split(',')
+            .map(|column| {
+                let value = match column {
+                    "result" => format!("CASE WHEN {control} THEN NULL ELSE {alias}.{column} END"),
+                    "unsettled_result" => format!(
+                        "CASE WHEN {control} AND {alias}.settled THEN NULL ELSE {alias}.{column} END"
+                    ),
+                    "usage_observations" => format!(
+                        "CASE WHEN {control} AND {alias}.settled THEN '[]'::jsonb ELSE {alias}.{column} END"
+                    ),
+                    _ => format!("{alias}.{column}"),
+                };
+                format!("'{column}', {value}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            "to_jsonb({alias}) || jsonb_build_object('budget_accounts',
+            "jsonb_build_object({fields}, 'budget_accounts',
                 ARRAY(SELECT p.account_id FROM {}.attempt_accounts p
                       WHERE p.attempt_id={alias}.id ORDER BY p.account_id COLLATE \"C\"))",
             self.schema,
@@ -876,20 +896,50 @@ impl PgStore {
             .bind(value).execute(conn).await.map_err(|e| storage("PgStore::put", e))?;
         Ok(())
     }
-    /// Update only changed columns of an existing row. Lifecycle transitions
-    /// must not enter the body write path just because they change ownership.
-    pub(crate) async fn update_changed<'a>(
+    /// Compare with the locked row using PostgreSQL's column types. Only the
+    /// names of distinct columns come back, including when a shadowed body is cleared.
+    pub(crate) async fn update_attempt<'a>(
+        &self,
+        conn: &mut PgConnection,
+        columns: impl IntoIterator<Item = &'a str>,
+        new: Value,
+    ) -> Result<()> {
+        let comparisons = columns
+            .into_iter()
+            .map(|column| {
+                format!("CASE WHEN t.{column} IS DISTINCT FROM x.{column} THEN '{column}' END")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let changed: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT array_remove(ARRAY[{comparisons}]::text[], NULL)
+             FROM {schema}.attempts t, jsonb_populate_record(NULL::{schema}.attempts,$1) x
+             WHERE t.id=x.id FOR UPDATE OF t",
+            schema = self.schema,
+        ))
+        .bind(&new)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| storage("PgStore::update_attempt", e))?;
+        self.update_columns(
+            conn,
+            "attempts",
+            changed.iter().map(String::as_str),
+            "t.id=x.id",
+            &new,
+        )
+        .await
+    }
+
+    async fn update_columns<'a>(
         &self,
         conn: &mut PgConnection,
         table: &str,
-        columns: impl IntoIterator<Item = &'a str>,
+        columns: impl Iterator<Item = &'a str>,
         key: &str,
-        old: &Value,
-        new: Value,
+        new: &Value,
     ) -> Result<()> {
         let updates = columns
-            .into_iter()
-            .filter(|column| old.get(*column) != new.get(*column))
             .map(|column| format!("{column}=x.{column}"))
             .collect::<Vec<_>>();
         if !updates.is_empty() {
@@ -902,7 +952,7 @@ impl PgStore {
             .bind(new)
             .execute(conn)
             .await
-            .map_err(|e| storage("PgStore::update_changed", e))?;
+            .map_err(|e| storage("PgStore::update_columns", e))?;
         }
         Ok(())
     }
@@ -990,13 +1040,16 @@ impl PgStore {
                 };
                 let new = value(s, r)?;
                 if let Some(old) = before.runs.get(k) {
-                    self.update_changed(
+                    let prior = value(before, old)?;
+                    let columns = COLUMNS
+                        .split(',')
+                        .filter(|column| prior.get(*column) != new.get(*column));
+                    self.update_columns(
                         conn,
                         "runs",
-                        COLUMNS.split(','),
+                        columns,
                         "t.tenant=x.handle->>'tenant' AND t.id=x.handle->>'id'",
-                        &value(before, old)?,
-                        new,
+                        &new,
                     )
                     .await?;
                 } else {
@@ -1058,27 +1111,26 @@ impl PgStore {
                         .get(&key(&o.run))
                         .is_some_and(RunRecord::transcript_purged));
             if previous != Some(o) || (purging && o.result_metadata_only) {
-                const COLUMNS: &str = "id,run,request,state,result,control_result,usage_receipt,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id";
                 let new = encode_operation(o)?;
-                if let Some(old) = previous {
+                if previous.is_some() {
                     const RESULT_BODIES: [&str; 3] =
                         ["result", "unsettled_result", "usage_observations"];
                     let preserve_bodies = o.result_metadata_only && !purging;
-                    let columns = COLUMNS
+                    let columns = ATTEMPT_COLUMNS
                         .split(',')
                         .filter(|column| !preserve_bodies || !RESULT_BODIES.contains(column));
-                    let mut prior = encode_operation(old)?;
-                    if old.result_metadata_only && !preserve_bodies {
-                        // Discard shadowed bodies when purging or leaving the control result.
-                        let fields = prior.as_object_mut().ok_or(Error::Storage)?;
-                        for column in RESULT_BODIES {
-                            fields.remove(column);
-                        }
-                    }
-                    self.update_changed(conn, "attempts", columns, "t.id=x.id", &prior, new)
-                        .await?;
+                    Box::pin(self.update_attempt(conn, columns, new)).await?;
                 } else {
-                    self.put(conn, "attempts", COLUMNS, "id", new).await?;
+                    sqlx::query(&format!(
+                        "INSERT INTO {schema}.attempts ({ATTEMPT_COLUMNS})
+                         SELECT {ATTEMPT_COLUMNS}
+                         FROM jsonb_populate_record(NULL::{schema}.attempts,$1)",
+                        schema = self.schema,
+                    ))
+                    .bind(new)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| storage("PgStore::insert_attempt", e))?;
                 }
                 let attributed = before.operations.get(k).map(|old| &old.budget_accounts);
                 if attributed != Some(&o.budget_accounts) {
