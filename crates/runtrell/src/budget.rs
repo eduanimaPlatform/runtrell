@@ -103,6 +103,24 @@ impl ResourceExtension {
 }
 
 impl DispatchRequest {
+    /// Absolute request limits that apply before a reservation or a send.
+    #[doc(hidden)]
+    pub fn preparation_limit(&self, replaying: bool) -> Option<(u64, &'static str)> {
+        let extension = self
+            .extension
+            .as_ref()
+            .map(|extension| (extension.previous_expiry_ms, "RESOURCE_LEASE_EXPIRED"));
+        // Only proof-backed sends and proven replays use the recovery limit.
+        let recovery = self
+            .recovery_until
+            .filter(|_| self.recovery_proof.is_some() || replaying)
+            .map(|at| (at, "RECOVERY_PROOF_EXPIRED"));
+        extension
+            .into_iter()
+            .chain(recovery)
+            .min_by_key(|(at, _)| *at)
+    }
+
     /// Build a distinct Tool attempt using the same provider target and account
     /// binding as the source. Supply the incremental bound and a payload that
     /// enforces it on the provider wire. Admission validates the source receipt.

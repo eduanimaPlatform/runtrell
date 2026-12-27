@@ -57,10 +57,18 @@ Schema 10 applies `0007_capacity_wait.sql` to add
 `service_runs.capacity_scopes`. The service remembers the operation's
 required permit scopes when an intent fails for capacity. The claim query
 checks these scopes before ordering eligible work, so workers do not restore
-blocked Runs on each scan. Migration `0010_capacity_deadline.sql` also lets
-a Run wake when a reservation or replay deadline expires while permits are
-still held. Rerun initialization to add this field before connecting workers. Permit allocation remains atomic and fences still
-check the claim generation. Admission and permit releases send PostgreSQL
+blocked Runs on each scan. Migration `0010_capacity_deadline.sql` lets a Run
+wake at its deadline or the earliest applicable operation limit while permits
+are still held. The operation limit also stops admission at that time. It
+includes the preparation deadline, the current expiry of a resource being
+extended, and the recovery window for a request with a proof or a proven
+replay. Lookup-only requests wake on the other applicable limits or permit
+availability. An attempt timeout starts when the reservation is made and
+applies to send-slot acquisition for that attempt.
+
+Rerun initialization to add this field before connecting workers. Permit
+allocation remains atomic and fences still check the claim generation.
+Admission and permit releases send PostgreSQL
 notifications on commit. Workers use a dedicated listener connection and
 recheck the durable queue on a timer. The notification connection needs
 PostgreSQL session affinity for `LISTEN`.

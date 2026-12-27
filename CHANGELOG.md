@@ -7,6 +7,8 @@
   non-billable tool failures before dispatch.
 - Wake PostgreSQL capacity waiters when an applicable attempt deadline expires.
   A lookup-only recovery window does not wake a new reservation.
+  Reservation and send-slot acquisition refuse from the same instant that
+  wakes the waiter, so an expired Run is not reclaimed again and again.
   Rerun initialization to add the capacity deadline column.
 - Use the reservation store's clock to select shared budget accounts and
   recheck their validity after acquiring reservation locks. Retry expired

@@ -1427,20 +1427,142 @@ async fn worker_stops_on_permanent_claim_and_renewal_errors() {
 
 #[tokio::test]
 async fn regression_capacity_wait_ends_at_recovery_deadline() {
-    verify_capacity_wait(Some(12), true).await;
+    verify_capacity_wait(
+        CapacityRecovery::Proof {
+            until: 12,
+            expiry: 50,
+        },
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn capacity_wait_ends_at_coincident_proof_and_recovery_deadlines() {
+    verify_capacity_wait(
+        CapacityRecovery::Proof {
+            until: 12,
+            expiry: 12,
+        },
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn capacity_wait_is_eligible_only_when_matching_permits_are_free() {
-    verify_capacity_wait(None, false).await;
+    verify_capacity_wait(CapacityRecovery::None, None).await;
 }
 
 #[tokio::test]
 async fn capacity_wait_does_not_wake_at_a_lookup_only_deadline() {
-    verify_capacity_wait(Some(12), false).await;
+    verify_capacity_wait(CapacityRecovery::Lookup(12), None).await;
 }
 
-async fn verify_capacity_wait(recovery_until: Option<u64>, has_proof: bool) {
+#[tokio::test]
+async fn capacity_wait_ends_at_replay_deadline_without_a_saved_proof() {
+    verify_capacity_wait(CapacityRecovery::Replay(12), None).await;
+}
+
+#[tokio::test]
+async fn capacity_wait_ends_at_the_existing_resource_expiry() {
+    verify_capacity_wait(CapacityRecovery::None, Some(12)).await;
+    verify_capacity_wait(
+        CapacityRecovery::Proof {
+            until: 16,
+            expiry: 50,
+        },
+        Some(12),
+    )
+    .await;
+    verify_capacity_wait(
+        CapacityRecovery::Proof {
+            until: 12,
+            expiry: 50,
+        },
+        Some(16),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn capacity_wait_refuses_send_slot_acquisition_at_the_preparation_deadline() {
+    let kind = OperationKind::Model;
+    let (store, _, claim, initial) = cancellation_dispatch_fixture(kind).await;
+    store.abort_unsent(&claim, &initial.id, 2).await.unwrap();
+    let mut attempts = Vec::new();
+    for (key, timeout) in [("host-limit", None), ("attempt-timeout", Some(10))] {
+        let mut request = initial.request.clone();
+        request.key = key.into();
+        request.timeout = timeout;
+        request.scope = Some(key.into());
+        request.recovery_until = Some(100);
+        let attempt = store.begin(&claim, request, 2).await.unwrap();
+        store.mark_sent(&claim, &attempt.id, 2).await.unwrap();
+        store
+            .observe_result(
+                &claim,
+                &attempt.id,
+                ExternalResult::ambiguous(
+                    AmbiguityEvidence::DispatchRecorded,
+                    AmbiguityReason::RecoveryUnconfirmed,
+                ),
+                2,
+            )
+            .await
+            .unwrap();
+        store
+            .proven_unsent(&claim, &attempt.id, key, 2)
+            .await
+            .unwrap();
+        attempts.push(attempt.id);
+    }
+    for n in 0..Capacity::default().global[&kind] {
+        store
+            .acquire(SlotRequest {
+                key: format!("blocker-{n}"),
+                tenant: "another-tenant".into(),
+                run: "another-run".into(),
+                kind,
+                provider_quota_group: None,
+            })
+            .await
+            .unwrap();
+    }
+    for (id, limit, code) in [
+        (
+            &attempts[0],
+            Some((12, "host preparation deadline".into())),
+            "host preparation deadline",
+        ),
+        (&attempts[1], None, "dispatch preparation deadline"),
+        (
+            &attempts[1],
+            Some((13, "host preparation deadline".into())),
+            "dispatch preparation deadline",
+        ),
+    ] {
+        assert_eq!(
+            store
+                .mark_pending_send(&claim, id, None, 11, limit.clone())
+                .await,
+            Err(Error::Backpressure)
+        );
+        assert_eq!(
+            store.mark_pending_send(&claim, id, None, 12, limit).await,
+            Err(Error::Invalid(code.into()))
+        );
+    }
+}
+
+enum CapacityRecovery {
+    None,
+    Lookup(u64),
+    Proof { until: u64, expiry: u64 },
+    Replay(u64),
+}
+
+async fn verify_capacity_wait(recovery: CapacityRecovery, previous_expiry: Option<u64>) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
     let pool = runtrell_postgres::pool_options()
         .connect(&url)
@@ -1465,7 +1587,6 @@ async fn verify_capacity_wait(recovery_until: Option<u64>, has_proof: bool) {
         provider_quota_group: Some("unrelated".into()),
         ..blocker.clone()
     };
-    store.acquire(blocker.clone()).await.unwrap();
     store.acquire(unrelated.clone()).await.unwrap();
 
     let mut tx = pool.begin().await.unwrap();
@@ -1499,33 +1620,100 @@ async fn verify_capacity_wait(recovery_until: Option<u64>, has_proof: bool) {
         .unwrap();
     tx.commit().await.unwrap();
     let claim = store.claim_next("worker", 1, 100).await.unwrap().unwrap();
-    let mut dispatch = DispatchRequest::new(
+    let model = DispatchRequest::new(
         "model",
         OperationKind::Model,
         "fake",
         serde_json::json!({}),
         Amount::new(1, 1),
     );
+    let mut dispatch = if let Some(previous_expiry) = previous_expiry {
+        let create = DispatchRequest::new(
+            "create",
+            OperationKind::Tool,
+            "fixture",
+            serde_json::json!({}),
+            Amount::new(1, 1),
+        );
+        let source = store.begin(&claim, create, 1).await.unwrap();
+        store.mark_sent(&claim, &source.id, 1).await.unwrap();
+        store
+            .record(
+                &claim,
+                &source.id,
+                ExternalResult::Applied {
+                    output: serde_json::json!({}),
+                    usage: Usage {
+                        resource_expires_at_ms: Some(previous_expiry),
+                        ..Usage::measured(0, 0, 1)
+                    },
+                    external_id: Some("resource".into()),
+                    physical_evidence: None,
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        DispatchRequest::extend_resource(
+            &source,
+            "resource",
+            previous_expiry,
+            30,
+            serde_json::json!({}),
+            Amount::new(1, 1),
+        )
+    } else {
+        model.clone()
+    };
     dispatch.provider_quota_group = Some("shared".into());
-    dispatch.recovery_until = recovery_until;
-    if has_proof {
-        dispatch.recovery_proof = Some(RecoveryProof {
-            generation: "fixture".into(),
-            bytes: vec![1],
-            expires_at: recovery_until.unwrap(),
-        });
-    }
+    let recovery_deadline = match recovery {
+        CapacityRecovery::None => None,
+        CapacityRecovery::Lookup(until) => {
+            dispatch.recovery_until = Some(until);
+            None
+        }
+        CapacityRecovery::Proof { until, expiry } => {
+            dispatch.recovery_until = Some(until);
+            dispatch.recovery_proof = Some(RecoveryProof {
+                generation: "fixture".into(),
+                bytes: vec![1],
+                expires_at: expiry,
+            });
+            Some(until)
+        }
+        CapacityRecovery::Replay(until) => {
+            dispatch.recovery_until = Some(until);
+            dispatch.scope = Some("replay".into());
+            let attempt = store.begin(&claim, dispatch.clone(), 1).await.unwrap();
+            store.mark_sent(&claim, &attempt.id, 1).await.unwrap();
+            store
+                .proven_unsent(&claim, &attempt.id, "replay", 1)
+                .await
+                .unwrap();
+            store
+                .abort_unsent_at_limit(&claim, &attempt.id, 1, CloseReason::NoSendSlot)
+                .await
+                .unwrap();
+            Some(until)
+        }
+    };
+    store.acquire(blocker.clone()).await.unwrap();
     assert_eq!(
         store.begin(&claim, dispatch.clone(), 1).await.unwrap_err(),
         Error::Backpressure
     );
     store.wait(&claim, "capacity", 1).await.unwrap();
     store.handoff(&claim, "capacity", 10, 1).await.unwrap();
+    let mut parked_dispatch = model;
+    parked_dispatch.provider_quota_group = Some("shared".into());
     for expected in [&expiring, &cancelled] {
         let parked = store.claim_next("worker", 2, 100).await.unwrap().unwrap();
         assert_eq!(&parked.run, expected);
         assert_eq!(
-            store.begin(&parked, dispatch.clone(), 2).await.unwrap_err(),
+            store
+                .begin(&parked, parked_dispatch.clone(), 2)
+                .await
+                .unwrap_err(),
             Error::Backpressure
         );
         store.wait(&parked, "capacity", 2).await.unwrap();
@@ -1555,8 +1743,9 @@ async fn verify_capacity_wait(recovery_until: Option<u64>, has_proof: bool) {
         store.claim_next("worker", 11, 100).await.unwrap().is_none(),
         "an unrelated release and elapsed retry time must not re-drive the run"
     );
-    let wake_at = recovery_until.unwrap_or(11);
-    if !has_proof {
+    let deadline = previous_expiry.into_iter().chain(recovery_deadline).min();
+    let wake_at = deadline.or(dispatch.recovery_until).unwrap_or(11);
+    if deadline.is_none() {
         assert!(
             store
                 .claim_next("worker", wake_at, 100)
@@ -1574,14 +1763,31 @@ async fn verify_capacity_wait(recovery_until: Option<u64>, has_proof: bool) {
     assert_eq!(resumed.run, run);
     assert!(resumed.generation > claim.generation);
     let result = store.begin(&resumed, dispatch, wake_at).await;
-    if has_proof {
-        assert_eq!(
-            result,
-            Err(Error::Invalid("recovery proof bounds/expiry".into()))
-        );
+    if previous_expiry == Some(wake_at) {
+        assert_eq!(result, Err(Error::Deadline));
+    } else if recovery_deadline.is_some() {
+        let code = if matches!(recovery, CapacityRecovery::Proof { expiry, .. } if wake_at == expiry)
+        {
+            "recovery proof bounds/expiry"
+        } else {
+            "RECOVERY_PROOF_EXPIRED"
+        };
+        assert_eq!(result, Err(Error::Invalid(code.into())));
     } else {
         result.unwrap();
+        return;
     }
+    store
+        .handoff(&resumed, "expired", wake_at + 1, wake_at)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .claim_next("worker", wake_at, 100)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 struct CapacityWorkerFixture {

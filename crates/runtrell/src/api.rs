@@ -1926,16 +1926,7 @@ impl Operation {
                 )
             }),
             self.request
-                .extension
-                .as_ref()
-                .map(|extension| (extension.previous_expiry_ms, "RESOURCE_LEASE_EXPIRED")),
-            // A saved proof, or a replay that rests on one, ends with its window.
-            self.request
-                .recovery_until
-                .filter(|_| {
-                    self.request.recovery_proof.is_some() || self.replay_proof_generation.is_some()
-                })
-                .map(|at| (at, "RECOVERY_PROOF_EXPIRED")),
+                .preparation_limit(self.replay_proof_generation.is_some()),
         ]
         .into_iter()
         .flatten()

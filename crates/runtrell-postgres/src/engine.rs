@@ -822,6 +822,17 @@ impl BudgetAuthority for PgStore {
         .await
     }
 }
+// A waiter must stop trying to acquire capacity at the deadline that wakes it.
+fn capacity_deadline(limit: Option<(u64, &str)>, now: u64) -> Result<Option<u64>> {
+    match limit {
+        Some((at, code)) if now >= at => Err(match code {
+            "RESOURCE_LEASE_EXPIRED" | "DEADLINE_BEFORE_SEND" => Error::Deadline,
+            code => Error::Invalid(code.into()),
+        }),
+        _ => Ok(limit.map(|(at, _)| at)),
+    }
+}
+
 impl PgStore {
     async fn mark_send(
         &self,
@@ -836,12 +847,16 @@ impl PgStore {
             .tx(Scope::Attempt(&c.run, id, approval.is_some()), |s| {
                 let run = fence(s, c, now, true)?;
                 let op = s.operations.get(id).ok_or(Error::NotFound)?;
-                let capacity_deadline = op
+                let limit = op
                     .preparation_limit(&run)
-                    .map(|(at, _)| at)
                     .into_iter()
-                    .chain(admission.limit.as_ref().map(|(at, _)| *at))
-                    .min();
+                    .chain(
+                        admission
+                            .limit
+                            .as_ref()
+                            .map(|(at, code)| (*at, code.as_str())),
+                    )
+                    .min_by_key(|(at, _)| *at);
                 op.validate_approval_send(c, approval, now)?;
                 if op.run != c.run {
                     return Err(Error::PermissionDenied);
@@ -851,7 +866,6 @@ impl PgStore {
                         s.accounts[account].admission(false)?;
                     }
                 }
-                let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
                 if op.retired {
                     return Err(Error::Closed);
                 }
@@ -875,14 +889,8 @@ impl PgStore {
                         return Err(Error::UsageUnknown);
                     }
                 }
-                if admission.limit.is_none() {
-                    admission.limit = op.body_admission.take().and_then(|old| old.limit);
-                }
-                op.body_admission = Some(admission);
-                op.state = OperationState::Sent;
-                op.send_generation = Some(c.generation);
-                op.send_count = op.send_count.checked_add(1).ok_or(Error::Conflict)?;
                 if op.request.kind.uses_send_slot() && !s.slots.contains_key(id) {
+                    let deadline = capacity_deadline(limit, now)?;
                     let slot = SlotRequest {
                         key: id.to_owned(),
                         tenant: c.run.tenant.clone(),
@@ -890,9 +898,17 @@ impl PgStore {
                         kind: op.request.kind,
                         provider_quota_group: op.request.provider_quota_group.clone(),
                     };
-                    capacity_wait = Some((slot.clone(), capacity_deadline));
+                    capacity_wait = Some((slot.clone(), deadline));
                     acquire(s, slot)?;
                 }
+                let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
+                if admission.limit.is_none() {
+                    admission.limit = op.body_admission.take().and_then(|old| old.limit);
+                }
+                op.body_admission = Some(admission);
+                op.state = OperationState::Sent;
+                op.send_generation = Some(c.generation);
+                op.send_count = op.send_count.checked_add(1).ok_or(Error::Conflict)?;
                 Ok(())
             })
             .await;
@@ -1353,10 +1369,11 @@ impl OperationStore for PgStore {
 
         let request_kind = request.kind;
         let provider_quota_group = request.provider_quota_group.clone();
-        let preparation_limit = options.body_admission(c).limit;
-        let mut replaying = false;
+        let preparation = options.body_admission(c).limit;
+        let preparation_limit = preparation.as_ref().map(|(at, code)| (*at, code.as_str()));
         let mut reclaimed = false;
-        let result = loop {
+        let (result, limit) = loop {
+            let mut limit = None;
             let mut request = request.clone();
             let selected_request = request.clone();
             let stage = |s: &mut Ledger| {
@@ -1392,7 +1409,7 @@ impl OperationStore for PgStore {
                     }
                     None => None,
                 };
-                replaying = released
+                let replaying = released
                     .as_ref()
                     .is_some_and(|op| op.replay_proof_generation.is_some());
                 if let Some(proof) = &request.recovery_proof {
@@ -1409,6 +1426,12 @@ impl OperationStore for PgStore {
                     .as_ref()
                     .and_then(|extension| s.operations.get(&extension.source_operation));
                 request.validate_extension_source(&c.run, source, now)?;
+                limit = request
+                    .preparation_limit(replaying)
+                    .into_iter()
+                    .chain(preparation_limit)
+                    .min_by_key(|(at, _)| *at);
+                capacity_deadline(limit, now)?;
                 if request.attempt == 0 {
                     return Err(Error::Invalid("attempt starts at one".into()));
                 }
@@ -1517,7 +1540,7 @@ impl OperationStore for PgStore {
                     Err(Error::Backpressure | Error::ReservationDenied | Error::BudgetAtLimit)
                 )
             {
-                break result;
+                break (result, limit);
             }
             // Admission rolled back. Reclaim expired attempts before making the refusal final.
             // A candidate that cannot be settled leaves the refusal as the answer.
@@ -1528,26 +1551,12 @@ impl OperationStore for PgStore {
         };
         if result == Err(Error::Backpressure) {
             let now = options.now();
-            if replaying && request.recovery_until.is_some_and(|until| now >= until) {
-                return Err(Error::Invalid("RECOVERY_PROOF_EXPIRED".into()));
-            }
-            let preparation_deadline = match preparation_limit {
-                Some((at, code)) if now >= at => return Err(Error::Invalid(code)),
-                Some((at, _)) => Some(at),
-                None => None,
-            };
-            let recovery_deadline = request
-                .recovery_until
-                .filter(|_| request.recovery_proof.is_some() || replaying);
-            let capacity_deadline = preparation_deadline
-                .into_iter()
-                .chain(recovery_deadline)
-                .min();
+            let deadline = capacity_deadline(limit, now)?;
             self.remember_capacity_wait(
                 c,
                 request_kind,
                 provider_quota_group.as_deref(),
-                capacity_deadline,
+                deadline,
                 now,
             )
             .await?;

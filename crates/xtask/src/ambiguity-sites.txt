@@ -53,3 +53,5 @@ crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for ResponseDecod
 crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for ResponseByteLimit 1
 crates/runtrell-testkit/src/model_outcome_contracts.rs unknown_for ResponseIdentityUnverified 1
 crates/runtrell-testkit/src/model_outcome_contracts.rs superseded_chain ResponseLost 1
+# A capacity fixture makes proven-unsent attempts from an unconfirmed send.
+crates/runtrell-postgres/tests/service_queue.rs capacity_wait_refuses_send_slot_acquisition_at_the_preparation_deadline RecoveryUnconfirmed 1
