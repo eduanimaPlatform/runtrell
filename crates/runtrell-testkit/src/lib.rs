@@ -6,6 +6,7 @@ pub mod outcome_contracts;
 pub mod owner_contracts;
 pub mod phase_contracts;
 pub mod tool_failure_contracts;
+pub mod transcript_contracts;
 use runtrell::*;
 
 /// Record a send and release its body in one step at a fixed test time.

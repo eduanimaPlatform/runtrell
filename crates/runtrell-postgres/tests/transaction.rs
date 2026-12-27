@@ -3,6 +3,7 @@ use runtrell::test_outcomes::{OutcomeException, expect_operations};
 use runtrell::*;
 use runtrell_postgres::PgStore;
 use runtrell_testkit::SendBody;
+use serde_json::json;
 
 async fn open() -> (sqlx::PgPool, String, PgStore) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
@@ -623,10 +624,8 @@ async fn transcript_purge_commits_with_completion_after_the_reservation_settles(
     let terminal = reopened.get(&run).await.unwrap();
     assert_eq!(terminal.state, RunState::Terminal(Terminal::Succeeded));
     assert!(terminal.transcript_purged());
-    let checkpoint = terminal.checkpoint.unwrap();
-    assert!(checkpoint.messages.is_empty());
-    assert_eq!(checkpoint.cursor, 7);
-    assert_eq!(checkpoint.payload["transcript_purge"]["at"], 13);
+    assert!(terminal.checkpoint.is_none());
+    assert_eq!(terminal.transcript_purge.unwrap().at, Some(13));
     let raw: Value = sqlx::query_scalar(&format!(
         "SELECT to_jsonb(r) FROM {schema}.runs r WHERE id=$1"
     ))
@@ -660,4 +659,885 @@ async fn transcript_purge_commits_with_completion_after_the_reservation_settles(
             .contains("private")
     );
     assert_eq!(reopened.account(&account).await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn unsuccessful_terminal_transcript_contract() {
+    let (_, _, store) = open().await;
+    runtrell_testkit::transcript_contracts::unsuccessful_transcript_purge(
+        &store,
+        TranscriptPolicy::PurgeOnTerminal,
+    )
+    .await;
+    runtrell_testkit::transcript_contracts::pending_work_retains_transcript(
+        &store,
+        TranscriptPolicy::PurgeOnTerminal,
+    )
+    .await;
+    let store = std::sync::Arc::new(store);
+    runtrell_testkit::transcript_contracts::body_storage_limits_end_run(store.clone()).await;
+    runtrell_testkit::settlement_contracts::image_storage_limit(store).await;
+}
+
+#[tokio::test]
+async fn failure_only_transcript_contract() {
+    use runtrell::data::{DataStore, StoragePolicy};
+
+    let (pool, schema, store) = open().await;
+    let child =
+        runtrell_testkit::transcript_contracts::failure_only_transcript_policy(&store).await;
+    store
+        .erase_run(&child, &DataStore::memory(StoragePolicy::default()), 101)
+        .await
+        .unwrap();
+    assert!(matches!(store.get(&child).await, Err(Error::Closed)));
+    let output_removed: bool = sqlx::query_scalar(&format!(
+        "SELECT output IS NULL FROM {schema}.runs WHERE tenant=$1 AND id=$2"
+    ))
+    .bind(&child.tenant)
+    .bind(&child.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(output_removed);
+}
+
+#[tokio::test]
+async fn storage_byte_limit_rolls_back_the_body_and_ends_the_run() {
+    for path in [
+        "admission",
+        "checkpoint",
+        "result",
+        "output",
+        "unsent",
+        "proven-unsent",
+    ] {
+        let (pool, schema, store) = open().await;
+        sqlx::raw_sql(&format!(
+            "CREATE FUNCTION {schema}.reject_body() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'body full' USING ERRCODE='53400'; END $$;
+             CREATE FUNCTION {schema}.reject_body_columns_at_close() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'terminal write targeted body columns'; END $$;
+             CREATE TRIGGER reject_body_columns_at_close
+             BEFORE UPDATE OF checkpoint,spec,request_spec,phase,output,receipt ON {schema}.runs
+             FOR EACH ROW WHEN (
+                 NEW.state->>'Terminal' = 'StorageByteLimit' AND OLD.state IS DISTINCT FROM NEW.state
+             ) EXECUTE FUNCTION {schema}.reject_body_columns_at_close();"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sql = match path {
+            "checkpoint" => format!(
+                "CREATE TRIGGER reject_body BEFORE UPDATE OF checkpoint ON {schema}.runs FOR EACH ROW
+                 WHEN (OLD.checkpoint IS NOT NULL AND NEW.checkpoint IS DISTINCT FROM OLD.checkpoint)
+                 EXECUTE FUNCTION {schema}.reject_body()"
+            ),
+            "unsent" | "proven-unsent" => format!(
+                "CREATE TRIGGER reject_body BEFORE UPDATE OF checkpoint ON {schema}.runs FOR EACH ROW
+                 WHEN (NEW.checkpoint IS NOT NULL) EXECUTE FUNCTION {schema}.reject_body()"
+            ),
+            "output" => format!(
+                "CREATE TRIGGER reject_body BEFORE UPDATE OF output ON {schema}.runs FOR EACH ROW
+                 WHEN (NEW.output IS NOT NULL) EXECUTE FUNCTION {schema}.reject_body()"
+            ),
+            "admission" => format!(
+                "CREATE TRIGGER reject_body BEFORE INSERT ON {schema}.attempts FOR EACH ROW
+                 EXECUTE FUNCTION {schema}.reject_body()"
+            ),
+            _ => format!(
+                "CREATE TRIGGER reject_body BEFORE UPDATE OF result ON {schema}.attempts FOR EACH ROW
+                 WHEN (NEW.result IS NOT NULL) EXECUTE FUNCTION {schema}.reject_body()"
+            ),
+        };
+        sqlx::raw_sql(&sql).execute(&pool).await.unwrap();
+        let account = store
+            .create_account("t", Amount::new(1000, 1000), None)
+            .await
+            .unwrap();
+        let mut spec = RunSpec::new("t", "quota", account.clone(), "run body");
+        if path != "output" {
+            spec.transcript = TranscriptPolicy::PurgeOnTerminal;
+        }
+        let run = store.start(spec).await.unwrap();
+        let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+        let clock = runtrell_testkit::TestClock::default();
+        let unsent = matches!(path, "unsent" | "proven-unsent");
+        if unsent {
+            let mut request = DispatchRequest::new(
+                "unsent",
+                OperationKind::Tool,
+                "tool",
+                json!("saved attempt input"),
+                Amount::new(10, 0),
+            );
+            request.scope = Some("scope".into());
+            request.recovery_until = Some(90);
+            let op = store.begin(&claim, request, 0).await.unwrap();
+            if path == "proven-unsent" {
+                store.mark_sent(&claim, &op.id, 0).await.unwrap();
+                store
+                    .record(
+                        &claim,
+                        &op.id,
+                        ExternalResult::operation_unknown(
+                            op.id.clone(),
+                            op.request.attempt,
+                            OperationBoundary::DispatchInterrupted,
+                        ),
+                        0,
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .proven_unsent(&claim, &op.id, "scope", 0)
+                    .await
+                    .unwrap();
+                assert!(
+                    store.list_operations(&run).await.unwrap()[0]
+                        .result
+                        .is_some()
+                );
+            }
+            sqlx::raw_sql(&format!(
+                "CREATE TRIGGER reject_attempt_result
+                 BEFORE UPDATE OF result,unsettled_result,usage_observations ON {schema}.attempts
+                 FOR EACH ROW EXECUTE FUNCTION {schema}.reject_body()"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let model =
+            runtrell_testkit::FakeModel::scripted(vec![runtrell_testkit::FakeModel::decision(
+                json!({"decision":"keep"}),
+            )]);
+        let runtime = Runtime {
+            store: std::sync::Arc::new(store.clone()),
+            model: model.clone(),
+            tools: Vec::<runtrell_testkit::BusinessTool>::new(),
+            policy: runtrell_testkit::FakePolicy::default(),
+            clock,
+            validator: std::sync::Arc::new(runtrell_testkit::DecisionValidator::default()),
+            finalizer: std::sync::Arc::new(runtrell_testkit::DecisionFinalizer),
+        };
+        let record = runtime.drive(&claim).await.unwrap();
+        assert_eq!(record.state, RunState::Terminal(Terminal::StorageByteLimit));
+        assert!(!record.transcript_purged());
+        assert_eq!(record.checkpoint.is_some(), !unsent);
+        let attempts = store.list_operations(&run).await.unwrap();
+        assert!(attempts.len() <= 1);
+        if path == "admission" {
+            assert!(attempts.is_empty());
+            assert!(model.requests.lock().unwrap().is_empty());
+        }
+        if path == "result" {
+            assert_eq!(model.requests.lock().unwrap().len(), 1);
+            assert_eq!(attempts.len(), 1);
+            assert!(attempts[0].result.is_none());
+            assert!(!attempts[0].settled);
+        }
+        if path == "output" {
+            assert!(record.output.is_none());
+            assert_eq!(record.settlement, Progress::Confirmed);
+            assert!(attempts.iter().all(|op| op.settled));
+        }
+        if unsent {
+            assert!(model.requests.lock().unwrap().is_empty());
+            assert_eq!(attempts.len(), 1);
+            assert!(attempts[0].settled);
+            assert!(attempts[0].result_metadata_only);
+            assert_eq!(
+                store.account(&account).await.unwrap().reserved,
+                Amount::default()
+            );
+        }
+        assert_eq!(store.check(&claim, 1, true).await, Err(Error::Closed));
+        if path == "proven-unsent" {
+            use runtrell::data::{DataStore, StoragePolicy};
+            let query = format!(
+                "SELECT result IS NOT NULL FROM {schema}.attempts WHERE tenant=$1 AND run_id=$2"
+            );
+            let has_body = || {
+                sqlx::query_scalar::<_, bool>(&query)
+                    .bind(&run.tenant)
+                    .bind(&run.id)
+                    .fetch_one(&pool)
+            };
+            assert!(has_body().await.unwrap());
+            sqlx::query(&format!(
+                "DROP TRIGGER reject_attempt_result ON {schema}.attempts"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            store
+                .erase_run(
+                    &run,
+                    &DataStore::memory(StoragePolicy::default()),
+                    claim.lease_until,
+                )
+                .await
+                .unwrap();
+            assert!(!has_body().await.unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn storage_sqlstates_distinguish_byte_limits_and_transient_locks() {
+    let (pool, _, _) = open().await;
+    for (code, expected) in [
+        ("53400", Error::StorageByteLimit),
+        ("55P03", Error::TransientStorage),
+    ] {
+        let error = sqlx::query(&format!(
+            "DO $$ BEGIN RAISE EXCEPTION 'test error' USING ERRCODE='{code}'; END $$"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            runtrell_postgres::storage_error("test adapter write", error),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn unsuccessful_purge_and_host_writes_share_the_terminal_transaction() {
+    let (pool, schema, store) = open().await;
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let mut spec = RunSpec::new("t", "host-close", account, "private input");
+    spec.transcript = TranscriptPolicy::PurgeOnTerminal;
+    let run = store.start(spec).await.unwrap();
+    let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+    let terminal = Terminal::Failed("host failure".into());
+    for commit in [false, true] {
+        let mut tx = pool.begin().await.unwrap();
+        store
+            .terminate_in(&mut tx, &claim, terminal.clone(), 1)
+            .await
+            .unwrap();
+        let (state, input, original_input): (serde_json::Value, String, String) = sqlx::query_as(&format!(
+            "SELECT state, spec->>'input', request_spec->>'input' FROM {schema}.runs WHERE id=$1"
+        ))
+        .bind(&run.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(state, json!(RunState::Terminal(terminal.clone())));
+        assert!(input.is_empty() && original_input.is_empty());
+        sqlx::query(&format!(
+            "INSERT INTO {schema}.host_records VALUES ('closed',$1)"
+        ))
+        .bind(&run.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        if commit {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        let saved = store.get(&run).await.unwrap();
+        assert_eq!(saved.transcript_purged(), commit);
+        if !commit {
+            assert_eq!(saved.spec.input, "private input");
+            assert_eq!(saved.state, RunState::Running);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unreclaimed_execution_blocks_purge_without_blocking_termination() {
+    use runtrell::execution::{ExecutionLedger, ExecutionRecord, ExecutionRequest};
+
+    let (_, _, store) = open().await;
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let mut spec = RunSpec::new("t", "execution", account, "run body");
+    spec.transcript = TranscriptPolicy::PurgeOnTerminal;
+    let run = store.start(spec).await.unwrap();
+    let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+    let context = ToolContext {
+        claim: claim.clone(),
+        operation: "execution".into(),
+        principal: "host".into(),
+        attempt: 1,
+        deadline: None,
+        permission: "execute".into(),
+        additional_permissions: vec![],
+        account_binding: "host".into(),
+        managed_send: None,
+        recovery_proof: None,
+    };
+    let intent = ExecutionRecord::intent(&context, ExecutionRequest::process("test-only", vec![]));
+    let saved = ExecutionLedger::insert(&store, intent).await.unwrap();
+    store
+        .terminate(&claim, Terminal::DeadlineReached, 1)
+        .await
+        .unwrap();
+    let terminal = RunStore::get(&store, &run).await.unwrap();
+    assert_eq!(
+        terminal.state,
+        RunState::Terminal(Terminal::DeadlineReached)
+    );
+    assert!(!terminal.transcript_purged());
+    assert_eq!(terminal.spec.input, "run body");
+    assert_eq!(
+        ExecutionLedger::get(&store, &run, &context.operation)
+            .await
+            .unwrap(),
+        saved
+    );
+}
+
+#[tokio::test]
+async fn full_body_store_allows_cancellation_handoff_takeover_and_erasure() {
+    use runtrell::data::{DataStore, StoragePolicy};
+
+    let (pool, schema, store) = open().await;
+    for path in ["handoff", "takeover", "cancel"] {
+        let account = store
+            .create_account("t", Amount::new(100, 100), None)
+            .await
+            .unwrap();
+        let mut spec = RunSpec::new("t", path, account.clone(), "body");
+        spec.transcript = TranscriptPolicy::PurgeOnTerminal;
+        let mut tx = pool.begin().await.unwrap();
+        let run = store
+            .start_service_in(&mut tx, spec, "test", 0)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let claim = store.claim_next("first", 0, 10).await.unwrap().unwrap();
+        assert_eq!(claim.run, run);
+        if path != "cancel" {
+            store
+                .begin(
+                    &claim,
+                    DispatchRequest::new(
+                        "unsent",
+                        OperationKind::Tool,
+                        "test",
+                        json!("attempt body"),
+                        Amount::new(5, 5),
+                    ),
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(&format!(
+            "CREATE FUNCTION {schema}.reject_growth() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'body full' USING ERRCODE='53400'; END $$;
+             CREATE TRIGGER reject_checkpoint BEFORE UPDATE OF checkpoint ON {schema}.runs
+             FOR EACH ROW WHEN (NEW.checkpoint IS NOT NULL)
+             EXECUTE FUNCTION {schema}.reject_growth();
+             CREATE TRIGGER reject_result BEFORE UPDATE OF result ON {schema}.attempts
+             FOR EACH ROW EXECUTE FUNCTION {schema}.reject_growth();"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        if path == "cancel" {
+            store.cancel_claim(&claim, "stop", 2).await.unwrap();
+            let record = store.get(&run).await.unwrap();
+            assert_eq!(
+                record.state,
+                RunState::Terminal(Terminal::Cancelled("stop".into()))
+            );
+            assert!(record.transcript_purged() && record.checkpoint.is_none());
+            store.handoff(&claim, "cancelled", 2, 2).await.unwrap();
+        } else {
+            // A sent outstanding attempt makes this terminal Run eligible for
+            // reconciliation after lease expiry.
+            let sent = if path == "takeover" {
+                let sent = store
+                    .begin(
+                        &claim,
+                        DispatchRequest::new(
+                            "sent",
+                            OperationKind::Tool,
+                            "test",
+                            json!("request"),
+                            Amount::new(5, 5),
+                        ),
+                        1,
+                    )
+                    .await
+                    .unwrap();
+                store.mark_sent(&claim, &sent.id, 1).await.unwrap();
+                Some(sent)
+            } else {
+                None
+            };
+            store
+                .terminate(&claim, Terminal::StorageByteLimit, 2)
+                .await
+                .unwrap();
+            if let Some(sent) = sent {
+                let replacement = store.claim_next("second", 10, 20).await.unwrap().unwrap();
+                assert_eq!(replacement.run, run);
+                assert!(replacement.generation > claim.generation);
+                assert_eq!(
+                    store.account(&account).await.unwrap().reserved,
+                    Amount::new(5, 5)
+                );
+                let usage = Usage::measured(1, 2, 3);
+                store
+                    .observe_usage_receipt(&replacement, &sent.id, usage, 11)
+                    .await
+                    .unwrap();
+                store
+                    .settle_storage_limit(&replacement, &sent.id, 11)
+                    .await
+                    .unwrap();
+                store
+                    .cleanup(&replacement, Progress::Confirmed, Progress::Confirmed, 11)
+                    .await
+                    .unwrap();
+                store
+                    .handoff(&replacement, "settled", 11, 11)
+                    .await
+                    .unwrap();
+            } else {
+                store.handoff(&claim, "limited", 2, 2).await.unwrap();
+            }
+            assert_eq!(
+                store.get(&run).await.unwrap().state,
+                RunState::Terminal(Terminal::StorageByteLimit)
+            );
+        }
+        assert_eq!(
+            store.account(&account).await.unwrap().reserved,
+            Amount::default()
+        );
+        store
+            .erase_run(&run, &DataStore::memory(StoragePolicy::default()), 32)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.erasure_status(&run).await.unwrap(),
+            Some(runtrell_postgres::RunErasureState::Done)
+        );
+        assert_eq!(store.service_metrics(32).await.unwrap().run_slots, 0);
+        sqlx::raw_sql(&format!(
+            "DROP TRIGGER reject_checkpoint ON {schema}.runs;
+             DROP TRIGGER reject_result ON {schema}.attempts;
+             DROP FUNCTION {schema}.reject_growth();"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn full_attempt_store_allows_cancellation_and_readmission_after_release() {
+    let mut outcomes = Vec::new();
+    for cancel in [true, false] {
+        let (pool, schema, store) = open().await;
+        let account = store
+            .create_account("t", Amount::new(100, 100), None)
+            .await
+            .unwrap();
+        let mut spec = RunSpec::new("t", "released", account.clone(), "body");
+        spec.transcript = TranscriptPolicy::PurgeOnTerminal;
+        let mut tx = pool.begin().await.unwrap();
+        let run = store
+            .start_service_in(&mut tx, spec, "test", 0)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let claim = store.claim_next("worker", 0, 10).await.unwrap().unwrap();
+        let request = DispatchRequest::new(
+            "unsent",
+            OperationKind::Tool,
+            "test",
+            json!("input"),
+            Amount::new(5, 5),
+        );
+        let attempt = store.begin(&claim, request.clone(), 1).await.unwrap();
+        store
+            .abort_unsent_at_limit(&claim, &attempt.id, 2, CloseReason::WorkerStopped)
+            .await
+            .unwrap();
+        assert!(store.list_operations(&run).await.unwrap()[0].released_by_worker());
+        reject_attempt_body_writes(&pool, &schema, false).await;
+
+        let outcome = if cancel {
+            async {
+                store.cancel_claim(&claim, "stop", 3).await?;
+                let record = store.get(&run).await?;
+                assert_eq!(
+                    record.state,
+                    RunState::Terminal(Terminal::Cancelled("stop".into()))
+                );
+                assert!(record.transcript_purged());
+                assert_eq!(store.account(&account).await?.reserved, Amount::default());
+                Ok(())
+            }
+            .await
+        } else {
+            async {
+                let readmitted = store.begin(&claim, request, 3).await?;
+                assert_eq!(readmitted.id, attempt.id);
+                assert_eq!(readmitted.state, OperationState::Intent);
+                assert!(readmitted.result.is_none() && !readmitted.settled);
+                assert_eq!(store.account(&account).await?.reserved, Amount::new(5, 5));
+                Ok(())
+            }
+            .await
+        };
+        outcomes.push(outcome);
+    }
+    assert_eq!(
+        outcomes,
+        [Ok::<(), Error>(()), Ok(())],
+        "cancellation, readmission"
+    );
+}
+
+async fn reject_attempt_body_writes(pool: &sqlx::PgPool, schema: &str, unchanged_only: bool) {
+    sqlx::query(&format!(
+        "CREATE FUNCTION {schema}.reject_attempt_body() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'attempt body full' USING ERRCODE='53400'; END $$"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    for column in ["result", "unsettled_result", "usage_observations"] {
+        let condition = if unchanged_only {
+            format!("WHEN (NEW.{column} IS NOT DISTINCT FROM OLD.{column})")
+        } else {
+            String::new()
+        };
+        sqlx::query(&format!(
+            "CREATE TRIGGER reject_unchanged_{column}
+             BEFORE UPDATE OF {column} ON {schema}.attempts
+             FOR EACH ROW {condition} EXECUTE FUNCTION {schema}.reject_attempt_body()"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn attempt_transitions_update_only_changed_body_columns() {
+    use runtrell::data::{DataStore, StoragePolicy};
+
+    for path in [
+        "settlement",
+        "terminal",
+        "release",
+        "reproof",
+        "cancel",
+        "readmission",
+        "erasure",
+    ] {
+        for has_body in [false, true] {
+            let (pool, schema, store) = open().await;
+            let account = store
+                .create_account("t", Amount::new(100, 100), None)
+                .await
+                .unwrap();
+            let mut spec = RunSpec::new("t", path, account.clone(), "body");
+            if path == "cancel" {
+                spec.transcript = TranscriptPolicy::PurgeOnTerminal;
+            }
+            let mut tx = pool.begin().await.unwrap();
+            let run = store
+                .start_service_in(&mut tx, spec, "test", 0)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let claim = store.claim_next("worker", 0, 20).await.unwrap().unwrap();
+            let mut request = DispatchRequest::new(
+                "attempt",
+                OperationKind::Tool,
+                "test",
+                json!("input"),
+                Amount::new(5, 5),
+            );
+            request.scope = Some("scope".into());
+            request.recovery_until = Some(90);
+            let op = store.begin(&claim, request.clone(), 1).await.unwrap();
+            if has_body || matches!(path, "settlement" | "reproof") {
+                store.mark_sent(&claim, &op.id, 2).await.unwrap();
+            }
+            if has_body {
+                store
+                    .record(
+                        &claim,
+                        &op.id,
+                        ExternalResult::operation_unknown(
+                            op.id.clone(),
+                            op.request.attempt,
+                            OperationBoundary::DispatchInterrupted,
+                        ),
+                        3,
+                    )
+                    .await
+                    .unwrap();
+                if !matches!(path, "settlement" | "reproof") {
+                    store
+                        .proven_unsent(&claim, &op.id, "scope", 4)
+                        .await
+                        .unwrap();
+                }
+            }
+            match path {
+                "settlement" => {
+                    let usage = Usage::measured(1, 2, 3);
+                    if has_body {
+                        store
+                            .observe_result(
+                                &claim,
+                                &op.id,
+                                ExternalResult::Applied {
+                                    physical_evidence: None,
+                                    output: json!("saved response"),
+                                    usage: usage.clone(),
+                                    external_id: None,
+                                },
+                                4,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    store
+                        .observe_usage_receipt(&claim, &op.id, usage, 5)
+                        .await
+                        .unwrap();
+                }
+                "cancel" | "readmission" | "erasure" => {
+                    store
+                        .abort_unsent_at_limit(&claim, &op.id, 5, CloseReason::WorkerStopped)
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+            if path == "erasure" {
+                store
+                    .terminate(&claim, Terminal::StorageByteLimit, 6)
+                    .await
+                    .unwrap();
+            }
+            let body_query = format!(
+                "SELECT jsonb_build_array(result,unsettled_result,usage_observations)
+                 FROM {schema}.attempts WHERE id=$1"
+            );
+            let bodies = || {
+                sqlx::query_scalar::<_, serde_json::Value>(&body_query)
+                    .bind(&op.id)
+                    .fetch_one(&pool)
+            };
+            let empty = json!([null, null, []]);
+            let before = bodies().await.unwrap();
+            assert_eq!(before != empty, has_body, "{path}");
+            reject_attempt_body_writes(&pool, &schema, true).await;
+
+            let result = match path {
+                "settlement" => store.settle_storage_limit(&claim, &op.id, 7).await,
+                "terminal" => store.terminate(&claim, Terminal::StorageByteLimit, 7).await,
+                "release" => store
+                    .abort_unsent_at_limit(&claim, &op.id, 7, CloseReason::WorkerStopped)
+                    .await
+                    .map(|_| ()),
+                "reproof" => store.proven_unsent(&claim, &op.id, "scope", 7).await,
+                "cancel" => store.cancel_claim(&claim, "stop", 7).await,
+                "readmission" => store.begin(&claim, request, 7).await.map(|readmitted| {
+                    assert_eq!(readmitted.id, op.id);
+                }),
+                "erasure" => {
+                    store
+                        .erase_run(
+                            &run,
+                            &DataStore::memory(StoragePolicy::default()),
+                            claim.lease_until,
+                        )
+                        .await
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(result, Ok(()), "{path}, stored body: {has_body}");
+            let after = bodies().await.unwrap();
+            if matches!(path, "cancel" | "readmission" | "erasure") {
+                assert_eq!(after, empty, "{path}");
+            } else {
+                assert_eq!(after, before, "{path}");
+            }
+
+            match path {
+                "settlement" => {
+                    let account = store.account(&account).await.unwrap();
+                    assert_eq!(account.reserved, Amount::default());
+                    assert_eq!(account.used, Amount::new(3, 3));
+                    assert_eq!(
+                        store.list_operations(&run).await.unwrap()[0].state,
+                        OperationState::StorageByteLimit
+                    );
+                }
+                "terminal" => {
+                    assert_eq!(
+                        store.get(&run).await.unwrap().state,
+                        RunState::Terminal(Terminal::StorageByteLimit)
+                    );
+                    assert_eq!(
+                        store.account(&account).await.unwrap().reserved,
+                        Amount::default()
+                    );
+                }
+                "release" => {
+                    assert!(store.list_operations(&run).await.unwrap()[0].released_by_worker());
+                    assert_eq!(
+                        store.account(&account).await.unwrap().reserved,
+                        Amount::default()
+                    );
+                }
+                "reproof" => {
+                    let attempts = store.list_operations(&run).await.unwrap();
+                    assert_eq!(attempts[0].replay_proof_generation, Some(claim.generation));
+                    assert_eq!(
+                        store.account(&account).await.unwrap().reserved,
+                        Amount::new(5, 5)
+                    );
+                }
+                "cancel" => {
+                    let record = store.get(&run).await.unwrap();
+                    assert_eq!(
+                        record.state,
+                        RunState::Terminal(Terminal::Cancelled("stop".into()))
+                    );
+                    assert!(record.transcript_purged());
+                }
+                "readmission" => {
+                    assert_eq!(
+                        store.list_operations(&run).await.unwrap()[0].state,
+                        OperationState::Intent
+                    );
+                    assert_eq!(
+                        store.account(&account).await.unwrap().reserved,
+                        Amount::new(5, 5)
+                    );
+                }
+                "erasure" => {
+                    assert_eq!(
+                        store.erasure_status(&run).await.unwrap(),
+                        Some(runtrell_postgres::RunErasureState::Done)
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn initialization_moves_existing_purge_markers_out_of_checkpoints() {
+    let (pool, schema, store) = open().await;
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let mut spec = RunSpec::new("t", "migration", account, "old body");
+    spec.transcript = TranscriptPolicy::PurgeOnTerminal;
+    let run = store.start(spec.clone()).await.unwrap();
+    let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+    store.cancel_claim(&claim, "stop", 1).await.unwrap();
+
+    // Put the marker back in the shape written before the additive migration.
+    sqlx::query(&format!(
+        "UPDATE {schema}.runs SET checkpoint=jsonb_build_object(
+          'schema',1,'revision',revision,'cursor',0,'messages','[]'::jsonb,
+          'payload',jsonb_build_object('transcript_purge',transcript_purge)),
+          transcript_purge=NULL WHERE tenant=$1 AND id=$2"
+    ))
+    .bind(&run.tenant)
+    .bind(&run.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(&format!(
+        "ALTER TABLE {schema}.runs DROP COLUMN transcript_purge"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for _ in 0..2 {
+        let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
+            .await
+            .unwrap();
+        let record = store.get(&run).await.unwrap();
+        assert!(record.transcript_purged());
+        assert!(record.checkpoint.is_none());
+        assert_eq!(store.find_request(&spec).await.unwrap(), Some(run.clone()));
+    }
+}
+
+#[tokio::test]
+async fn image_response_after_lease_expiry() {
+    for has_body in [false, true] {
+        let (pool, schema, store) = open().await;
+        reject_attempt_body_writes(&pool, &schema, true).await;
+        runtrell_testkit::settlement_contracts::image_response_after_lease_expiry_with_prior_result(
+            std::sync::Arc::new(store),
+            has_body,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn image_storage_limit_terminal_retry() {
+    let (pool, schema, store) = open().await;
+    sqlx::raw_sql(&format!(
+        "CREATE SEQUENCE {schema}.terminal_writes;
+         CREATE FUNCTION {schema}.fail_first_terminal_write() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN
+             IF nextval('{schema}.terminal_writes') = 1 THEN
+                 RAISE EXCEPTION 'terminal write interrupted' USING ERRCODE='55P03';
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER fail_first_terminal_write BEFORE UPDATE OF state ON {schema}.runs
+         FOR EACH ROW WHEN (NEW.state->>'Terminal' = 'StorageByteLimit')
+         EXECUTE FUNCTION {schema}.fail_first_terminal_write();"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = std::sync::Arc::new(store);
+    runtrell_testkit::settlement_contracts::image_storage_limit_terminal_retry_with(
+        store.clone(),
+        store,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn image_storage_fault_matrix() {
+    let (_, _, store) = open().await;
+    runtrell_testkit::settlement_contracts::image_storage_fault_matrix(std::sync::Arc::new(store))
+        .await;
+}
+
+#[tokio::test]
+async fn storage_limit_preserves_adapter_usage_validation() {
+    let (_, _, store) = open().await;
+    runtrell_testkit::settlement_contracts::storage_limit_preserves_adapter_usage_validation(
+        &store,
+    )
+    .await;
 }

@@ -22,6 +22,35 @@ boundary. Host-supplied transactions retain an operation savepoint. Service
 dispatch retains a savepoint per candidate so a rejected candidate releases
 its locks and provisional writes before dispatch considers the next one.
 
+## Storage byte limits
+
+A PostgreSQL trigger or constraint enforcing a limit on stored bodies must
+raise SQLSTATE `53400` (`configuration_limit_exceeded`). The adapter's
+`storage_error` maps it to `Error::StorageByteLimit` for checkpoint, attempt
+and late observation writes. Host-provided PostgreSQL context, Workspace and
+artifact stores can use the same mapper. Propagate this error unchanged from
+storage and host callbacks. SQLSTATE `55P03` remains a transient lock failure.
+
+The rejected transaction rolls back. For an admitted Run, the driver records
+`Terminal::StorageByteLimit` in a separate fenced transition that only updates
+terminal metadata and leaves the previous checkpoint and attempt bodies intact.
+Unsent attempts release reservations and permits in that transition, including
+attempts proved unsent after a recorded send. Existing Run and attempt rows
+update only changed columns. A control-only attempt result takes precedence over
+the result body and leaves the stored body columns untouched. Explicit transcript
+purge and Run erasure remove superseded bodies.
+
+Apply byte accounting to body growth. Permit reductions and deletion as well
+as queue cleanup, ownership changes, and control metadata even when the limit
+is full. In particular, `runs.transcript_purge`, `attempts.control_result` and
+`attempts.usage_receipt` carry purge and accounting metadata. Keep charging
+retained bodies until they are removed. A rejected admission has no Run to end.
+
+Rerun `Store::initialize` on schema 13 before starting workers with this release.
+It installs the control columns and moves existing transcript purge markers from
+checkpoints into their Run rows. `PgStore::connect` checks the required columns
+and rejects a schema missing any of them.
+
 ## Service capacity waits
 
 Schema 10 applies `0007_capacity_wait.sql` to add

@@ -19,10 +19,10 @@ pub fn storage_error<E: StdError + 'static>(operation: &'static str, error: E) -
     let sqlstate = state.unwrap_or_default();
     let correlation_id = uuid::Uuid::new_v4();
     tracing::error!(target: "runtrell_postgres::storage", operation, sqlstate, class, %correlation_id, "storage failure");
-    if is_transient(sqlx, &sqlstate) {
-        Error::TransientStorage
-    } else {
-        Error::Storage
+    match sqlstate.as_str() {
+        "53400" => Error::StorageByteLimit,
+        _ if is_transient(sqlx, &sqlstate) => Error::TransientStorage,
+        _ => Error::Storage,
     }
 }
 

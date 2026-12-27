@@ -276,6 +276,13 @@ impl PgStore {
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
         }
+        sqlx::raw_sql(
+            &include_str!("../migrations/0009_storage_control.sql")
+                .replace("{{schema}}", &store.schema),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| storage("PgStore::initialize", e))?;
         let config = capacity_value(&store.capacity);
         sqlx::query(&format!("INSERT INTO {}.schema_config(singleton,version,capacity) VALUES(true,{SCHEMA_VERSION},$1) ON CONFLICT DO NOTHING", store.schema))
             .bind(&config).execute(&mut *tx).await.map_err(|e| storage("PgStore::initialize", e))?;
@@ -367,8 +374,8 @@ impl PgStore {
             }
         }
         let has_attempt_columns: bool = sqlx::query_scalar(
-            "SELECT count(*) = 6 FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname IN ('recovery', 'approvals', 'superseded_by_outcome_retry', 'body_admission', 'releases', 'accepted_external_id') AND NOT attisdropped",
+            "SELECT count(*) = 8 FROM pg_attribute WHERE attrelid = to_regclass($1) \
+             AND attname IN ('recovery', 'approvals', 'superseded_by_outcome_retry', 'body_admission', 'releases', 'accepted_external_id', 'control_result', 'usage_receipt') AND NOT attisdropped",
         )
         .bind(format!("{}.attempts", store.schema))
         .fetch_one(&mut *tx)
@@ -378,8 +385,8 @@ impl PgStore {
             return Err(Error::NotFound);
         }
         let has_run_columns: bool = sqlx::query_scalar(
-            "SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname IN ('erasure', 'settlement_retry') AND NOT attisdropped",
+            "SELECT count(*) = 3 FROM pg_attribute WHERE attrelid = to_regclass($1) \
+             AND attname IN ('erasure', 'settlement_retry', 'transcript_purge') AND NOT attisdropped",
         )
         .bind(format!("{}.runs", store.schema))
         .fetch_one(&mut *tx)
@@ -521,6 +528,11 @@ fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
 // JSON text so byte-sensitive recovery proofs survive a database round trip.
 fn encode_operation(op: &Operation) -> Result<Value> {
     let mut value = json!(op);
+    value["control_result"] = if op.result_metadata_only {
+        value["result"].take()
+    } else {
+        Value::Null
+    };
     if matches!(
         op.request.kind,
         OperationKind::Model | OperationKind::Compaction
@@ -536,6 +548,11 @@ fn encode_operation(op: &Operation) -> Result<Value> {
 }
 
 fn decode_operation(mut value: Value) -> Result<Operation> {
+    let control = value["control_result"].take();
+    value["result_metadata_only"] = json!(!control.is_null());
+    if !control.is_null() {
+        value["result"] = control;
+    }
     if let Some(request) = value.get_mut("request").and_then(Value::as_object_mut)
         && let Some(input) = request.remove("model_input_json")
     {

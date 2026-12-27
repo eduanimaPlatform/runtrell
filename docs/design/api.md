@@ -12,7 +12,10 @@ selection window, and model quote inputs for Shrink. A host selection is returne
 as `SharedBudgetSelection` and applies to a new attempt. The store samples the
 clock with admission locks held and saves the timestamp with the attempt.
 `record` commits the operation result and any settlement against the saved
-accounts atomically. Store adapters must preserve these transaction boundaries.
+accounts atomically. When a storage byte limit rejects the response body,
+`settle_storage_limit` records the storage-limit cause and settles from the
+attempt's usage receipt in one fenced transaction. Store adapters must preserve
+these transaction boundaries.
 
 `RunStore::admit_child(claim, operation_key, spec, now)` fences the parent's owner, generation, and lease. It checks the pinned spec and atomically creates the child Run and queue entry, reserves a ChildRun slot, and records the child Run ID on the parent operation. Memory uses one lock and PostgreSQL uses one transaction. A retry with the same parent, operation key, tenant, and pinned spec returns the same child and still needs the current parent claim. Differences in the supplied spec, including account or configuration, return `Conflict`. New admissions also check terminal state, cancellation, absolute deadline, tenant, account, and session. For phased parents, resolution is scoped to the current phase, which must be open even to retrieve a settled child. For unphased parents, identical admissions remain retrievable after cancellation or expiry.
 
@@ -78,6 +81,12 @@ Since 2b, `WorkspaceStore` and `ArtifactStore` take `Access`. Their types and tr
 The host supplies typed, persisted snapshots for `RunSpec.budget`, scheduling, and `AccountPolicy`. `BudgetAuthority.create_account_with_policy` pins the account policy. `create_account` applies the documented defaults. `finalization_allowed` checks admission for free finalization, and `RunStore.finalize` rechecks owner, revision, and unsettled operations. See [budget](budget.md) for usage subsets, overlapping image categories, fixed-price operations, and measured zero versus missing usage. `record` persists incomplete results and usage observations and keeps the reservation even when it returns `UsageUnknown`. Invalid subsets return `Invalid`. Persistence failures return `Storage`.
 
 The separate wire contract uses schema 1, string IDs, integer micro-USD, shared epoch ticks, and `null` for missing usage. Protocol JSON inside store checkpoints is internal. Unknown schemas are rejected, and older Runs drain or terminate with a reason. The public SDK's `ModelRequest` uses its own `Message` and `ModelReply` types. Only assembled replies reach the driver. For images, the driver pins Workspace or Artifact references and hashes, and `ImageModel` authorizes and resolves them before quoting the `PreparedModelRequest` sent by the driver. See [images](images.md) for tools, recovery, and limits.
+
+`RunSpec.transcript` accepts `purge_on_failure` (`TranscriptPolicy::PurgeOnFailure`).
+It preserves successful outputs for later reads and applies the
+[`PurgeOnTerminal` rules](completion.md#purge-on-terminal-transitions) on unsuccessful
+transitions. A custom ControlStore must advertise transcript purge support to
+run with this policy.
 
 Errors include `Conflict` for digest, revision, or CAS mismatches, along with `OwnershipLost`, `Closed`, `Deadline`, `BudgetAtLimit`, `ReservationDenied`, `UsageUnknown`, `PermissionDenied`, `Unsupported`, `Backpressure`, `QueueTimeout`, `NotFound`, `Invalid`, and `Storage`. Persistence failure before I/O prevents external calls. After I/O, recover by reconciling the original operation.
 
@@ -903,7 +912,7 @@ pub trait RunStore: Send + Sync {
     ) -> impl std::future::Future<Output = Result<RunRecord>> + Send {
         async { Err(Error::Unsupported("intermediate finalization".into())) }
     }
-    /// True when successful finalization atomically clears the run's transcript
+    /// True when the store atomically applies the requested transcript policy
     /// and preserves account, attempt and completion metadata.
     fn supports_transcript_purge(&self) -> bool {
         false
@@ -1081,6 +1090,14 @@ pub trait OperationStore: Send + Sync {
         result: ExternalResult,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// Persist usage separately from response bodies under the current claim.
+    fn observe_usage_receipt(
+        &self,
+        claim: &Claim,
+        id: &str,
+        usage: Usage,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Record a failed lookup under the active claim, without changing the receipt.
     fn record_lookup_failure(
         &self,
@@ -1231,6 +1248,15 @@ pub trait OperationStore: Send + Sync {
         &self,
         key: &str,
     ) -> impl std::future::Future<Output = Result<Option<OwnerReceipt>>> + Send;
+    /// Settle a body rejected by the storage limit from its fenced usage receipt.
+    /// Store the terminal cause with the settlement metadata. An already settled
+    /// operation or an attempt without a usage receipt needs no write.
+    fn settle_storage_limit(
+        &self,
+        claim: &Claim,
+        id: &str,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
     /// Atomic result and settlement. Existing operations remain writable after cancellation.
     /// A weaker result may be ignored if stronger evidence has already been saved.
     /// A certified allowance debit commits with a new settlement. A resource

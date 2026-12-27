@@ -891,10 +891,10 @@ impl DataStore {
             }
         }
         let limit = self.class(DataClass::Workspace)?.max_bytes;
-        if input > limit
-            || s.files.values().map(|f| f.body.inline_len()).sum::<usize>() > limit
-            || s.files.len() > self.policy.max_entries
-        {
+        if input > limit || s.files.values().map(|f| f.body.inline_len()).sum::<usize>() > limit {
+            return Err(Error::StorageByteLimit);
+        }
+        if s.files.len() > self.policy.max_entries {
             return Err(invalid("CAPACITY"));
         }
         let mut aliases = BTreeMap::new();
@@ -1074,7 +1074,7 @@ impl DataStore {
                     if state.staged.contains_key(&spec.id) || state.blobs.contains_key(&spec.id) {
                         Error::Conflict
                     } else {
-                        invalid("CAPACITY")
+                        Error::StorageByteLimit
                     },
                 )
             });
@@ -1119,15 +1119,17 @@ impl DataStore {
             }
             let policy = self.class(class)?;
             staged.expires_at = now.saturating_add(policy.retention);
-            if s.staged.len() >= self.policy.max_entries
-                || s.staged
-                    .values()
-                    .filter(|v| v.class == class)
-                    .map(|v| v.body.inline_len())
-                    .sum::<usize>()
-                    .saturating_add(staged.body.inline_len())
-                    > self.class(class)?.max_bytes
+            if s.staged
+                .values()
+                .filter(|v| v.class == class)
+                .map(|v| v.body.inline_len())
+                .sum::<usize>()
+                .saturating_add(staged.body.inline_len())
+                > self.class(class)?.max_bytes
             {
+                return Err(Error::StorageByteLimit);
+            }
+            if s.staged.len() >= self.policy.max_entries {
                 return Err(invalid("STAGING_CAPACITY"));
             }
             s.staged.insert(staged.id.clone(), staged.clone());
@@ -1187,8 +1189,10 @@ impl DataStore {
                 .sum::<usize>()
                 .saturating_add(staged.body.inline_len())
                 > policy.max_bytes
-                || s.blobs.len() >= self.policy.max_entries
             {
+                return Err(Error::StorageByteLimit);
+            }
+            if s.blobs.len() >= self.policy.max_entries {
                 return Err(invalid("CAPACITY"));
             }
             s.artifact_revision = s.artifact_revision.checked_add(1).ok_or(Error::Conflict)?;
@@ -1347,7 +1351,7 @@ impl DataStore {
                 .map(|b| b.reference.bytes)
                 .fold(0u64, u64::saturating_add);
             if final_bytes > self.class(DataClass::Final)?.max_bytes as u64 {
-                return Err(invalid("FINAL_CAPACITY"));
+                return Err(Error::StorageByteLimit);
             }
             for r in &current.artifacts {
                 let blob = s.blobs.get_mut(&r.id).ok_or(Error::NotFound)?;
@@ -1389,7 +1393,7 @@ impl DataStore {
                 if serde_json::to_vec(&next).map_err(|_| Error::Storage)?.len()
                     > this.class(DataClass::Checkpoint)?.max_bytes
                 {
-                    return Err(invalid("CONTEXT_CAPACITY"));
+                    return Err(Error::StorageByteLimit);
                 }
                 s.context = next.clone();
                 Ok(next)
@@ -1431,7 +1435,7 @@ impl DataStore {
                 if serde_json::to_vec(&next).map_err(|_| Error::Storage)?.len()
                     > this.class(DataClass::Checkpoint)?.max_bytes
                 {
-                    return Err(invalid("CONTEXT_CAPACITY"));
+                    return Err(Error::StorageByteLimit);
                 }
                 s.context = next.clone();
                 Ok(next)
@@ -2183,7 +2187,7 @@ impl DataStore {
                 if serde_json::to_vec(&next).map_err(|_| Error::Storage)?.len()
                     > this.class(DataClass::Checkpoint)?.max_bytes
                 {
-                    return Err(invalid("CONTEXT_CAPACITY"));
+                    return Err(Error::StorageByteLimit);
                 }
                 s.context = next.clone();
                 Ok(next)

@@ -213,6 +213,16 @@ impl OperationStore for TestPg {
             .settle_recovered(run, id, recovery, command, now)
             .await
     }
+    async fn observe_usage_receipt(
+        &self,
+        claim: &Claim,
+        id: &str,
+        usage: Usage,
+        now: u64,
+    ) -> Result<()> {
+        self.0.observe_usage_receipt(claim, id, usage, now).await
+    }
+
     async fn observe_result(
         &self,
         claim: &Claim,
@@ -281,6 +291,9 @@ impl OperationStore for TestPg {
     }
     async fn settle_expired(&self, run: &RunHandle, now: u64) -> Result<()> {
         self.0.settle_expired(run, now).await
+    }
+    async fn settle_storage_limit(&self, claim: &Claim, id: &str, now: u64) -> Result<()> {
+        self.0.settle_storage_limit(claim, id, now).await
     }
     async fn record(
         &self,

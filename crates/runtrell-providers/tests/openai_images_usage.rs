@@ -213,6 +213,8 @@ fn img26_owner_recovery_prices_author_without_losing_known_image_cost() {
             runtrell::Amount::new(1000, 5000),
         ),
         state: runtrell::OperationState::Applied,
+        result_metadata_only: false,
+        usage_receipt: None,
         result: Some(runtrell::ExternalResult::Applied {
             physical_evidence: None,
             output: json!({}),
@@ -355,6 +357,8 @@ fn img26_zero_cache_prices_image_and_author_evidence() {
             runtrell::Amount::new(5000, 50000),
         ),
         state: runtrell::OperationState::Applied,
+        result_metadata_only: false,
+        usage_receipt: None,
         result: Some(runtrell::ExternalResult::Applied {
             physical_evidence: None,
             output: json!({}),

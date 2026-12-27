@@ -113,6 +113,7 @@ impl<S: ControlStore> RunStore for Faulty<S> {
         self.inner.cancel_claim(claim, reason, now).await
     }
     async fn terminate(&self, claim: &Claim, terminal: Terminal, now: u64) -> Result<()> {
+        self.pass("terminate")?;
         self.inner.terminate(claim, terminal, now).await
     }
     async fn finalize(&self, claim: &Claim, completion: Completion, now: u64) -> Result<()> {
@@ -178,6 +179,19 @@ impl<S: ControlStore> OperationStore for Faulty<S> {
         self.pass("approval")?;
         self.inner.approval(claim, operation, update, now).await
     }
+    async fn observe_usage_receipt(
+        &self,
+        claim: &Claim,
+        id: &str,
+        usage: Usage,
+        now: u64,
+    ) -> Result<()> {
+        self.pass("observe_usage_receipt")?;
+        self.inner
+            .observe_usage_receipt(claim, id, usage, now)
+            .await
+    }
+
     async fn observe_result(
         &self,
         claim: &Claim,
@@ -290,6 +304,10 @@ impl<S: ControlStore> OperationStore for Faulty<S> {
     async fn owner_receipt(&self, key: &str) -> Result<Option<OwnerReceipt>> {
         self.inner.owner_receipt(key).await
     }
+    async fn settle_storage_limit(&self, claim: &Claim, id: &str, now: u64) -> Result<()> {
+        self.pass("settle_storage_limit")?;
+        self.inner.settle_storage_limit(claim, id, now).await
+    }
     async fn record(
         &self,
         claim: &Claim,
@@ -297,6 +315,7 @@ impl<S: ControlStore> OperationStore for Faulty<S> {
         result: ExternalResult,
         now: u64,
     ) -> Result<()> {
+        self.pass("record")?;
         self.inner.record(claim, id, result, now).await
     }
 }

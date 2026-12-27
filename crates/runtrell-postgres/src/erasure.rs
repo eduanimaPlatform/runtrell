@@ -9,22 +9,29 @@ pub enum RunErasureState {
 }
 
 impl PgStore {
-    /// Runs under the same locked transaction as the completion marker.
-    pub(crate) async fn purge_transcript_copies(
+    pub(crate) async fn has_unreclaimed_executions(
         &self,
         conn: &mut PgConnection,
         run: &RunHandle,
-    ) -> Result<()> {
-        let active: bool = sqlx::query_scalar(&format!(
+    ) -> Result<bool> {
+        sqlx::query_scalar(&format!(
             "SELECT EXISTS(SELECT 1 FROM {}.executions WHERE tenant=$1 AND run_id=$2 AND NOT reclaimed)",
             self.schema,
         ))
         .bind(&run.tenant)
         .bind(&run.id)
-        .fetch_one(&mut *conn)
+        .fetch_one(conn)
         .await
-        .map_err(|e| storage("transcript purge", e))?;
-        if active {
+        .map_err(|e| storage("transcript purge", e))
+    }
+
+    /// Runs under the same locked transaction as the purge marker.
+    pub(crate) async fn purge_transcript_copies(
+        &self,
+        conn: &mut PgConnection,
+        run: &RunHandle,
+    ) -> Result<()> {
+        if self.has_unreclaimed_executions(conn, run).await? {
             return Err(Error::Pending("execution not reclaimed".into()));
         }
         sqlx::query(&format!(
@@ -218,7 +225,7 @@ impl PgStore {
             let h = &record.handle;
             let spec = scrub_spec(&record.spec);
             let state = RunState::Terminal(Terminal::Cancelled("erased".into()));
-            sqlx::query(&format!("UPDATE {}.runs SET erasure='pending',spec=$3,request_spec=$3,owner=NULL,state=$4,checkpoint=NULL,phase=NULL,cancel=NULL,delivery=$5,output=NULL,receipt=NULL,completion=NULL WHERE tenant=$1 AND id=$2",self.schema))
+            sqlx::query(&format!("UPDATE {}.runs SET erasure='pending',spec=$3,request_spec=$3,owner=NULL,state=$4,checkpoint=NULL,transcript_purge=NULL,phase=NULL,cancel=NULL,delivery=$5,output=NULL,receipt=NULL,completion=NULL WHERE tenant=$1 AND id=$2",self.schema))
                 .bind(&h.tenant).bind(&h.id).bind(json!(spec)).bind(json!(state)).bind(json!(Delivery::None))
                 .execute(&mut *tx).await.map_err(|e| storage("PgStore::erase_run", e))?;
             self.redact_owner_payloads(&mut tx, h).await?;
@@ -251,18 +258,15 @@ impl PgStore {
                     recovery.settled.clear_transcript();
                 }
                 op.unsettled_result = None;
-                sqlx::query(&format!(
-                    "UPDATE {}.attempts SET request=$2,result=$3,usage_observations=$4,recovery=$5,unsettled_result=NULL,lookup_failure=NULL,accepted_external_id=NULL WHERE id=$1",
-                    self.schema
-                ))
-                .bind(&op.id)
-                .bind(json!(op.request))
-                .bind(json!(op.result))
-                .bind(json!(op.usage_observations))
-                .bind(json!(op.recovery))
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| storage("PgStore::erase_run", e))?;
+                op.usage_receipt = None;
+                op.lookup_failure = None;
+                op.accepted_external_id = None;
+                self.update_attempt(
+                    &mut tx,
+                    "request,result,usage_observations,recovery,control_result,usage_receipt,unsettled_result,lookup_failure,accepted_external_id".split(','),
+                    encode_operation(&op)?,
+                )
+                .await?;
             }
             sqlx::query(&format!("DELETE FROM {}.late_results WHERE operation IN (SELECT id FROM {}.attempts WHERE tenant=$1 AND run_id=$2)",self.schema,self.schema))
                 .bind(&h.tenant).bind(&h.id).execute(&mut *tx).await.map_err(|e| storage("PgStore::erase_run", e))?;

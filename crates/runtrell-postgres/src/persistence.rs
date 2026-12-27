@@ -7,6 +7,8 @@ use execution::WRITE_SETTINGS;
 pub(crate) const SETTLEMENT_DUE: &str =
     "COALESCE((r.settlement_retry->>'next_at')::numeric <= $1::text::numeric, true)";
 
+const ATTEMPT_COLUMNS: &str = "id,run,request,state,result,control_result,usage_receipt,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id";
+
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
     Bare,
@@ -101,15 +103,14 @@ impl PgStore {
                         return Err(Error::Deadline);
                     }
                     if now != op.created_at {
-                        sqlx::query(&format!(
-                            "UPDATE {}.attempts SET created_at=$2::text::numeric WHERE id=$1",
-                            self.schema
-                        ))
-                        .bind(&op.id)
-                        .bind(now.to_string())
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| storage("PgStore::reserve_operation", e))?;
+                        self.update_attempt(
+                            &mut tx,
+                            ["created_at"],
+                            json!({
+                                "id": op.id, "created_at": now,
+                            }),
+                        )
+                        .await?;
                         op.created_at = now;
                     }
                 }
@@ -218,12 +219,13 @@ impl PgStore {
         f: impl FnOnce(&mut Ledger) -> Result<(R, Option<models::AllowanceCharge>)>,
     ) -> Result<R> {
         let mut state = Box::pin(self.load(conn, scope, true)).await?;
-        let before = state.clone();
+        let mut before = state.clone();
         let (value, allowance) = f(&mut state)?;
         if let Some(charge) = allowance {
             let included = self.consume_allowance_in(conn, &charge.debit, true).await?;
             charge.check_included(included)?;
         }
+        Box::pin(self.prepare_unsuccessful_purge(conn, &mut before, &mut state)).await?;
         Box::pin(self.save(conn, &before, &state)).await?;
         match scope {
             Scope::Begin(run, _) => self.clear_capacity_wait(conn, run).await?,
@@ -282,8 +284,27 @@ impl PgStore {
             .map_err(|e| storage("PgStore::rows", e))
     }
     pub(crate) fn attempt_projection(&self, alias: &str) -> String {
+        // Shadowed bodies are only needed by SQL when comparing stored values.
+        let control = format!("{alias}.control_result <> 'null'::jsonb");
+        let fields = ATTEMPT_COLUMNS
+            .split(',')
+            .map(|column| {
+                let value = match column {
+                    "result" => format!("CASE WHEN {control} THEN NULL ELSE {alias}.{column} END"),
+                    "unsettled_result" => format!(
+                        "CASE WHEN {control} AND {alias}.settled THEN NULL ELSE {alias}.{column} END"
+                    ),
+                    "usage_observations" => format!(
+                        "CASE WHEN {control} AND {alias}.settled THEN '[]'::jsonb ELSE {alias}.{column} END"
+                    ),
+                    _ => format!("{alias}.{column}"),
+                };
+                format!("'{column}', {value}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            "to_jsonb({alias}) || jsonb_build_object('budget_accounts',
+            "jsonb_build_object({fields}, 'budget_accounts',
                 ARRAY(SELECT p.account_id FROM {}.attempt_accounts p
                       WHERE p.attempt_id={alias}.id ORDER BY p.account_id COLLATE \"C\"))",
             self.schema,
@@ -875,22 +896,167 @@ impl PgStore {
             .bind(value).execute(conn).await.map_err(|e| storage("PgStore::put", e))?;
         Ok(())
     }
+    /// Compare the stored text with the locked row: jsonb equality treats 1 and 1.0
+    /// as the same value. Only the names of distinct columns come back, including
+    /// when a shadowed body is cleared.
+    pub(crate) async fn update_attempt<'a>(
+        &self,
+        conn: &mut PgConnection,
+        columns: impl IntoIterator<Item = &'a str>,
+        new: Value,
+    ) -> Result<()> {
+        let comparisons = columns
+            .into_iter()
+            .map(|column| {
+                format!("CASE WHEN t.{column}::text IS DISTINCT FROM x.{column}::text THEN '{column}' END")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let changed: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT array_remove(ARRAY[{comparisons}]::text[], NULL)
+             FROM {schema}.attempts t, jsonb_populate_record(NULL::{schema}.attempts,$1) x
+             WHERE t.id=x.id FOR UPDATE OF t",
+            schema = self.schema,
+        ))
+        .bind(&new)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| storage("PgStore::update_attempt", e))?;
+        self.update_columns(
+            conn,
+            "attempts",
+            changed.iter().map(String::as_str),
+            "t.id=x.id",
+            &new,
+        )
+        .await
+    }
+
+    async fn update_columns<'a>(
+        &self,
+        conn: &mut PgConnection,
+        table: &str,
+        columns: impl Iterator<Item = &'a str>,
+        key: &str,
+        new: &Value,
+    ) -> Result<()> {
+        let updates = columns
+            .map(|column| format!("{column}=x.{column}"))
+            .collect::<Vec<_>>();
+        if !updates.is_empty() {
+            sqlx::query(&format!(
+                "UPDATE {schema}.{table} t SET {updates}
+                 FROM jsonb_populate_record(NULL::{schema}.{table},$1) x WHERE {key}",
+                schema = self.schema,
+                updates = updates.join(","),
+            ))
+            .bind(new)
+            .execute(conn)
+            .await
+            .map_err(|e| storage("PgStore::update_columns", e))?;
+        }
+        Ok(())
+    }
+
+    async fn prepare_unsuccessful_purge(
+        &self,
+        conn: &mut PgConnection,
+        before: &mut Ledger,
+        state: &mut Ledger,
+    ) -> Result<()> {
+        for (key, run) in &mut state.runs {
+            if !run.unsuccessful_purge_candidate()
+                || before
+                    .runs
+                    .get(key)
+                    .is_some_and(|old| matches!(old.state, RunState::Terminal(_)))
+                || self.phase_children_pending(conn, &run.handle).await?
+                || self.has_unreclaimed_executions(conn, &run.handle).await?
+            {
+                continue;
+            }
+            // Close and cancellation scopes load outstanding attempts only.
+            // The Run lock serializes new observations until the purge commits.
+            for value in self
+                .rows(
+                    conn,
+                    "attempts",
+                    "tenant=$1 AND run_id=$2",
+                    &[&run.handle.tenant, &run.handle.id],
+                    false,
+                )
+                .await?
+            {
+                let attempt = decode_operation(value)?;
+                before
+                    .operations
+                    .entry(attempt.id.clone())
+                    .or_insert_with(|| attempt.clone());
+                state
+                    .operations
+                    .entry(attempt.id.clone())
+                    .or_insert(attempt);
+            }
+            if state
+                .operations
+                .values()
+                .any(|op| op.run == run.handle && !op.transcript_purge_ready())
+            {
+                continue;
+            }
+            for attempt in state
+                .operations
+                .values_mut()
+                .filter(|op| op.run == run.handle)
+            {
+                attempt.clear_transcript();
+            }
+            let request = state.requests.get_mut(key).ok_or(Error::Storage)?;
+            let fingerprint = run
+                .phase_request_digest()
+                .map_or_else(|| digest(&json!(request)), str::to_owned);
+            request.clear_transcript();
+            run.purge_transcript(fingerprint, None);
+        }
+        Ok(())
+    }
+
     async fn save(&self, conn: &mut PgConnection, before: &Ledger, s: &Ledger) -> Result<()> {
         if !s.owner_receipts.is_empty() {
             Box::pin(self.save_owner(conn, before, s)).await?;
         }
         for (k, r) in &s.runs {
             if before.runs.get(k) != Some(r) {
-                let mut value = json!(r);
-                value["request_spec"] = json!(s.requests.get(k).ok_or(Error::Storage)?);
-                value["service_root"] = json!(s.service_roots.contains(k));
-                self.put(conn,"runs","handle,spec,request_spec,service_root,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,settlement_retry,delivery,output,receipt,completion,phase","tenant,id",value).await?;
-                if matches!(r.state, RunState::Terminal(_))
+                let newly_terminal = matches!(r.state, RunState::Terminal(_))
                     && !before
                         .runs
                         .get(k)
-                        .is_some_and(|run| matches!(run.state, RunState::Terminal(_)))
-                {
+                        .is_some_and(|run| matches!(run.state, RunState::Terminal(_)));
+                const COLUMNS: &str = "handle,spec,request_spec,service_root,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,settlement_retry,delivery,output,receipt,completion,phase,transcript_purge";
+                let value = |ledger: &Ledger, run: &RunRecord| -> Result<Value> {
+                    let mut value = json!(run);
+                    value["request_spec"] = json!(ledger.requests.get(k).ok_or(Error::Storage)?);
+                    value["service_root"] = json!(ledger.service_roots.contains(k));
+                    Ok(value)
+                };
+                let new = value(s, r)?;
+                if let Some(old) = before.runs.get(k) {
+                    let prior = value(before, old)?;
+                    let columns = COLUMNS
+                        .split(',')
+                        .filter(|column| prior.get(*column) != new.get(*column));
+                    self.update_columns(
+                        conn,
+                        "runs",
+                        columns,
+                        "t.tenant=x.handle->>'tenant' AND t.id=x.handle->>'id'",
+                        &new,
+                    )
+                    .await?;
+                } else {
+                    self.put(conn, "runs", COLUMNS, "tenant,id", new).await?;
+                }
+                if newly_terminal {
                     self.clear_capacity_wait(conn, &r.handle).await?;
                 }
                 if r.transcript_purged()
@@ -935,8 +1101,38 @@ impl PgStore {
             }
         }
         for (k, o) in &s.operations {
-            if before.operations.get(k) != Some(o) {
-                self.put(conn,"attempts","id,run,request,state,result,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id","id",encode_operation(o)?).await?;
+            let previous = before.operations.get(k);
+            let purging = previous.is_some_and(|op| o.retired && !op.retired)
+                || (s
+                    .runs
+                    .get(&key(&o.run))
+                    .is_some_and(RunRecord::transcript_purged)
+                    && !before
+                        .runs
+                        .get(&key(&o.run))
+                        .is_some_and(RunRecord::transcript_purged));
+            if previous != Some(o) || (purging && o.result_metadata_only) {
+                let new = encode_operation(o)?;
+                if previous.is_some() {
+                    const RESULT_BODIES: [&str; 3] =
+                        ["result", "unsettled_result", "usage_observations"];
+                    let preserve_bodies = o.result_metadata_only && !purging;
+                    let columns = ATTEMPT_COLUMNS
+                        .split(',')
+                        .filter(|column| !preserve_bodies || !RESULT_BODIES.contains(column));
+                    Box::pin(self.update_attempt(conn, columns, new)).await?;
+                } else {
+                    sqlx::query(&format!(
+                        "INSERT INTO {schema}.attempts ({ATTEMPT_COLUMNS})
+                         SELECT {ATTEMPT_COLUMNS}
+                         FROM jsonb_populate_record(NULL::{schema}.attempts,$1)",
+                        schema = self.schema,
+                    ))
+                    .bind(new)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| storage("PgStore::insert_attempt", e))?;
+                }
                 let attributed = before.operations.get(k).map(|old| &old.budget_accounts);
                 if attributed != Some(&o.budget_accounts) {
                     // A re-admitted attempt may be charged to other shared accounts.

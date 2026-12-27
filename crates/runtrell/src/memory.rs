@@ -47,6 +47,37 @@ impl AllowanceLedger for MemoryStore {
 }
 
 impl Ledger {
+    fn purge_unsuccessful_transcripts(&mut self, before: &Self) -> Result<()> {
+        for (run_key, run) in &mut self.runs {
+            if !run.unsuccessful_purge_candidate()
+                || before
+                    .runs
+                    .get(run_key)
+                    .is_some_and(|old| matches!(old.state, RunState::Terminal(_)))
+                || descendants_pending(before, &run.handle)
+                || self
+                    .operations
+                    .values()
+                    .any(|op| op.run == run.handle && !op.transcript_purge_ready())
+            {
+                continue;
+            }
+            for op in self
+                .operations
+                .values_mut()
+                .filter(|op| op.run == run.handle)
+            {
+                op.clear_transcript();
+            }
+            let fingerprint = self
+                .transcript_requests
+                .remove(run_key)
+                .ok_or(Error::Conflict)?;
+            run.purge_transcript(fingerprint, None);
+        }
+        Ok(())
+    }
+
     fn consume_allowance(&mut self, debit: &AllowanceDebit, require_new: bool) -> Result<u64> {
         debit.validate()?;
         let key = serde_json::to_string(&(&debit.allowance, &debit.scope, &debit.period))
@@ -135,6 +166,7 @@ impl MemoryStore {
         }
         let mut staged = state.clone();
         let result = f(&mut staged)?;
+        staged.purge_unsuccessful_transcripts(&state)?;
         *state = staged;
         Ok(result)
     }
@@ -198,7 +230,7 @@ impl MemoryStore {
             {
                 return Err(Error::UsageUnknown);
             }
-            if op.settled || op.saved_settlement_result()?.is_some() {
+            if op.settled || op.usage_receipt.is_some() || op.saved_settlement_result()?.is_some() {
                 return Err(Error::Conflict);
             }
             op.state = OperationState::Intent;
@@ -375,8 +407,8 @@ fn start(
     {
         return Err(Error::Invalid("phased children require admit_child".into()));
     }
-    let original_digest = (spec.transcript == TranscriptPolicy::PurgeOnSuccess)
-        .then(|| digest(&serde_json::json!(spec)));
+    let original_digest =
+        (spec.transcript != TranscriptPolicy::Retain).then(|| digest(&serde_json::json!(spec)));
     if spec.scheduling.weight == 0
         || matches!(
             spec.budget,
@@ -466,6 +498,7 @@ fn start(
             generation: 0,
             state: RunState::Queued,
             checkpoint: None,
+            transcript_purge: None,
             cancel: None,
             stop: Progress::NotRequired,
             cleanup: Progress::NotRequired,
@@ -480,21 +513,26 @@ fn start(
     );
     Ok(h)
 }
-fn check_phase_children(s: &Ledger, run: &RunRecord) -> Result<()> {
-    if run.phase.is_some() {
-        let mut parents = vec![&run.handle];
-        while let Some(parent) = parents.pop() {
-            for child in s
-                .runs
-                .values()
-                .filter(|r| r.spec.parent.as_ref() == Some(parent))
-            {
-                if !child.child_ready() {
-                    return Err(Error::Pending("external reconciliation".into()));
-                }
-                parents.push(&child.handle);
+fn descendants_pending(s: &Ledger, run: &RunHandle) -> bool {
+    let mut parents = vec![run];
+    while let Some(parent) = parents.pop() {
+        for child in s
+            .runs
+            .values()
+            .filter(|r| r.spec.parent.as_ref() == Some(parent))
+        {
+            if !child.child_ready() {
+                return true;
             }
+            parents.push(&child.handle);
         }
+    }
+    false
+}
+
+fn check_phase_children(s: &Ledger, run: &RunRecord) -> Result<()> {
+    if run.phase.is_some() && descendants_pending(s, &run.handle) {
+        return Err(Error::Pending("external reconciliation".into()));
     }
     Ok(())
 }
@@ -593,6 +631,8 @@ fn admit_child(
             request,
             budget_accounts,
             state: OperationState::Accepted,
+            result_metadata_only: false,
+            usage_receipt: None,
             result: Some(ExternalResult::Accepted {
                 external_id: child.id.clone(),
             }),
@@ -719,12 +759,16 @@ impl RunStore for MemoryStore {
         input: PhaseInput,
         now: u64,
     ) -> Result<RunRecord> {
-        self.tx(|s| {
+        let run = self.tx(|s| {
             fence(s, c, now, false)?;
             let run = get_mut(s, &c.run)?;
             run.open_phase(expected, input, now)?;
             Ok(run.clone())
-        })
+        })?;
+        if run.unsuccessful_purge_candidate() {
+            return self.get(&c.run).await;
+        }
+        Ok(run)
     }
 
     fn supports_transcript_purge(&self) -> bool {
@@ -833,6 +877,9 @@ impl RunStore for MemoryStore {
             if cp.schema != 1 {
                 return Err(Error::Unsupported("checkpoint schema".into()));
             }
+            if cp.payload.get("transcript_purge").is_some() {
+                return Err(Error::Invalid("reserved checkpoint field".into()));
+            }
             if r.revision != expected {
                 return Err(Error::Conflict);
             }
@@ -875,7 +922,10 @@ impl RunStore for MemoryStore {
                     r.revision += 1;
                 }
                 settle_run_before_body(s, &h, now)?;
-                let outstanding = s.operations.values().any(|op| op.run == h && !op.settled);
+                let outstanding = s
+                    .operations
+                    .values()
+                    .any(|op| op.run == h && !op.settled && !op.before_body());
                 let r = get_mut(s, &h)?;
                 if outstanding {
                     r.stop = Progress::Pending;
@@ -924,7 +974,7 @@ impl RunStore for MemoryStore {
                 }
                 session.1 += 1;
             }
-            let request_digest = if r.spec.transcript == TranscriptPolicy::PurgeOnSuccess {
+            let request_digest = if r.spec.transcript.purges_success() {
                 for op in s.operations.values_mut().filter(|o| o.run == c.run) {
                     op.clear_transcript();
                 }
@@ -1212,6 +1262,154 @@ impl MemoryStore {
     }
 }
 
+impl MemoryStore {
+    async fn record_attempt(
+        &self,
+        c: &Claim,
+        id: &str,
+        receipt: Option<ExternalResult>,
+        now: u64,
+    ) -> Result<()> {
+        if let Some(result) = &receipt {
+            result.validate_evidence()?;
+            result.validate_adapter_claims()?;
+        }
+        self.tx(|s| {
+            let old = s.operations.get(id).cloned().ok_or(Error::NotFound)?;
+            if old.run != c.run {
+                return Err(Error::PermissionDenied);
+            }
+            // A local rejection before body admission can release this
+            // generation's send even if its lease has just expired.
+            if receipt.as_ref() == Some(&ExternalResult::retryable_not_sent())
+                && old.send_generation == Some(c.generation)
+            {
+                settlement_owner(s, c)?;
+            } else {
+                fence(s, c, now, false)?;
+            }
+            if old.retired {
+                return Err(Error::Closed);
+            }
+            let metadata_only = receipt.is_none();
+            let result = match receipt {
+                Some(result) => result,
+                None => match old.storage_limit_result()? {
+                    Some(result) => result,
+                    None => return Ok(Ok(())),
+                },
+            };
+            let adopt = metadata_only || old.accepts_result_update(&result)?;
+            if old.state != OperationState::Sent && old.result.as_ref() == Some(&result) {
+                return Ok(
+                    if old.unknown_usage
+                        && matches!(
+                            result,
+                            ExternalResult::Applied { .. } | ExternalResult::Failed { .. }
+                        )
+                    {
+                        Err(Error::UsageUnknown)
+                    } else {
+                        Ok(())
+                    },
+                );
+            }
+            if !adopt {
+                let op = s.operations.get_mut(id).unwrap();
+                if let Some(external_id) = op.retain_additional_acceptance(&result)?
+                    && !old.superseded_by_outcome_retry
+                {
+                    get_mut(s, &c.run)?.delivery = Delivery::Accepted(external_id.to_owned());
+                }
+                return Ok(Ok(()));
+            }
+            old.validate_result_send()?;
+            let allowance = old.settlement_allowance(&result, now)?;
+            let usage = match &result {
+                ExternalResult::Applied { usage, .. } | ExternalResult::Failed { usage, .. } => {
+                    Some(usage)
+                }
+                _ => None,
+            };
+            let amount = old.request.settlement_result(&result)?;
+            if let Some(charge) = allowance {
+                let included = s.consume_allowance(&charge.debit, true)?;
+                charge.check_included(included)?;
+            }
+            let incomplete = amount.is_none() && usage.is_some();
+            let state = match &result {
+                ExternalResult::Applied { .. } => OperationState::Applied,
+                ExternalResult::Accepted { .. } => OperationState::Accepted,
+                ExternalResult::Failed { .. } if metadata_only && amount.is_some() => {
+                    OperationState::StorageByteLimit
+                }
+                ExternalResult::Failed { .. } => OperationState::Failed,
+                ExternalResult::Ambiguous(_) => OperationState::Unknown,
+            };
+            let unknown = amount.is_none() && !matches!(result, ExternalResult::Accepted { .. });
+            for id in &old.budget_accounts {
+                let a = s.accounts.get_mut(id).unwrap();
+                if old.unknown_usage {
+                    a.unknown -= 1;
+                }
+                if let Some(actual) = amount {
+                    a.reserved = a.reserved.subtract(old.request.reserve);
+                    a.used = a.used.checked_add(actual)?;
+                    a.settle_quantities(&old.request, usage.unwrap())?;
+                    if a.reached() || old.request.managed_overrun(actual) {
+                        a.exhausted = true;
+                    }
+                } else if unknown {
+                    a.unknown += 1;
+                }
+            }
+            let op = s.operations.get_mut(id).unwrap();
+            if amount.is_none() && !metadata_only {
+                op.retain_unsettled_result(result.clone());
+                if let Some(usage) = usage
+                    && !op.usage_observations.contains(usage)
+                {
+                    op.usage_observations.push(usage.clone());
+                }
+            }
+            if amount.is_some() {
+                op.unsettled_result = None;
+                op.usage_observations.clear();
+                op.usage_receipt = None;
+            }
+            op.state = state;
+            op.result = Some(result.clone());
+            op.result_metadata_only = metadata_only;
+            op.settled = amount.is_some();
+            op.unknown_usage = unknown;
+            op.finished_at = Some(now);
+            if amount.is_some() || old.request.kind.uses_send_slot() {
+                s.slots.remove(id);
+            }
+            if op.state == OperationState::Applied && op.settled && old.request.outcome_retry {
+                crate::budget::settle_superseded_model(&mut s.operations, &mut s.accounts, &old)?;
+            }
+            if !old.superseded_by_outcome_retry {
+                if let ExternalResult::Accepted { external_id } = result {
+                    get_mut(s, &c.run)?.delivery = Delivery::Accepted(external_id);
+                } else if let ExternalResult::Applied {
+                    external_id: Some(id),
+                    ..
+                } = result
+                {
+                    get_mut(s, &c.run)?.delivery = Delivery::Confirmed(id);
+                }
+            }
+            refresh_settlement(s, &c.run);
+            Ok(if incomplete {
+                Err(Error::UsageUnknown)
+            } else {
+                Ok(())
+            })
+        })?
+    }
+}
+
 impl OperationStore for MemoryStore {
     async fn record_lookup_failure(
         &self,
@@ -1233,6 +1431,23 @@ impl OperationStore for MemoryStore {
                 op.lookup_failure = Some(failure);
             }
             Ok(())
+        })
+    }
+
+    async fn observe_usage_receipt(
+        &self,
+        c: &Claim,
+        id: &str,
+        usage: Usage,
+        now: u64,
+    ) -> Result<()> {
+        self.tx(|s| {
+            fence(s, c, now, false)?;
+            let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
+            if op.run != c.run {
+                return Err(Error::PermissionDenied);
+            }
+            op.observe_usage_receipt(usage)
         })
     }
 
@@ -1457,6 +1672,8 @@ impl OperationStore for MemoryStore {
                     budget_accounts,
                     state: OperationState::Intent,
                     result: None,
+                    result_metadata_only: false,
+                    usage_receipt: None,
                     settled: false,
                     unknown_usage: false,
                     send_generation: None,
@@ -1590,129 +1807,15 @@ impl OperationStore for MemoryStore {
         })?
     }
 
+    async fn settle_storage_limit(&self, c: &Claim, id: &str, now: u64) -> Result<()> {
+        match self.record_attempt(c, id, None, now).await {
+            Ok(()) | Err(Error::UsageUnknown) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn record(&self, c: &Claim, id: &str, result: ExternalResult, now: u64) -> Result<()> {
-        result.validate_evidence()?;
-        result.validate_adapter_claims()?;
-        self.tx(|s| {
-            let old = s.operations.get(id).cloned().ok_or(Error::NotFound)?;
-            if old.run != c.run {
-                return Err(Error::PermissionDenied);
-            }
-            // A local rejection before body admission can release this
-            // generation's send even if its lease has just expired.
-            if result == ExternalResult::retryable_not_sent()
-                && old.send_generation == Some(c.generation)
-            {
-                settlement_owner(s, c)?;
-            } else {
-                fence(s, c, now, false)?;
-            }
-            if old.retired {
-                return Err(Error::Closed);
-            }
-            let adopt = old.accepts_result_update(&result)?;
-            if old.state != OperationState::Sent && old.result.as_ref() == Some(&result) {
-                return Ok(
-                    if old.unknown_usage
-                        && matches!(
-                            result,
-                            ExternalResult::Applied { .. } | ExternalResult::Failed { .. }
-                        )
-                    {
-                        Err(Error::UsageUnknown)
-                    } else {
-                        Ok(())
-                    },
-                );
-            }
-            if !adopt {
-                let op = s.operations.get_mut(id).unwrap();
-                if let Some(external_id) = op.retain_additional_acceptance(&result)?
-                    && !old.superseded_by_outcome_retry
-                {
-                    get_mut(s, &c.run)?.delivery = Delivery::Accepted(external_id.to_owned());
-                }
-                return Ok(Ok(()));
-            }
-            old.validate_result_send()?;
-            let allowance = old.settlement_allowance(&result, now)?;
-            let usage = match &result {
-                ExternalResult::Applied { usage, .. } | ExternalResult::Failed { usage, .. } => {
-                    Some(usage)
-                }
-                _ => None,
-            };
-            let amount = old.request.settlement_result(&result)?;
-            if let Some(charge) = allowance {
-                let included = s.consume_allowance(&charge.debit, true)?;
-                charge.check_included(included)?;
-            }
-            let incomplete = amount.is_none() && usage.is_some();
-            let state = match &result {
-                ExternalResult::Applied { .. } => OperationState::Applied,
-                ExternalResult::Accepted { .. } => OperationState::Accepted,
-                ExternalResult::Failed { .. } => OperationState::Failed,
-                ExternalResult::Ambiguous(_) => OperationState::Unknown,
-            };
-            let unknown = amount.is_none() && !matches!(result, ExternalResult::Accepted { .. });
-            for id in &old.budget_accounts {
-                let a = s.accounts.get_mut(id).unwrap();
-                if old.unknown_usage {
-                    a.unknown -= 1;
-                }
-                if let Some(actual) = amount {
-                    a.reserved = a.reserved.subtract(old.request.reserve);
-                    a.used = a.used.checked_add(actual)?;
-                    a.settle_quantities(&old.request, usage.unwrap())?;
-                    if a.reached() || old.request.managed_overrun(actual) {
-                        a.exhausted = true;
-                    }
-                } else if unknown {
-                    a.unknown += 1;
-                }
-            }
-            let op = s.operations.get_mut(id).unwrap();
-            if amount.is_none() {
-                op.retain_unsettled_result(result.clone());
-                if let Some(usage) = usage
-                    && !op.usage_observations.contains(usage)
-                {
-                    op.usage_observations.push(usage.clone());
-                }
-            }
-            if amount.is_some() {
-                op.unsettled_result = None;
-                op.usage_observations.clear();
-            }
-            op.state = state;
-            op.result = Some(result.clone());
-            op.settled = amount.is_some();
-            op.unknown_usage = unknown;
-            op.finished_at = Some(now);
-            if amount.is_some() || old.request.kind.uses_send_slot() {
-                s.slots.remove(id);
-            }
-            if op.state == OperationState::Applied && op.settled && old.request.outcome_retry {
-                crate::budget::settle_superseded_model(&mut s.operations, &mut s.accounts, &old)?;
-            }
-            if !old.superseded_by_outcome_retry {
-                if let ExternalResult::Accepted { external_id } = result {
-                    get_mut(s, &c.run)?.delivery = Delivery::Accepted(external_id);
-                } else if let ExternalResult::Applied {
-                    external_id: Some(id),
-                    ..
-                } = result
-                {
-                    get_mut(s, &c.run)?.delivery = Delivery::Confirmed(id);
-                }
-            }
-            refresh_settlement(s, &c.run);
-            Ok(if incomplete {
-                Err(Error::UsageUnknown)
-            } else {
-                Ok(())
-            })
-        })?
+        self.record_attempt(c, id, Some(result), now).await
     }
     async fn owner_receipt(&self, key: &str) -> Result<Option<OwnerReceipt>> {
         self.read(|s| Ok(s.owner_receipts.get(key).cloned()))
@@ -1798,6 +1901,7 @@ impl OperationStore for MemoryStore {
             }
             let op = s.operations.get_mut(id).unwrap();
             op.result = Some(result);
+            op.usage_receipt = None;
             op.settled = true;
             op.unknown_usage = false;
             op.unsettled_result = None;

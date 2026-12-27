@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Shared control-store rules for successful transcript purge.
+//! Shared control-store rules for terminal transcript purge.
 use crate::*;
 use serde_json::{Value, json};
+
+impl TranscriptPolicy {
+    #[doc(hidden)]
+    pub fn purges_success(self) -> bool {
+        matches!(self, Self::PurgeOnSuccess | Self::PurgeOnTerminal)
+    }
+}
 
 impl RunSpec {
     #[doc(hidden)]
@@ -10,34 +17,60 @@ impl RunSpec {
         self.images.clear();
         self.continuation.instruction.clear();
         self.completion.output_schema = None;
+        for phase in &mut self.phases {
+            phase.completion.output_schema = None;
+        }
     }
 }
 
 impl RunRecord {
     pub fn transcript_purged(&self) -> bool {
-        self.purge_marker().is_some()
+        self.transcript_purge.is_some()
     }
-    fn purge_marker(&self) -> Option<&Value> {
-        if self.state != RunState::Terminal(Terminal::Succeeded)
-            || self.spec.transcript != TranscriptPolicy::PurgeOnSuccess
-        {
-            return None;
+    #[doc(hidden)]
+    pub fn unsuccessful_purge_candidate(&self) -> bool {
+        matches!(
+            self.spec.transcript,
+            TranscriptPolicy::PurgeOnFailure | TranscriptPolicy::PurgeOnTerminal
+        ) && matches!(&self.state, RunState::Terminal(terminal)
+                if !matches!(terminal, Terminal::Succeeded | Terminal::StorageByteLimit))
+            && self.child_ready()
+            && self.pending_phase().is_none()
+    }
+
+    #[doc(hidden)]
+    pub fn purge_transcript(&mut self, request: String, completion: Option<(&Completion, u64)>) {
+        self.spec.clear_transcript();
+        if let Some(phase) = &mut self.phase {
+            for seal in &mut phase.seals {
+                seal.output = Value::Null;
+                seal.receipt.diagnostics.clear();
+            }
         }
-        self.checkpoint.as_ref()?.payload.get("transcript_purge")
+        self.output = None;
+        self.receipt = None;
+        self.checkpoint = None;
+        self.transcript_purge = Some(TranscriptPurge {
+            request,
+            completion: completion.map(|(value, _)| digest(&json!(value))),
+            at: completion.map(|(_, now)| now),
+        });
     }
+
     #[doc(hidden)]
     pub fn matches_purged_request(&self, spec: &RunSpec) -> bool {
         if let Some(original) = self.phase_request_digest() {
             return digest(&json!(spec)) == original;
         }
-        self.purge_marker()
-            .is_some_and(|marker| marker["request"] == digest(&json!(spec)))
+        self.transcript_purge
+            .as_ref()
+            .is_some_and(|marker| marker.request == digest(&json!(spec)))
     }
     #[doc(hidden)]
     pub fn matches_completion(&self, completion: &Completion) -> bool {
         self.completion.as_ref() == Some(&completion.id)
-            && if let Some(marker) = self.purge_marker() {
-                marker["completion"] == digest(&json!(completion))
+            && if let Some(marker) = self.transcript_purge.as_ref() {
+                marker.completion.as_deref() == Some(&digest(&json!(completion)))
             } else {
                 self.output.as_ref() == Some(&completion.output)
                     && self.receipt.as_ref() == Some(&completion.receipt)
@@ -51,18 +84,7 @@ impl RunRecord {
         now: u64,
     ) {
         if let Some(request) = request_digest {
-            self.spec.clear_transcript();
-            self.checkpoint = Some(Checkpoint {
-                schema: 1,
-                revision: self.revision,
-                cursor: self.checkpoint.as_ref().map_or(0, |cp| cp.cursor),
-                messages: vec![],
-                payload: json!({"transcript_purge":{
-                    "request":request,
-                    "completion":digest(&json!(completion)),
-                    "at":now,
-                }}),
-            });
+            self.purge_transcript(request, Some((&completion, now)));
         } else {
             self.output = Some(completion.output);
             self.receipt = Some(completion.receipt);
@@ -78,8 +100,10 @@ impl Operation {
     pub fn transcript_purge_ready(&self) -> bool {
         self.settled
             && !self.unknown_usage
-            && (matches!(self.state, OperationState::Applied | OperationState::Failed)
-                || self.is_superseded_unknown_model())
+            && (matches!(
+                self.state,
+                OperationState::Applied | OperationState::Failed | OperationState::StorageByteLimit
+            ) || self.is_superseded_unknown_model())
     }
 
     #[doc(hidden)]
@@ -100,6 +124,9 @@ impl Operation {
             recovery.settled.clear_transcript();
         }
         self.unsettled_result = None;
+        if let Some(usage) = &mut self.usage_receipt {
+            usage.clear_transcript();
+        }
     }
 }
 

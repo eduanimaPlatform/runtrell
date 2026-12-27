@@ -94,6 +94,7 @@ pub enum Kind {
     Unavailable,
     /// Permanent storage failure. The transport does not attach a retry hint.
     StorageFailure,
+    StorageByteLimit,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +125,7 @@ impl From<runtrell::Error> for Failure {
             Error::Backpressure => Kind::Full,
             Error::Closed | Error::Pending(_) => Kind::Pending,
             Error::Storage => Kind::StorageFailure,
+            Error::StorageByteLimit => Kind::StorageByteLimit,
             Error::TransientStorage => Kind::Unavailable,
             _ => Kind::Unavailable,
         }
@@ -144,6 +146,7 @@ impl Failure {
             Kind::Full => ("queue_full", true),
             Kind::Unavailable => ("store_unavailable", true),
             Kind::StorageFailure => ("storage_failure", false),
+            Kind::StorageByteLimit => ("storage_byte_limit", false),
         };
         ErrorDetail {
             reason: reason.into(),
@@ -167,6 +170,7 @@ enum StatusState {
     ExecutionFailed,
     DeadlineReached,
     BudgetReached,
+    StorageByteLimit,
     #[serde(rename = "outcome_unknown")]
     UncertainOutcome,
     Stalled,
@@ -193,6 +197,7 @@ impl Snapshot {
             StatusState::ExecutionFailed => (Phase::Failed, "execution_failed"),
             StatusState::DeadlineReached => (Phase::Failed, "deadline_reached"),
             StatusState::BudgetReached => (Phase::Failed, "budget_reached"),
+            StatusState::StorageByteLimit => (Phase::Failed, "storage_byte_limit"),
             StatusState::UncertainOutcome => (Phase::Failed, "outcome_unknown"),
             StatusState::Stalled => (Phase::Failed, "stalled"),
         };

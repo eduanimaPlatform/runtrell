@@ -287,7 +287,7 @@ pub fn check_completion_operations(
             });
         let unresolved = (!op.settled && !superseded_model_retry)
             || matches!(op.state, OperationState::Unknown | OperationState::Accepted);
-        if (run.spec.transcript == TranscriptPolicy::PurgeOnSuccess && !op.transcript_purge_ready())
+        if (run.spec.transcript.purges_success() && !op.transcript_purge_ready())
             || (unresolved && !recovered_model_outcome)
         {
             return Err(Error::UsageUnknown);
@@ -300,6 +300,9 @@ pub fn check_completion_operations(
 }
 
 fn reject_unacknowledged_failure(op: &Operation, run: &RunRecord) -> Result<()> {
+    if op.state == OperationState::StorageByteLimit {
+        return Err(Error::StorageByteLimit);
+    }
     if op.state == OperationState::Failed && !op.model_repair_acknowledged(run) {
         let Some(ExternalResult::Failed { code, .. }) = &op.result else {
             return Err(Error::Conflict);
@@ -336,6 +339,9 @@ pub(crate) fn check_phase_operations<'a>(
     {
         if !op.transcript_purge_ready() {
             return Err(Error::Pending("external reconciliation".into()));
+        }
+        if op.state == OperationState::StorageByteLimit {
+            return Err(Error::StorageByteLimit);
         }
         if op.state == OperationState::Failed
             && !operations.clone().any(|later| {

@@ -404,7 +404,7 @@ async fn managed_image_feedback(pre_send: bool) -> (Arc<MemoryStore>, String, Te
         }}),
     )
     .await;
-    let (mut tool, ctx) = fixture(image_config(url.clone()), ImageAction::Generate).await;
+    let (mut tool, ctx) = image_run_fixture(image_config(url.clone()), ImageAction::Generate).await;
     let handle = ctx.claim.run;
     let transport_clock = tool.clock.clone();
     let mut provider = Images::connect(
