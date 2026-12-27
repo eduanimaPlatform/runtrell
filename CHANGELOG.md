@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0-rc.22
 
 - Detect PDF encryption only at active cross-reference tables and streams.
 - Return unsupported document and byte-limit preparation refusals as settled,
