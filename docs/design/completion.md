@@ -87,11 +87,13 @@ available. A custom ControlStore advertises support through
 `RunStore::supports_transcript_purge`. Retained identifiers contain host
 metadata only.
 
-`TranscriptPolicy::PurgeOnTerminal` includes successful finalization and also
-purges on unsuccessful terminal transitions, including failure, cancellation,
-and deadline expiry. On an unsuccessful transition, the terminal state and its
-reason, settlement progress, and accounting are committed with the purge.
-`Retain` is the default.
+`TranscriptPolicy::PurgeOnFailure` purges eligible unsuccessful terminal Runs,
+including failure, cancellation, and deadline expiry. It retains successful
+transcripts and outputs so a parent can read a successful child's output later.
+`TranscriptPolicy::PurgeOnTerminal` applies the same rules on unsuccessful
+transitions and also purges at successful finalization. On an unsuccessful
+transition, the terminal state and its reason, settlement progress, and
+accounting are committed with the purge. `Retain` is the default.
 
 An unsuccessful transition retains the transcript if a phase handoff remains
 pending, any attempt still requires settlement or external lookup, a descendant

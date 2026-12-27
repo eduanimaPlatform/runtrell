@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::*;
 
-pub async fn unsuccessful_transcript_purge(store: &impl ControlStore) {
+pub async fn unsuccessful_transcript_purge(store: &impl ControlStore, policy: TranscriptPolicy) {
     for terminal in [
         Terminal::Failed("failure reason".into()),
         Terminal::Cancelled("cancel reason".into()),
@@ -12,8 +12,13 @@ pub async fn unsuccessful_transcript_purge(store: &impl ControlStore) {
             .create_account("t", Amount::new(100, 100), None)
             .await
             .unwrap();
-        let mut spec = RunSpec::new("t", &format!("{terminal:?}"), account.clone(), "run body");
-        spec.transcript = TranscriptPolicy::PurgeOnTerminal;
+        let mut spec = RunSpec::new(
+            "t",
+            &format!("{policy:?}-{terminal:?}"),
+            account.clone(),
+            "run body",
+        );
+        spec.transcript = policy;
         let run = store.start(spec.clone()).await.unwrap();
         let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
         let checkpoint = Checkpoint {
@@ -94,7 +99,7 @@ pub async fn unsuccessful_transcript_purge(store: &impl ControlStore) {
     }
 }
 
-pub async fn pending_work_retains_transcript(store: &impl ControlStore) {
+pub async fn pending_work_retains_transcript(store: &impl ControlStore, policy: TranscriptPolicy) {
     for child_active in [false, true] {
         let account = store
             .create_account("t", Amount::new(100, 100), None)
@@ -102,15 +107,15 @@ pub async fn pending_work_retains_transcript(store: &impl ControlStore) {
             .unwrap();
         let mut spec = RunSpec::new(
             "t",
-            &format!("pending-{child_active}"),
+            &format!("pending-{policy:?}-{child_active}"),
             account.clone(),
             "run body",
         );
-        spec.transcript = TranscriptPolicy::PurgeOnTerminal;
+        spec.transcript = policy;
         let run = store.start(spec).await.unwrap();
         let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
         if child_active {
-            let mut child = RunSpec::new("t", "child", account, "child body");
+            let mut child = RunSpec::new("t", &format!("child-{policy:?}"), account, "child body");
             child.parent = Some(run.clone());
             store.start(child).await.unwrap();
         } else {
@@ -139,6 +144,70 @@ pub async fn pending_work_retains_transcript(store: &impl ControlStore) {
         assert!(!record.transcript_purged());
         assert_eq!(store.list_operations(&run).await.unwrap(), attempts);
     }
+}
+
+pub async fn failure_only_transcript_policy(store: &impl ControlStore) -> RunHandle {
+    let encoded = json!("purge_on_failure");
+    let policy: TranscriptPolicy = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(serde_json::to_value(policy).unwrap(), encoded);
+    unsuccessful_transcript_purge(store, policy).await;
+    pending_work_retains_transcript(store, policy).await;
+
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let parent = store
+        .start(RunSpec::new(
+            "t",
+            "output-reader",
+            account.clone(),
+            "parent",
+        ))
+        .await
+        .unwrap();
+    let mut spec = RunSpec::new("t", "successful-child", account, "child body");
+    spec.parent = Some(parent.clone());
+    spec.transcript = policy;
+    let child = store.start(spec.clone()).await.unwrap();
+    let claim = store.claim(&child, "worker", 0, 100).await.unwrap();
+    let revision = store.get(&child).await.unwrap().revision;
+    let checkpoint = Checkpoint {
+        schema: 1,
+        revision,
+        cursor: 1,
+        messages: vec![Message::text("user", "child body")],
+        payload: json!({"body": "child checkpoint"}),
+    };
+    store
+        .checkpoint(&claim, revision, checkpoint.clone(), 1)
+        .await
+        .unwrap();
+    let output = json!({"answer": "child output"});
+    let completion = Completion {
+        id: "accepted".into(),
+        receipt: ValidationReceipt {
+            hash: digest(&output),
+            basis_revision: 0,
+            config_version: spec.config_version.clone(),
+            validator: spec.validator.clone(),
+            validator_version: spec.validator_version.clone(),
+            passed: true,
+            repairable: false,
+            diagnostics: vec![],
+        },
+        output: output.clone(),
+    };
+    store.finalize(&claim, completion, 2).await.unwrap();
+
+    let record = store.get(&child).await.unwrap();
+    assert_eq!(record.state, RunState::Terminal(Terminal::Succeeded));
+    assert_eq!(record.spec.parent, Some(parent));
+    assert_eq!(record.spec.input, spec.input);
+    assert_eq!(record.checkpoint, Some(checkpoint));
+    assert!(!record.transcript_purged());
+    assert_eq!(record.output, Some(output));
+    child
 }
 
 pub async fn body_storage_limits_end_run<S: ControlStore>(store: Arc<S>) {

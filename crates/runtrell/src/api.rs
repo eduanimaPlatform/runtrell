@@ -724,6 +724,8 @@ pub enum TranscriptPolicy {
     #[default]
     Retain,
     PurgeOnSuccess,
+    /// Purge eligible unsuccessful terminal Runs and retain successful transcripts.
+    PurgeOnFailure,
     /// Also purge unsuccessful terminal Runs whose transcript is no longer needed.
     PurgeOnTerminal,
 }

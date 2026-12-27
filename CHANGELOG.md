@@ -15,6 +15,9 @@
   Runs in the terminal transaction while retaining their state, reason, usage
   and accounting. The purge removes the checkpoint and keeps the marker on the
   Run. Pending recovery and storage-limit failures retain bodies.
+- Add `TranscriptPolicy::PurgeOnFailure` to apply the same unsuccessful
+  terminal purge while retaining successful transcripts and outputs for later
+  reads by the parent Run.
 - Execution service admission reports a storage byte limit without a retry
   hint (HTTP 507 or gRPC `RESOURCE_EXHAUSTED`). Rerun `Store::initialize`
   to apply the storage control columns and projections to PostgreSQL schema 13.

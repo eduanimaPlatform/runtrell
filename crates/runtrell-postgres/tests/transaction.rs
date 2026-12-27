@@ -664,11 +664,42 @@ async fn transcript_purge_commits_with_completion_after_the_reservation_settles(
 #[tokio::test]
 async fn unsuccessful_terminal_transcript_contract() {
     let (_, _, store) = open().await;
-    runtrell_testkit::transcript_contracts::unsuccessful_transcript_purge(&store).await;
-    runtrell_testkit::transcript_contracts::pending_work_retains_transcript(&store).await;
+    runtrell_testkit::transcript_contracts::unsuccessful_transcript_purge(
+        &store,
+        TranscriptPolicy::PurgeOnTerminal,
+    )
+    .await;
+    runtrell_testkit::transcript_contracts::pending_work_retains_transcript(
+        &store,
+        TranscriptPolicy::PurgeOnTerminal,
+    )
+    .await;
     let store = std::sync::Arc::new(store);
     runtrell_testkit::transcript_contracts::body_storage_limits_end_run(store.clone()).await;
     runtrell_testkit::settlement_contracts::image_storage_limit(store).await;
+}
+
+#[tokio::test]
+async fn failure_only_transcript_contract() {
+    use runtrell::data::{DataStore, StoragePolicy};
+
+    let (pool, schema, store) = open().await;
+    let child =
+        runtrell_testkit::transcript_contracts::failure_only_transcript_policy(&store).await;
+    store
+        .erase_run(&child, &DataStore::memory(StoragePolicy::default()), 101)
+        .await
+        .unwrap();
+    assert!(matches!(store.get(&child).await, Err(Error::Closed)));
+    let output_removed: bool = sqlx::query_scalar(&format!(
+        "SELECT output IS NULL FROM {schema}.runs WHERE tenant=$1 AND id=$2"
+    ))
+    .bind(&child.tenant)
+    .bind(&child.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(output_removed);
 }
 
 #[tokio::test]

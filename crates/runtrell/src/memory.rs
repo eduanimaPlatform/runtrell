@@ -408,7 +408,7 @@ fn start(
         return Err(Error::Invalid("phased children require admit_child".into()));
     }
     let original_digest =
-        (spec.transcript.purges_success()).then(|| digest(&serde_json::json!(spec)));
+        (spec.transcript != TranscriptPolicy::Retain).then(|| digest(&serde_json::json!(spec)));
     if spec.scheduling.weight == 0
         || matches!(
             spec.budget,

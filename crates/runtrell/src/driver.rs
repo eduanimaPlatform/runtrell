@@ -2090,7 +2090,8 @@ impl<
             let stop = serde_json::from_value(stop.clone()).map_err(|_| Error::Conflict)?;
             return Err(Error::NoProgress(stop));
         }
-        if r.spec.transcript.purges_success() && !self.store.supports_transcript_purge() {
+        if r.spec.transcript != TranscriptPolicy::Retain && !self.store.supports_transcript_purge()
+        {
             return Err(Error::Unsupported("control store transcript purge".into()));
         }
         if !r.spec.phases.is_empty() && !self.store.supports_phases() {

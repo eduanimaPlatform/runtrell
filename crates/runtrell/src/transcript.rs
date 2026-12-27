@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 impl TranscriptPolicy {
     #[doc(hidden)]
     pub fn purges_success(self) -> bool {
-        self != Self::Retain
+        matches!(self, Self::PurgeOnSuccess | Self::PurgeOnTerminal)
     }
 }
 
@@ -29,8 +29,10 @@ impl RunRecord {
     }
     #[doc(hidden)]
     pub fn unsuccessful_purge_candidate(&self) -> bool {
-        self.spec.transcript == TranscriptPolicy::PurgeOnTerminal
-            && matches!(&self.state, RunState::Terminal(terminal)
+        matches!(
+            self.spec.transcript,
+            TranscriptPolicy::PurgeOnFailure | TranscriptPolicy::PurgeOnTerminal
+        ) && matches!(&self.state, RunState::Terminal(terminal)
                 if !matches!(terminal, Terminal::Succeeded | Terminal::StorageByteLimit))
             && self.child_ready()
             && self.pending_phase().is_none()

@@ -1851,8 +1851,16 @@ fn recovered_partial_model_reply_is_charged_once_without_dispatch_or_completion(
 #[tokio::test]
 async fn unsuccessful_terminal_transcript_contract() {
     let store = MemoryStore::default();
-    runtrell_testkit::transcript_contracts::unsuccessful_transcript_purge(&store).await;
-    runtrell_testkit::transcript_contracts::pending_work_retains_transcript(&store).await;
+    runtrell_testkit::transcript_contracts::unsuccessful_transcript_purge(
+        &store,
+        TranscriptPolicy::PurgeOnTerminal,
+    )
+    .await;
+    runtrell_testkit::transcript_contracts::pending_work_retains_transcript(
+        &store,
+        TranscriptPolicy::PurgeOnTerminal,
+    )
+    .await;
     runtrell_testkit::transcript_contracts::body_storage_limits_end_run(std::sync::Arc::new(store))
         .await;
 }
@@ -1861,4 +1869,10 @@ async fn unsuccessful_terminal_transcript_contract() {
 async fn image_storage_limit_preserves_settlement() {
     runtrell_testkit::settlement_contracts::image_storage_limit(Arc::new(MemoryStore::default()))
         .await;
+}
+
+#[tokio::test]
+async fn failure_only_transcript_contract() {
+    let store = MemoryStore::default();
+    runtrell_testkit::transcript_contracts::failure_only_transcript_policy(&store).await;
 }
