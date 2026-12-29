@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Shared-instance atomic reference adapter. No disk persistence or process durability.
+use crate::execution::{ExecutionLedger, ExecutionRecord, ExecutionRecords, ExecutionStore};
 use crate::models::{AllowanceDebit, AllowanceLedger};
 use crate::*;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ struct Ledger {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     allowances: BTreeMap<String, AllowancePeriod>,
     operations: BTreeMap<String, Operation>,
+    late_results: BTreeMap<String, Vec<RetainedLateResult>>,
     owner_receipts: BTreeMap<String, OwnerReceipt>,
     sessions: BTreeMap<String, (u64, u64)>,
     #[serde(skip)]
@@ -33,6 +35,8 @@ struct Ledger {
     priority_streak: usize,
     #[serde(skip)]
     fail_next: bool,
+    #[serde(skip)]
+    executions: ExecutionRecords,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct AllowancePeriod {
@@ -41,13 +45,73 @@ struct AllowancePeriod {
     receipts: BTreeMap<String, (u64, u64)>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct RetainedLateResult {
+    observation: LateResult,
+    rejected: bool,
+}
+
+impl RetainedLateResult {
+    fn matches(&self, other: &LateResult) -> bool {
+        self.observation.generation == other.generation
+            && self.observation.worker == other.worker
+            && self.observation.digest == other.digest
+    }
+}
+
 impl AllowanceLedger for MemoryStore {
     async fn consume_allowance(&self, debit: &AllowanceDebit) -> Result<u64> {
         self.tx(|state| state.consume_allowance(debit, false))
     }
 }
 
+struct StoreExecutionLedger<'a>(&'a MemoryStore);
+
+impl ExecutionStore for MemoryStore {
+    fn execution_ledger(&self) -> impl ExecutionLedger + '_ {
+        StoreExecutionLedger(self)
+    }
+}
+
+impl ExecutionLedger for StoreExecutionLedger<'_> {
+    async fn insert(&self, record: ExecutionRecord) -> Result<ExecutionRecord> {
+        self.0.tx(|state| {
+            guard_execution_write(state, &record.owner)?;
+            state.executions.insert(record)
+        })
+    }
+
+    async fn get(&self, owner: &RunHandle, id: &str) -> Result<ExecutionRecord> {
+        self.0.read(|state| state.executions.get(owner, id))
+    }
+
+    async fn cas(&self, expected: u64, record: ExecutionRecord) -> Result<ExecutionRecord> {
+        self.0.tx(|state| {
+            guard_execution_write(state, &record.owner)?;
+            state.executions.cas(expected, record)
+        })
+    }
+
+    async fn pending(&self) -> Result<Vec<ExecutionRecord>> {
+        self.0.read(|state| Ok(state.executions.pending()))
+    }
+}
+
+fn guard_execution_write(state: &Ledger, owner: &RunHandle) -> Result<()> {
+    if get(state, owner)?.transcript_purged() {
+        return Err(Error::Closed);
+    }
+    Ok(())
+}
+
 impl Ledger {
+    fn require_reclaimed_executions(&self, run: &RunHandle) -> Result<()> {
+        if self.executions.has_unreclaimed(run) {
+            return Err(Error::Pending("execution not reclaimed".into()));
+        }
+        Ok(())
+    }
+
     fn purge_unsuccessful_transcripts(&mut self, before: &Self) -> Result<()> {
         for (run_key, run) in &mut self.runs {
             if !run.unsuccessful_purge_candidate()
@@ -56,6 +120,7 @@ impl Ledger {
                     .get(run_key)
                     .is_some_and(|old| matches!(old.state, RunState::Terminal(_)))
                 || descendants_pending(before, &run.handle)
+                || self.executions.has_unreclaimed(&run.handle)
                 || self
                     .operations
                     .values()
@@ -69,7 +134,9 @@ impl Ledger {
                 .filter(|op| op.run == run.handle)
             {
                 op.clear_transcript();
+                self.late_results.remove(&op.id);
             }
+            self.executions.purge(&run.handle);
             let fingerprint = self
                 .transcript_requests
                 .remove(run_key)
@@ -745,6 +812,7 @@ impl RunStore for MemoryStore {
             }
             check_phase_children(s, &run)?;
             retire_phase_operations(&mut s.operations, &run)?;
+            s.late_results.retain(|id, _| !s.operations[id].retired);
             run.seal_phase(expected, output, receipt, now)?;
             for receipt in s
                 .owner_receipts
@@ -952,6 +1020,56 @@ impl RunStore for MemoryStore {
             Ok(())
         })
     }
+    async fn terminate_at_reservation(&self, c: &Claim, now: u64) -> Result<()> {
+        self.tx(|s| {
+            let mut run = settlement_owner(s, c)?;
+            if run
+                .owner
+                .as_ref()
+                .is_some_and(|owner| now < owner.lease_until)
+            {
+                return Err(Error::OwnershipLost);
+            }
+            let slots = crate::budget::close_unresolved_run(
+                &mut run,
+                &mut s.operations,
+                &mut s.accounts,
+                |id| {
+                    s.late_results
+                        .get(id)
+                        .is_some_and(|results| results.iter().any(|r| !r.rejected))
+                },
+                |child| {
+                    s.runs
+                        .get(&key(child))
+                        .is_some_and(|r| r.spec.parent.as_ref() == Some(&c.run) && r.child_ready())
+                },
+                now,
+            )?;
+            for id in &slots {
+                let op = &s.operations[id];
+                if op.request.kind == OperationKind::Sandbox && op.state == OperationState::Unknown
+                {
+                    s.executions.settle_cost_at_reservation(&c.run, id)?;
+                }
+            }
+            s.require_reclaimed_executions(&c.run)?;
+            if descendants_pending(s, &c.run) {
+                return Err(Error::Pending("child Run cleanup".into()));
+            }
+            if !slots.is_empty() {
+                for id in slots {
+                    s.slots.remove(&id);
+                }
+                *get_mut(s, &c.run)? = run;
+                refresh_settlement(s, &c.run);
+                s.slots
+                    .remove(&format!("active:{}:{}", c.run.tenant, c.run.id));
+                s.queue.retain(|e| e.key != key(&c.run));
+            }
+            Ok(())
+        })
+    }
     async fn finalize(&self, c: &Claim, completion: Completion, now: u64) -> Result<()> {
         self.tx(|s| {
             let r = fence(s, c, now, false)?;
@@ -991,8 +1109,11 @@ impl RunStore for MemoryStore {
                 session.1 += 1;
             }
             let request_digest = if r.spec.transcript.purges_success() {
+                s.require_reclaimed_executions(&c.run)?;
+                s.executions.purge(&c.run);
                 for op in s.operations.values_mut().filter(|o| o.run == c.run) {
                     op.clear_transcript();
+                    s.late_results.remove(&op.id);
                 }
                 Some(
                     s.transcript_requests
@@ -1279,6 +1400,52 @@ impl MemoryStore {
 }
 
 impl MemoryStore {
+    fn retain_late_result(
+        &self,
+        c: &Claim,
+        id: &str,
+        result: ExternalResult,
+        now: u64,
+    ) -> Result<()> {
+        self.tx(|s| {
+            let run = get(s, &c.run)?;
+            if run.transcript_purged() {
+                return Err(Error::Closed);
+            }
+            let op = s.operations.get(id).ok_or(Error::NotFound)?;
+            if op.run != c.run {
+                return Err(Error::PermissionDenied);
+            }
+            if op.retired
+                || run
+                    .phase
+                    .as_ref()
+                    .and_then(|phase| phase.seals.last())
+                    .is_some_and(|seal| seal.generation >= c.generation)
+            {
+                return Ok(());
+            }
+            op.validate_late_result_binding(&result, c.generation)?;
+            let value = serde_json::to_value(&result).map_err(|_| Error::Storage)?;
+            let observation = LateResult {
+                operation: id.into(),
+                generation: c.generation,
+                worker: c.worker.clone(),
+                observed_at: now,
+                digest: digest(&value),
+                result,
+            };
+            let rows = s.late_results.entry(id.into()).or_default();
+            if !rows.iter().any(|row| row.matches(&observation)) {
+                rows.push(RetainedLateResult {
+                    observation,
+                    rejected: false,
+                });
+            }
+            Ok(())
+        })
+    }
+
     async fn record_attempt(
         &self,
         c: &Claim,
@@ -1431,6 +1598,51 @@ impl OperationStore for MemoryStore {
         (self.budget_clock)()
     }
 
+    async fn late_results(&self, c: &Claim, now: u64) -> Result<Vec<LateResult>> {
+        self.read(|s| {
+            fence(s, c, now, false)?;
+            let mut results: Vec<_> = s
+                .operations
+                .values()
+                .filter(|op| op.run == c.run && !op.retired)
+                .filter_map(|op| s.late_results.get(&op.id))
+                .flatten()
+                .filter(|row| !row.rejected)
+                .map(|row| row.observation.clone())
+                .collect();
+            results.sort_by(|a, b| (a.observed_at, &a.digest).cmp(&(b.observed_at, &b.digest)));
+            Ok(results)
+        })
+    }
+
+    async fn reject_late_result(
+        &self,
+        c: &Claim,
+        observation: &LateResult,
+        now: u64,
+    ) -> Result<()> {
+        self.tx(|s| {
+            let run = fence(s, c, now, false)?;
+            if run.transcript_purged() {
+                return Err(Error::Closed);
+            }
+            let op = s
+                .operations
+                .get(&observation.operation)
+                .ok_or(Error::NotFound)?;
+            if op.run != c.run || op.retired {
+                return Err(Error::NotFound);
+            }
+            let row = s
+                .late_results
+                .get_mut(&op.id)
+                .and_then(|rows| rows.iter_mut().find(|row| row.matches(observation)))
+                .ok_or(Error::NotFound)?;
+            row.rejected = true;
+            Ok(())
+        })
+    }
+
     async fn record_lookup_failure(
         &self,
         c: &Claim,
@@ -1486,7 +1698,8 @@ impl OperationStore for MemoryStore {
         now: u64,
     ) -> Result<()> {
         result.validate_evidence()?;
-        self.tx(|s| {
+        let observation = result.clone();
+        let status = self.tx(|s| {
             fence(s, c, now, false)?;
             let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
             if op.run != c.run {
@@ -1512,7 +1725,11 @@ impl OperationStore for MemoryStore {
                 s.slots.remove(id);
             }
             Ok(())
-        })
+        });
+        if status == Err(Error::OwnershipLost) {
+            self.retain_late_result(c, id, observation, now)?;
+        }
+        status
     }
     async fn proven_unsent(&self, c: &Claim, id: &str, scope: &str, now: u64) -> Result<()> {
         MemoryStore::proven_unsent(self, c, id, scope, now).await
@@ -1847,7 +2064,11 @@ impl OperationStore for MemoryStore {
     }
 
     async fn record(&self, c: &Claim, id: &str, result: ExternalResult, now: u64) -> Result<()> {
-        self.record_attempt(c, id, Some(result), now).await
+        let status = self.record_attempt(c, id, Some(result.clone()), now).await;
+        if status == Err(Error::OwnershipLost) {
+            self.retain_late_result(c, id, result, now)?;
+        }
+        status
     }
     async fn owner_receipt(&self, key: &str) -> Result<Option<OwnerReceipt>> {
         self.read(|s| Ok(s.owner_receipts.get(key).cloned()))

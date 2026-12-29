@@ -7,6 +7,31 @@ a partial adapter must never report success. Independent source material owned b
 another run or service is outside this ownership boundary. Hosts must also remove
 their business records and any exported copies through their own deletion workflow.
 
+When a Run's definition is unavailable, the host can stop new work through
+the existing cancellation path. Reclaim the Run, cancel outstanding sends
+through their adapters using the saved attempt identity, and record confirmed
+stop and cleanup through `RunStore::cleanup`. A provider-enforced expiry can
+supply that evidence if its contract guarantees that the job has stopped and
+its resources are gone. Expiry of a claim, local timeout, or recovery window
+only limits runtime activity and supplies no external stop evidence.
+Cancel and cleanup can be retried using the retained attempt information.
+
+After the latest claim expires, `RunStore::terminate_at_reservation` can
+settle unresolved sends whose recovery window has ended. It charges the
+greater of the pinned reservation and valid, representable partial usage for
+each budget dimension. The attempt retains evidence of invalid and overflowing
+usage components excluded from the charge. Sufficient settlement evidence
+remains eligible for ordinary settlement.
+Sandbox closure requires physical reclamation in the matching execution record.
+The reservation charge settles its remaining cost obligation. A resource
+extension requires confirmed cleanup of the resource through the extension.
+Child admission receipts close at zero in the same transaction that verifies
+the child Runs are terminal, cleaned up, and settled.
+Unreviewed late results also hold their reservations for reconciliation. Even
+with no reservations left, closure checks stop, cleanup, execution reclamation,
+and descendant readiness. Erasure checks settlement and physical cleanup for
+the entire Run tree.
+
 Hosts that need to discard only the successful Run's conversation can configure
 [transcript purge at finalization](completion.md), including an intermediate
 phase boundary. Run-tree erasure applies the broader removal boundary,
@@ -15,11 +40,11 @@ including phase seals, run-owned Workspace and artifacts.
 ## Admission and order
 
 1. Lock the root then discover and lock descendants under their parent locks.
-   Every run must be terminal, have no live owner lease, no pending/unknown stop,
-   cleanup or settlement, no unsettled/unknown/accepted operation and no unreclaimed
-   execution. Otherwise return `Pending` without erasing anything. A cancelled run
-   still requires normal settlement and physical cleanup; deletion is not refund
-   or a substitute for Unknown recovery.
+   Every run must be terminal, with no live owner lease. Stop, cleanup and
+   settlement must be confirmed or unnecessary. Each attempt must be settled,
+   and each execution must be reclaimed. Otherwise return `Pending` without
+   erasing anything. A cancelled run still requires normal settlement and
+   physical cleanup; deletion is not refund or a substitute for Unknown recovery.
 2. In one synchronous PostgreSQL transaction, persist the `pending` erasure marker
    and remove database bodies. All normal Run reads and transitions reject marked
    runs with `Closed`, including original-request retries, claim, checkpoint and

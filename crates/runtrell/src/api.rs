@@ -1485,6 +1485,18 @@ pub enum ExternalResult {
     },
     Ambiguous(AmbiguousOutcome),
 }
+/// A result observed outside the Run's current claim fence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LateResult {
+    pub operation: String,
+    pub generation: u64,
+    pub worker: String,
+    pub observed_at: u64,
+    pub result: ExternalResult,
+    /// Opaque identity for rejecting this specific observation.
+    pub digest: String,
+}
+
 impl ExternalResult {
     pub(crate) fn rejected_before_execution(code: &str, repair_hint: Option<String>) -> Self {
         Self::Failed {
@@ -2271,11 +2283,17 @@ impl Operation {
         let Some(result) = self.preferred_result() else {
             return UsageOutcome::Pending;
         };
+        let closed_with_evidence = self.state == OperationState::Unknown
+            && (self.unsettled_result.is_some()
+                || !self.usage_observations.is_empty()
+                || (self.result_metadata_only && self.usage_receipt.is_some()));
         match result.usage_outcome() {
-            UsageOutcome::Measured(usage) if !self.settled => UsageOutcome::Unresolved {
-                reason: UsageIssue::SettlementUnverified,
-                reported: Some(usage),
-            },
+            UsageOutcome::Measured(usage) if !self.settled || closed_with_evidence => {
+                UsageOutcome::Unresolved {
+                    reason: UsageIssue::SettlementUnverified,
+                    reported: Some(usage),
+                }
+            }
             outcome => outcome,
         }
     }
@@ -2961,6 +2979,13 @@ pub trait Tool: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Amount>> + Send {
         async move { Ok(Amount::default()) }
     }
+    /// Checks whether this tool can use the Runtime's control store.
+    /// The address identifies a live store allocation and must never be dereferenced.
+    /// A Sandbox tool must implement this check; the default refuses it, so a
+    /// wrapper that forwards only the execution cannot write to another store.
+    fn matches_control_store(&self, _store: *const ()) -> bool {
+        self.operation_kind() != OperationKind::Sandbox
+    }
     /// Resource admission class; execution tools reserve Sandbox slots.
     fn operation_kind(&self) -> OperationKind {
         OperationKind::Tool
@@ -3238,6 +3263,32 @@ pub trait RunStore: Send + Sync {
         terminal: Terminal,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// End a Run from durable state after its latest claim expires. The host
+    /// authorizes the Run and supplies the current clock time. A different
+    /// worker or generation, or a still-live stored lease, returns
+    /// `OwnershipLost`. Closes unreleased sends at zero, including when they
+    /// are the only remaining reservations. After the pinned recovery window
+    /// ends, charges unresolved released sends at the greater of their pinned
+    /// reservations and valid, representable observations for each budget
+    /// dimension. Invalid and overflowing components are excluded from the
+    /// charge, and the evidence is retained on the attempt. The terminal Run
+    /// must have confirmed stop and cleanup, including any resource extension.
+    /// Released Sandbox attempts also require physical reclamation in the execution ledger.
+    /// A completed child's admission closes at zero after the store verifies
+    /// the child's terminal state, cleanup, and settlement in the transaction.
+    /// Existing terminal reasons survive. Repeating the call with the same
+    /// expired claim has no additional effect.
+    ///
+    /// Returns `Pending` when any outstanding attempt has sufficient evidence
+    /// for ordinary settlement or a late result awaiting reconciliation.
+    /// Stop, cleanup, execution reclamation,
+    /// and descendant Runs must be ready even when no reservations remain.
+    /// The transition leaves the Run and its reservations unchanged on failure.
+    fn terminate_at_reservation(
+        &self,
+        claim: &Claim,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
     fn finalize(
         &self,
         claim: &Claim,
@@ -3298,6 +3349,28 @@ pub trait BudgetAuthority: Send + Sync {
 pub trait OperationStore: Send + Sync {
     /// Samples the store clock used to select and validate shared budget windows.
     fn budget_selection_time(&self) -> impl std::future::Future<Output = Result<u64>> + Send;
+
+    /// List late observations under a live claim. Verified results can be
+    /// adopted through `record` and settled against the original attempt.
+    fn late_results(
+        &self,
+        _claim: &Claim,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<Vec<LateResult>>> + Send {
+        async { Err(Error::Unsupported("late results".into())) }
+    }
+
+    /// Reject one identified late observation under a live claim. Rejection is
+    /// idempotent, preserves the original attempt and its accounting, and
+    /// remains effective if the stale worker repeats the same observation.
+    fn reject_late_result(
+        &self,
+        _claim: &Claim,
+        _observation: &LateResult,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Err(Error::Unsupported("late results".into())) }
+    }
 
     /// Atomic append or resolution under the operation and owner fence.
     fn approval(

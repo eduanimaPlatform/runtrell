@@ -116,6 +116,10 @@ impl<S: ControlStore> RunStore for Faulty<S> {
         self.pass("terminate")?;
         self.inner.terminate(claim, terminal, now).await
     }
+    async fn terminate_at_reservation(&self, claim: &Claim, now: u64) -> Result<()> {
+        self.pass("terminate_at_reservation")?;
+        self.inner.terminate_at_reservation(claim, now).await
+    }
     async fn finalize(&self, claim: &Claim, completion: Completion, now: u64) -> Result<()> {
         self.inner.finalize(claim, completion, now).await
     }

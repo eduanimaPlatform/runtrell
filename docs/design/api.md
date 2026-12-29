@@ -1,5 +1,40 @@
 # Runtrell API (control schema 1, data schema 4)
 
+A trusted host can call `RunStore::terminate_at_reservation(claim, now)` when it
+cannot load a Run's execution definition. Authorize the Run and use the latest
+claim after its stored lease expires. The store checks the worker and generation
+and atomically closes unsent attempts at zero, including a Run with only unsent
+reservations. A Run with no prior terminal reason ends as
+`Terminal::OutcomeUnknown` and retains its recorded delivery status.
+
+An unresolved released send can be closed after stop and cleanup are confirmed
+for the terminal Run and any pinned recovery window has ended. For a resource
+extension, the confirmation covers the resource through the requested
+extension. For a Sandbox, the matching execution ledger entry must also confirm
+physical reclamation. The reservation charge settles the execution cost obligation
+without recording a measured cost. The charge takes the greater of the
+pinned reservation and valid, representable observations for each budget
+dimension. Invalid usage components are excluded from the charge. The primary
+bill and the SVG author bill are validated separately. An SVG contribution
+that would overflow the sum is omitted from that dimension. All receipts,
+observations, and the original result remain on the attempt,
+including results already recorded as Applied or Failed. The store marks the
+attempt settled with `OperationState::Unknown`. Evidence sufficient for ordinary
+settlement keeps the original attempt reserved. A saved late result keeps the
+attempt reserved until the current claim holder records verified usage or
+explicitly rejects the observation with
+`OperationStore::reject_late_result`. Use `OperationStore::late_results` to
+identify the observation. Repeating a rejected observation leaves it rejected.
+Closure verifies terminal state, stop, cleanup, and settlement of descendant
+Runs in the same transaction. A completed child's admission receipt closes at
+zero and releases its permit. A pending child rolls back the entire closure.
+Closure checks all these obligations even when there are no outstanding
+attempts. A reservation is an estimate and may be below actual usage.
+A complete or corrected receipt can settle the same attempt once through
+ordinary recording. A receipt arriving after a reservation
+charge cannot change that charge. See [Run erasure](erasure.md) for the
+cancellation and cleanup path.
+
 Hosts depend on `runtrell`, which depends on `runtrell-protocol`. Test hosts use `runtrell-testkit`, which depends on `runtrell`. New code is Apache-2.0. These crate names describe their runtime, decision protocol, and test integration roles. The runtime API keeps protocol types internal.
 
 The public Rust types and traits are defined in [api.rs](../../crates/runtrell/src/api.rs). RunSpec pins the tenant, principal, idempotency key, input and purpose, shared account, parent, optional Session and expected context revision, basis revision, configuration revision, and optional deadline. RunHandle carries a tenant-scoped ID. The trusted driver constructs ToolContext from the claim and pinned descriptor. Operation identity and permissions stay fixed for models and tools.
@@ -175,7 +210,7 @@ See [standard_tools.rs](../../crates/runtrell/src/standard_tools.rs) and [execut
 
 Cargo features control compiled capabilities. Standard Rust adapters are always available, and `python` adds the Python builder and script variant. ToolSet selection and `pin_catalog(run, policy, tools)` choose the definitions presented to the agent. Current `Policy::authorize` governs each dispatch, start, resume, and save.
 
-`Tool::operation_kind` defaults to Tool. `ExecutionTool` uses Sandbox, and registered, configured, and stored-output wrappers preserve it. For Sandbox tools, the driver checks the same catalog digest, account, version, and operation kind before routing cancellation or recovery. Hosts can also call the low-level `execute_backend` contract directly. Connect `ExecutionTool` and Runtime to the same `ControlStore`, `Policy`, and `Clock`.
+`Tool::operation_kind` defaults to Tool. `ExecutionTool` uses Sandbox, and registered, configured, and stored-output wrappers preserve it. For Sandbox tools, the driver checks the same catalog digest, account, version, and operation kind before routing cancellation or recovery. Hosts can also call the low-level `execute_backend` contract directly. Share one `Arc` of the `ExecutionStore` between `ExecutionTool` and Runtime, and use the same `Policy` and `Clock` in both. Tool wrappers must forward `Tool::matches_control_store` to preserve this check.
 
 ## Correctable tool execution failures
 
@@ -555,11 +590,11 @@ pub trait Policy: Send + Sync {
         Ok(None)
     }
     /// Selects shared budget accounts just before a new dispatch reservation.
-    /// The timestamp is the host Clock's Unix milliseconds. The store checks
-    /// any returned window against the recorded reservation time. The driver
-    /// retries selection if that time falls outside the window. Replays use the
-    /// saved reservation. By default, this returns the accounts on the request
-    /// with no time restriction. For a dynamically quoted model request under
+    /// The timestamp is the reservation store's Unix milliseconds. The store
+    /// checks any returned window with the same clock under its admission locks.
+    /// The driver retries selection if that time falls outside the window.
+    /// Replays use the saved reservation. By default, this returns the accounts
+    /// on the request with no time restriction. For a dynamically quoted model request under
     /// Shrink, the reserve and output limit are provisional. The store computes
     /// both from the locked balances of the selected and Run account chains.
     fn shared_budget_accounts(
@@ -735,6 +770,13 @@ pub trait Tool: Send + Sync {
         _input: &Value,
     ) -> impl std::future::Future<Output = Result<Amount>> + Send {
         async move { Ok(Amount::default()) }
+    }
+    /// Checks whether this tool can use the Runtime's control store.
+    /// The address identifies a live store allocation and must never be dereferenced.
+    /// A Sandbox tool must implement this check; the default refuses it, so a
+    /// wrapper that forwards only the execution cannot write to another store.
+    fn matches_control_store(&self, _store: *const ()) -> bool {
+        self.operation_kind() != OperationKind::Sandbox
     }
     /// Resource admission class; execution tools reserve Sandbox slots.
     fn operation_kind(&self) -> OperationKind {
@@ -1013,6 +1055,32 @@ pub trait RunStore: Send + Sync {
         terminal: Terminal,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+    /// End a Run from durable state after its latest claim expires. The host
+    /// authorizes the Run and supplies the current clock time. A different
+    /// worker or generation, or a still-live stored lease, returns
+    /// `OwnershipLost`. Closes unreleased sends at zero, including when they
+    /// are the only remaining reservations. After the pinned recovery window
+    /// ends, charges unresolved released sends at the greater of their pinned
+    /// reservations and valid, representable observations for each budget
+    /// dimension. Invalid and overflowing components are excluded from the
+    /// charge, and the evidence is retained on the attempt. The terminal Run
+    /// must have confirmed stop and cleanup, including any resource extension.
+    /// Released Sandbox attempts also require physical reclamation in the execution ledger.
+    /// A completed child's admission closes at zero after the store verifies
+    /// the child's terminal state, cleanup, and settlement in the transaction.
+    /// Existing terminal reasons survive. Repeating the call with the same
+    /// expired claim has no additional effect.
+    ///
+    /// Returns `Pending` when any outstanding attempt has sufficient evidence
+    /// for ordinary settlement or a late result awaiting reconciliation.
+    /// Stop, cleanup, execution reclamation,
+    /// and descendant Runs must be ready even when no reservations remain.
+    /// The transition leaves the Run and its reservations unchanged on failure.
+    fn terminate_at_reservation(
+        &self,
+        claim: &Claim,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
     fn finalize(
         &self,
         claim: &Claim,
@@ -1071,6 +1139,31 @@ pub trait BudgetAuthority: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Vec<Warning>>> + Send;
 }
 pub trait OperationStore: Send + Sync {
+    /// Samples the store clock used to select and validate shared budget windows.
+    fn budget_selection_time(&self) -> impl std::future::Future<Output = Result<u64>> + Send;
+
+    /// List late observations under a live claim. Verified results can be
+    /// adopted through `record` and settled against the original attempt.
+    fn late_results(
+        &self,
+        _claim: &Claim,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<Vec<LateResult>>> + Send {
+        async { Err(Error::Unsupported("late results".into())) }
+    }
+
+    /// Reject one identified late observation under a live claim. Rejection is
+    /// idempotent, preserves the original attempt and its accounting, and
+    /// remains effective if the stale worker repeats the same observation.
+    fn reject_late_result(
+        &self,
+        _claim: &Claim,
+        _observation: &LateResult,
+        _now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        async { Err(Error::Unsupported("late results".into())) }
+    }
+
     /// Atomic append or resolution under the operation and owner fence.
     fn approval(
         &self,
@@ -1154,7 +1247,8 @@ pub trait OperationStore: Send + Sync {
                 .await
         }
     }
-    /// Samples the reservation timestamp with the admission locks held.
+    /// Samples the runtime clock for the attempt timestamp and checks the
+    /// selection window with the store clock under the admission locks.
     /// A window mismatch returns SelectBudgetAgain and rolls back admission.
     /// An existing attempt uses its stored account set, timestamp and quote.
     fn begin_with(

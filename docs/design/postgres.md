@@ -48,8 +48,9 @@ retained bodies until they are removed. A rejected admission has no Run to end.
 
 Rerun `Store::initialize` on schema 13 before starting workers with this release.
 It installs the control columns and moves existing transcript purge markers from
-checkpoints into their Run rows. `PgStore::connect` checks the required columns
-and rejects a schema missing any of them.
+checkpoints into their Run rows. Migration `0011_late_result_rejection.sql`
+marks existing observations as awaiting review. `PgStore::connect` checks the
+required columns and rejects a schema missing any of them.
 
 ## Service capacity waits
 
@@ -238,7 +239,7 @@ Subsequent operations require privileges on their tables. For example, `get` nee
 | capacity_slots | Finite permits by scope and ordinal, with holder. Global, tenant, and Run scopes per operation kind and global and tenant queue scopes. Partial free-permit index and holder index |
 | queue_entries | Stable key, insertion sequence, tenant, priority, and deadline. Indexes for tenant/priority/order and deadline |
 | queue_tenants / queue_policy | Tenant candidates, last tenant, and consecutive priority selections. Used for dispatch ordering |
-| late_results | Append-only observations keyed by attempt, stale generation, worker, and digest, with time and original result |
+| late_results | Observations keyed by attempt, stale generation, worker, and digest, with time, result, and rejection status |
 | attempts.recovery | `settle_recovered` audit evidence, including prior usage, pricing, new usage, amount, and time. JSONB or NULL. `initialize` adds the column if absent and only locks for the addition |
 | attempts.superseded_by_outcome_retry | Separates settlement of an unknown attempt from selection of the logical result. |
 
@@ -309,7 +310,7 @@ Updates use a five-second lock timeout and a 30-second statement timeout.
 Disk loss, asynchronous failover and exactly-once effects against arbitrary
 external APIs remain outside the storage contract.
 
-`record` and `observe_result` from a stale owner durably append to `late_results` and return `OwnershipLost` without changing balances, slots, or success state. The current owner reconciles them. Recovery also finds terminal Runs with remaining slots, incomplete cleanup, or unsettled attempts.
+`record` and `observe_result` from a stale owner durably append to `late_results` and return `OwnershipLost` without changing balances, slots, or success state. Reservation closure reads unreviewed observations under the Run lock. The current claim holder can reconcile a verified result through `record` or reject an observation using `reject_late_result`. Recovery also finds terminal Runs with remaining slots, incomplete cleanup, or unsettled attempts.
 
 If `observe_result` saves a complete Applied or Failed result after verifying current ownership and Run/attempt attribution, dispatch and reconciliation reuse it before lookup. Completeness depends on the pinned request price and quantities and measured usage. Invalid usage is retained as evidence but cannot settle the attempt. Later valid lookup evidence can complete it. Different observations or records cannot replace a complete result, and `proven_unsent` and `mark_pending_send` reject resending it. Only `record` under a revalidated claim and permission settles all ancestors once. Stale `late_results` follow their separate reconciliation path. The DB and ControlStore are trusted, including DB administration.
 
@@ -360,7 +361,7 @@ These figures describe the selected test and can differ when the full suite runs
 
 ## 2e: Durable ExecutionLedger
 
-PgStore implements ExecutionLedger, and `0001.sql` creates `executions`. The ledger commits intent before external acquisition, independently of RunStore and OperationStore writes. If Sandbox admission and reservation committed but intent persistence did not, use the original operation identity to reconcile. Business success and settlement need their own receipts.
+PgStore implements `ExecutionStore` and supplies its own `ExecutionLedger` from the same database and schema that store Runs and reservations. `0001.sql` creates `executions`. The ledger commits intent before external acquisition, independently of RunStore and OperationStore writes. If Sandbox admission and reservation committed but intent persistence did not, use the original operation identity to reconcile. Business success and settlement need their own receipts.
 
 Owner, `context_operation`, and request are immutable. Indexed generated owner columns support tenant and Run lookup without loading all records. Insert is idempotent only for equal requests with the same primary key. CAS locks the target row and uses the shared `ExecutionRecord::advance` logic to verify revision, cancellation, observations, and the resource conditions and receipts. The transaction computes `reclaimed` from resources. `pending()` can query a partial index for unreclaimed rows. `resources` holds release conditions and confirmation, and `observation` holds the latest backend and cost evidence. Cancellation alone releases nothing.
 

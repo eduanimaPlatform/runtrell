@@ -138,7 +138,7 @@ pub(super) async fn poll_backend<A: std::future::Future<Output = Result<()>>>(
     }))
 }
 impl<
-    S: ControlStore,
+    S: ExecutionStore,
     M: ModelPort,
     T: Tool,
     P: Policy,
@@ -149,15 +149,15 @@ impl<
 {
     /// Explicit code demand only. Search/normal drive never invokes this path.
     /// Repeating the exact request reconciles the original environment, never starts a replacement.
-    pub async fn execute_backend<L: ExecutionLedger, B: ExecutionBackend>(
+    pub async fn execute_backend<B: ExecutionBackend>(
         &self,
         c: &Claim,
         key: &str,
         request: ExecutionRequest,
         reserve: Amount,
-        ledger: &L,
         backend: &B,
     ) -> Result<ExternalResult> {
+        let ledger = &self.store.execution_ledger();
         request.validate_input(&c.run)?;
         backend.supports(&request)?;
         let mut dispatch = DispatchRequest::new(
@@ -341,13 +341,13 @@ impl<
     }
 
     /// Cancels the Run and tracks the selected Sandbox separately from other I/O.
-    pub async fn cancel_backend<L: ExecutionLedger, B: ExecutionBackend>(
+    pub async fn cancel_backend<B: ExecutionBackend>(
         &self,
         c: &Claim,
         key: &str,
-        ledger: &L,
         backend: &B,
     ) -> Result<()> {
+        let ledger = &self.store.execution_ledger();
         let run = self.store.check(c, self.clock.now(), false).await?;
         let op = self
             .store
@@ -528,7 +528,7 @@ pub(super) async fn stop_revoked(
     Ok(())
 }
 
-pub async fn request_cancel<L: ExecutionLedger>(ledger: &L, c: &ToolContext) -> Result<()> {
+pub(super) async fn request_cancel<L: ExecutionLedger>(ledger: &L, c: &ToolContext) -> Result<()> {
     loop {
         let mut r = ledger.get(&c.claim.run, &c.operation).await?;
         let revision = r.revision;

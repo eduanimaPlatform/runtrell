@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.13.0-rc.23
+
+- Add `RunStore::terminate_at_reservation` for Runs whose execution definition
+  is unavailable. After the latest claim expires, close unsent reservations
+  at zero. After the recovery window ends and a terminal Run has confirmed
+  stop and cleanup, charge unresolved sends at the greater of their pinned
+  reservation and valid, representable usage for each budget dimension.
+  Validate primary usage and SVG author usage separately for that charge.
+  Preserve all receipts and observations, including invalid or overflowing
+  components. Attempts with sufficient evidence still use ordinary settlement.
+  This includes released resource extensions and Sandbox attempts with
+  confirmed physical reclamation.
+  Close child admission receipts at zero when the child Runs have finished
+  and settled. Release the associated permits in the same transaction.
+- Custom `RunStore` implementations must implement the new fenced, atomic
+  transition. Rerun PostgreSQL initialization to apply migration 0011, which
+  adds the late-result rejection marker required by `PgStore::connect`.
+
+- Execution APIs now obtain the ledger from the Run's `ExecutionStore`.
+  Remove ledger arguments from `Runtime::execute_backend`,
+  `Runtime::cancel_backend`, and `ExecutionTool::new`. Remove the ledger type
+  parameter from `ExecutionTool` and share the runtime's store `Arc` with the
+  registered tool. Forward `Tool::matches_control_store` in custom wrappers.
+  Use `ExecutionStore::execution_ledger` for ledger inspection and
+  reconciliation. The standalone `MemoryExecutionLedger` and the free
+  `request_cancel` function were removed.
+  Both `MemoryStore` and `PgStore` implement `ExecutionStore`.
+
 ## 0.13.0-rc.22
 
 - Detect PDF encryption only at active cross-reference tables and streams.

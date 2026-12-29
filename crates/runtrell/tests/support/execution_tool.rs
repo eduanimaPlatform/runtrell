@@ -54,12 +54,11 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
         .write(&access, "hidden", None, b"private")
         .await
         .unwrap();
-    let ledger = MemoryExecutionLedger::default();
+    let ledger = control.execution_ledger();
     let tool = ExecutionTool::new(
         control.clone(),
         workspace.clone(),
         access.clone(),
-        ledger.clone(),
         backend.clone(),
         (Allow, WallClock),
         ExecutionToolConfig {
@@ -73,20 +72,10 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
         },
     );
     assert!(tool.diagnostics().is_empty());
-    let context = ToolContext {
-        managed_send: None,
-        recovery_proof: None,
-        claim,
-        principal: "host".into(),
-        operation: "real-tool".into(),
-        attempt: 1,
-        deadline: Some(WallClock.now() + 30000),
-        permission: "execute".into(),
-        additional_permissions: vec![],
-        account_binding: "execution".into(),
-    };
     let input = json!({"program":{"Process":{"executable":"/bin/sh","args":["-c","test ! -e hidden && { IFS= read -r value < input; printf '%s' \"$value\" > output; printf executed; }"]}},"files":["input"],"outputs":["output"]});
-    let output = run_to_result(&tool, &context, &input).await;
+    let context = reserve_execution(&control, &claim, &tool, "real-tool", &input).await;
+    let result = run_to_result(&tool, &context, &input).await;
+    let output = settle_execution(&control, &context, result).await;
     assert_eq!(output["saved"], true, "{output}");
     assert_eq!(output["exit"], 0);
     assert_eq!(output["stdout"]["text"], "executed");
@@ -121,9 +110,6 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
     let descriptor = tool.descriptor();
     let control_record = control.get(&context.claim.run).await.unwrap();
     let account = control.account(&control_record.spec.account).await.unwrap();
-    let mut candidate = context.clone();
-    candidate.operation = "candidate-control".into();
-    candidate.deadline = Some(WallClock.now() + 30000);
     let forged = json!({"deadline": null, "budget": 100000, "allowed_tools": ["all"],
                        "validator": "candidate", "passed": true});
     let generated = json!({
@@ -131,7 +117,10 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
             format!("printf '%s' '{}' > control.json", forged)]}},
         "files":[], "outputs":["control.json"]
     });
-    let output = run_to_result(&tool, &candidate, &generated).await;
+    let mut candidate =
+        reserve_execution(&control, &claim, &tool, "candidate-control", &generated).await;
+    let result = run_to_result(&tool, &candidate, &generated).await;
+    let output = settle_execution(&control, &candidate, result).await;
     assert_eq!(output["saved"], true);
     let generated_files = workspace.snapshot(&access).await.unwrap();
     let file = generated_files
@@ -171,17 +160,28 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
     assert_eq!(after_account.reserved, account.reserved);
     let snapshot = generated_files;
 
-    let mut context = context;
-    context.operation = "interrupted-publication".into();
-    context.deadline = Some(WallClock.now() + 30000);
     let recovery_input = json!({
         "program":{"Process":{"executable":"/bin/sh","args":["-c",
             "printf first > candidate-output.txt; printf second > second-output.txt"]}},
         "files":[],
         "outputs":["candidate-output.txt","second-output.txt"]
     });
+    let context = reserve_execution(
+        &control,
+        &claim,
+        &tool,
+        "interrupted-publication",
+        &recovery_input,
+    )
+    .await;
     namespace.interrupt_next_publication();
-    let interrupted = run_to_result(&tool, &context, &recovery_input).await;
+    let ExternalResult::Applied {
+        output: interrupted,
+        ..
+    } = run_to_result(&tool, &context, &recovery_input).await
+    else {
+        panic!("interrupted publication did not return the retained result");
+    };
     assert_eq!(interrupted["saved"], false, "{interrupted}");
     assert_eq!(
         backend.lookup(&context).await.unwrap().unwrap().state,
@@ -202,12 +202,10 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
     assert_eq!(content_digest(body.bytes()), artifact.hash);
     let mut tool = tool;
     tool.workspace = reopened.clone();
-    let Lookup::Found(ExternalResult::Applied {
-        output: retried, ..
-    }) = tool.lookup(&context, recovery_input).await.unwrap()
-    else {
+    let Lookup::Found(result) = tool.lookup(&context, recovery_input).await.unwrap() else {
         panic!("stopped execution could not be recovered");
     };
+    let retried = settle_execution(&control, &context, result).await;
     assert_eq!(retried["saved"], true, "{retried}");
     assert_eq!(retried["artifact"], interrupted["artifact"]);
     let saved = reopened.snapshot(&access).await.unwrap();
@@ -228,7 +226,51 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
     }
 }
 
-async fn run_to_result(tool: &impl Tool, context: &ToolContext, input: &Value) -> Value {
+async fn reserve_execution(
+    control: &MemoryStore,
+    claim: &Claim,
+    tool: &impl Tool,
+    key: &str,
+    input: &Value,
+) -> ToolContext {
+    let descriptor = tool.descriptor();
+    let mut request = DispatchRequest::new(
+        key,
+        tool.operation_kind(),
+        &descriptor.name,
+        input.clone(),
+        descriptor.reserve,
+    );
+    request.account_binding.clone_from(&descriptor.account);
+    request.scope = Some(runtrell::file_tools::catalog_digest(&descriptor));
+    request.version = descriptor.version;
+    let now = WallClock.now();
+    let deadline = now + descriptor.timeout;
+    request.timeout = Some(descriptor.timeout);
+    let operation = control.begin(claim, request, now).await.unwrap();
+    control
+        .mark_pending_send(claim, &operation.id, None, now, None)
+        .await
+        .unwrap();
+    control
+        .begin_body(claim, &operation.id, &|| Ok(WallClock.now()))
+        .await
+        .unwrap();
+    ToolContext {
+        managed_send: None,
+        recovery_proof: None,
+        claim: claim.clone(),
+        principal: "host".into(),
+        operation: operation.id,
+        attempt: operation.request.attempt,
+        deadline: Some(deadline),
+        permission: descriptor.permission,
+        additional_permissions: vec![],
+        account_binding: descriptor.account,
+    }
+}
+
+async fn run_to_result(tool: &impl Tool, context: &ToolContext, input: &Value) -> ExternalResult {
     let mut result = tool.invoke(context, input.clone()).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         while matches!(result, ExternalResult::Accepted { .. }) {
@@ -240,6 +282,23 @@ async fn run_to_result(tool: &impl Tool, context: &ToolContext, input: &Value) -
     })
     .await
     .unwrap();
+    result
+}
+
+async fn settle_execution(
+    control: &MemoryStore,
+    context: &ToolContext,
+    result: ExternalResult,
+) -> Value {
+    control
+        .record(
+            &context.claim,
+            &context.operation,
+            result.clone(),
+            WallClock.now(),
+        )
+        .await
+        .unwrap();
     let ExternalResult::Applied { output, .. } = result else {
         panic!("execution did not return a result: {result:?}")
     };

@@ -2063,13 +2063,14 @@ mod tests {
         .unwrap()
     }
     async fn acquisition_crash(boundary: &str, name: &str) {
-        let c = crash_context();
+        let mut c = crash_context();
         let mut request = ExecutionRequest::process("/bin/sh", vec![]);
         request.limits.cpu_millis = Some(1000);
         request.limits.ram_bytes = Some(128 * 1024 * 1024);
         request.limits.pids = Some(32);
         request.limits.disk_bytes = Some(4 * 1024 * 1024);
         if let Ok(root) = std::env::var("RUNTRELL_ACQUISITION_CHILD_ROOT") {
+            c.claim.run.id = std::env::var("RUNTRELL_ACQUISITION_CHILD_RUN").unwrap();
             privileged_backend(Path::new(&root))
                 .acquire(&c, &request)
                 .await
@@ -2088,7 +2089,17 @@ mod tests {
         }
         // The parent ledger survives the backend child process. Pg ledger durability
         // is covered by the independent shared Memory/Pg contract suite.
-        let ledger = MemoryExecutionLedger::default();
+        let store = memory::MemoryStore::default();
+        let tenant = &c.claim.run.tenant;
+        let account = store
+            .create_account(tenant, Amount::new(1000, 1000), None)
+            .await
+            .unwrap();
+        c.claim.run = store
+            .start(RunSpec::new(tenant, "acquisition-crash", account, "test"))
+            .await
+            .unwrap();
+        let ledger = store.execution_ledger();
         let pending = ExecutionRecord::intent(&c, request.clone());
         ledger.insert(pending.clone()).await.unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2098,6 +2109,7 @@ mod tests {
                 &format!("execution::linux::tests::{name}"),
             ])
             .env("RUNTRELL_ACQUISITION_CHILD_ROOT", &root)
+            .env("RUNTRELL_ACQUISITION_CHILD_RUN", &c.claim.run.id)
             .env("RUNTRELL_ACQUISITION_CRASH", boundary)
             .output()
             .unwrap();

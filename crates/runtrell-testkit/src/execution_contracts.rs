@@ -6,37 +6,43 @@ use std::sync::atomic::Ordering;
 
 #[allow(async_fn_in_trait)]
 pub trait LedgerHarness {
-    type Ledger: ExecutionLedger;
+    type Store: ExecutionStore;
     async fn open() -> Self;
-    fn ledger(&self) -> &Self::Ledger;
-    async fn reopen(&self) -> Self::Ledger;
+    fn store(&self) -> &Self::Store;
+    async fn reopen(&self) -> Self::Store;
+    async fn sandbox_slots(store: &Self::Store) -> usize;
 }
-pub struct MemoryLedgerHarness(MemoryExecutionLedger);
+pub struct MemoryLedgerHarness(memory::MemoryStore);
 impl LedgerHarness for MemoryLedgerHarness {
-    type Ledger = MemoryExecutionLedger;
+    type Store = memory::MemoryStore;
     async fn open() -> Self {
-        Self(MemoryExecutionLedger::default())
+        Self(memory::MemoryStore::default())
     }
-    fn ledger(&self) -> &Self::Ledger {
+    fn store(&self) -> &Self::Store {
         &self.0
     }
-    async fn reopen(&self) -> Self::Ledger {
+    async fn reopen(&self) -> Self::Store {
         self.0.clone()
     }
+    async fn sandbox_slots(store: &Self::Store) -> usize {
+        store.slot_count(OperationKind::Sandbox).await
+    }
 }
-fn context() -> ToolContext {
+
+async fn context(store: &impl ExecutionStore) -> ToolContext {
+    let account = store
+        .create_account("t", Amount::new(1000, 1000), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "execution-ledger", account, "test"))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "w", 0, 1000).await.unwrap();
     ToolContext {
         managed_send: None,
         recovery_proof: None,
-        claim: Claim {
-            run: RunHandle {
-                tenant: "t".into(),
-                id: "r".into(),
-            },
-            worker: "w".into(),
-            generation: 1,
-            lease_until: 1000,
-        },
+        claim,
         principal: "host".into(),
         operation: "op".into(),
         attempt: 1,
@@ -46,13 +52,13 @@ fn context() -> ToolContext {
         account_binding: "host".into(),
     }
 }
-fn intent() -> ExecutionRecord {
-    ExecutionRecord::intent(&context(), ExecutionRequest::process("test-only", vec![]))
+fn intent(context: &ToolContext) -> ExecutionRecord {
+    ExecutionRecord::intent(context, ExecutionRequest::process("test-only", vec![]))
 }
 pub async fn identity<H: LedgerHarness>() {
     let h = H::open().await;
-    let l = h.ledger();
-    let mut r = intent();
+    let l = h.store().execution_ledger();
+    let mut r = intent(&context(h.store()).await);
     // Fixed workspace contents, not merely an opaque snapshot identifier.
     use runtrell::data::*;
     let w = DataStore::memory(StoragePolicy::default());
@@ -67,6 +73,7 @@ pub async fn identity<H: LedgerHarness>() {
     assert_eq!(l.insert(r.clone()).await.unwrap(), r);
     assert_eq!(l.insert(r.clone()).await.unwrap(), r);
     let reopened = h.reopen().await;
+    let reopened = reopened.execution_ledger();
     assert_eq!(
         reopened.get(&r.owner, &r.context_operation).await.unwrap(),
         r
@@ -86,13 +93,14 @@ pub async fn identity<H: LedgerHarness>() {
 }
 pub async fn cas_fences<H: LedgerHarness>() {
     let h = H::open().await;
-    let l = h.ledger();
-    let mut r = l.insert(intent()).await.unwrap();
+    let l = h.store().execution_ledger();
+    let mut r = l.insert(intent(&context(h.store()).await)).await.unwrap();
     r.cancel_requested = true;
     let saved = l.cas(0, r.clone()).await.unwrap();
     assert_eq!(saved.revision, 1);
     assert_eq!(l.cas(0, r).await.unwrap_err(), Error::Conflict);
     let other = h.reopen().await;
+    let other = other.execution_ledger();
     let mut current = other
         .get(&saved.owner, &saved.context_operation)
         .await
@@ -116,9 +124,9 @@ pub async fn cas_fences<H: LedgerHarness>() {
 }
 pub async fn resource_receipts<H: LedgerHarness>() {
     let h = H::open().await;
-    let l = h.ledger();
-    let c = context();
-    let mut r = l.insert(intent()).await.unwrap();
+    let l = h.store().execution_ledger();
+    let c = context(h.store()).await;
+    let mut r = l.insert(intent(&c)).await.unwrap();
     let mut o = Observation {
         execution: ExecutionRef {
             owner: c.claim.run,
@@ -153,7 +161,10 @@ pub async fn resource_receipts<H: LedgerHarness>() {
         l.cas(r.revision, rollback).await.unwrap_err(),
         Error::Conflict
     );
-    assert_eq!(h.reopen().await.pending().await.unwrap(), vec![r.clone()]);
+    assert_eq!(
+        h.reopen().await.execution_ledger().pending().await.unwrap(),
+        vec![r.clone()]
+    );
     o.released_resources.insert(Resource::Volume);
     r.observe(o.clone());
     r = l.cas(r.revision, r).await.unwrap();
@@ -162,22 +173,36 @@ pub async fn resource_receipts<H: LedgerHarness>() {
     r.observe(o);
     r = l.cas(r.revision, r).await.unwrap();
     assert!(r.reclaimed());
-    assert!(h.reopen().await.pending().await.unwrap().is_empty());
+    assert!(
+        h.reopen()
+            .await
+            .execution_ledger()
+            .pending()
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 pub async fn worker_restart<H: LedgerHarness>() {
     let h = H::open().await;
-    let c = context();
+    let c = context(h.store()).await;
     let b = FakeExecutionBackend::default();
-    let mut r = h.ledger().insert(intent()).await.unwrap();
+    let mut r = h
+        .store()
+        .execution_ledger()
+        .insert(intent(&c))
+        .await
+        .unwrap();
     let e = b.acquire(&c, &r.request).await.unwrap();
     b.start(&c, &e).await.unwrap();
     b.fail_cleanup.store(true, Ordering::SeqCst);
     assert_eq!(b.destroy(&c).await.unwrap_err(), Error::Storage);
     r.observe(b.lookup(&c).await.unwrap().unwrap());
-    r = h.ledger().cas(0, r).await.unwrap();
+    r = h.store().execution_ledger().cas(0, r).await.unwrap();
     let registry = b.registry.clone();
     drop(b);
-    let ledger = h.reopen().await;
+    let reopened = h.reopen().await;
+    let ledger = reopened.execution_ledger();
     drop(h);
     let backend = FakeExecutionBackend {
         registry,
@@ -203,12 +228,18 @@ pub async fn worker_restart<H: LedgerHarness>() {
 }
 pub async fn lost_registry<H: LedgerHarness>() {
     let h = H::open().await;
-    let c = context();
+    let c = context(h.store()).await;
     let b = FakeExecutionBackend::default();
-    let r = h.ledger().insert(intent()).await.unwrap();
+    let r = h
+        .store()
+        .execution_ledger()
+        .insert(intent(&c))
+        .await
+        .unwrap();
     b.acquire(&c, &r.request).await.unwrap();
     drop(b);
-    let ledger = h.reopen().await;
+    let reopened = h.reopen().await;
+    let ledger = reopened.execution_ledger();
     drop(h);
     let backend = FakeExecutionBackend::default();
     assert!(backend.lookup(&c).await.unwrap().is_none());
@@ -250,10 +281,22 @@ macro_rules! execution_ledger_contract_tests {
 
 /// Exercise dispatch settlement as well as inventory recovery using either ledger.
 pub async fn dispatch_restart<H: LedgerHarness>() {
-    use crate::{FakeModel, runtime};
+    use crate::{
+        BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
+    };
     use std::sync::Arc;
     let h = H::open().await;
-    let store = Arc::new(runtrell::memory::MemoryStore::default());
+    let runtime = |store| Runtime {
+        store,
+        model: FakeModel::default(),
+        tools: Vec::<BusinessTool>::new(),
+        policy: FakePolicy::default(),
+        clock: TestClock::default(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let store = h.reopen().await;
+    let store = Arc::new(store);
     let account = store
         .create_account("t", Amount::new(1000, 1000), None)
         .await
@@ -263,40 +306,35 @@ pub async fn dispatch_restart<H: LedgerHarness>() {
         .await
         .unwrap();
     let claim = store.claim(&run, "worker", 0, 10000).await.unwrap();
-    let rt = runtime(store.clone(), FakeModel::default(), vec![]);
+    let rt = runtime(store.clone());
     let b = FakeExecutionBackend::default();
     b.fail_cleanup.store(true, Ordering::SeqCst);
     let request = ExecutionRequest::process("test-only", vec![]);
     assert_eq!(
-        rt.execute_backend(
-            &claim,
-            "code",
-            request.clone(),
-            Amount::new(0, 100),
-            h.ledger(),
-            &b
-        )
-        .await
-        .unwrap(),
+        rt.execute_backend(&claim, "code", request.clone(), Amount::new(0, 100), &b)
+            .await
+            .unwrap(),
         crate::ambiguous_fixture()
     );
     assert_eq!(
         store.account(&account).await.unwrap().reserved.micro_usd,
         100
     );
-    let before = h.ledger().pending().await.unwrap();
+    let before = store.execution_ledger().pending().await.unwrap();
     assert_eq!(before.len(), 1);
     let registry = b.registry.clone();
     drop(b);
     drop(rt);
-    let ledger = h.reopen().await;
+    drop(store);
+    let store = Arc::new(h.reopen().await);
     drop(h);
+    let ledger = store.execution_ledger();
     assert_eq!(ledger.pending().await.unwrap(), before);
     let backend = FakeExecutionBackend {
         registry,
         ..Default::default()
     };
-    let rt = runtime(store.clone(), FakeModel::default(), vec![]);
+    let rt = runtime(store.clone());
     for _ in 0..2 {
         assert!(matches!(
             rt.execute_backend(
@@ -304,7 +342,6 @@ pub async fn dispatch_restart<H: LedgerHarness>() {
                 "code",
                 request.clone(),
                 Amount::new(0, 100),
-                &ledger,
                 &backend
             )
             .await
@@ -313,7 +350,7 @@ pub async fn dispatch_restart<H: LedgerHarness>() {
         ));
     }
     assert!(ledger.pending().await.unwrap().is_empty());
-    assert_eq!(store.slot_count(OperationKind::Sandbox).await, 0);
+    assert_eq!(H::sandbox_slots(&store).await, 0);
     assert_eq!(store.account(&account).await.unwrap().reserved.micro_usd, 0);
     assert_eq!(store.list_operations(&run).await.unwrap().len(), 1);
 }

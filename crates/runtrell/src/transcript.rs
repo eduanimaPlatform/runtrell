@@ -100,10 +100,13 @@ impl Operation {
     pub fn transcript_purge_ready(&self) -> bool {
         self.settled
             && !self.unknown_usage
-            && (matches!(
+            && matches!(
                 self.state,
-                OperationState::Applied | OperationState::Failed | OperationState::StorageByteLimit
-            ) || self.is_superseded_unknown_model())
+                OperationState::Applied
+                    | OperationState::Failed
+                    | OperationState::StorageByteLimit
+                    | OperationState::Unknown
+            )
     }
 
     #[doc(hidden)]

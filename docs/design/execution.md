@@ -40,7 +40,7 @@ The wall watchdog depends on the host scheduler. Failed process startup never fa
 
 ## Resource ledger and credentials
 
-CPU and PID require confirmed stop. Memory requires verified reclamation, including unmount and cgroup deletion for Linux tmpfs. Disk and Volume require deletion, and ExternalCost requires a cost receipt. Dropping a future, expiry, or Run cancellation alone releases nothing. Environments are never reassigned across Runs. Backend and ledger state can be queried independently, and reconciliation after interrupted cleanup is idempotent.
+CPU and PID require confirmed stop. Memory requires verified reclamation, including unmount and cgroup deletion for Linux tmpfs. Disk and Volume require deletion. ExternalCost is released by a cost receipt or, after physical reclamation, by [closing the attempt against its reservation and retained usage](api.md). The latter preserves the original cost observation. Dropping a future, expiry, or Run cancellation alone releases nothing. Environments are never reassigned across Runs. Backend and ledger state can be queried independently, and reconciliation after interrupted cleanup is idempotent.
 
 Setup, dependency acquisition, and installers follow ordinary execution requirements, reservations, deadlines, and network policy. The initial backends deny network access and pass no credentials, stdin, or TTY. Interactive requests are rejected. A program that waits despite null stdin reaches its wall timeout. The child gets a cleared environment with private `HOME`, `TMPDIR`, and `PATH` values. There is no shared cache or API for passing broad tenant or administrator secrets.
 
@@ -65,7 +65,11 @@ Seatbelt forbids nested isolation in restricted macOS environments, returning `s
 
 With `RLIMIT_FSIZE=4096`, a single 8192-byte write stopped at 4096 bytes with SIGXFSZ. A finite probe with 512 appends of 64 bytes wrote 32768 bytes and exited successfully. macOS therefore rejects per-file limits. A separate busy-loop test with a one-second CPU limit and five-second wall watchdog stopped the loop.
 
-MemoryExecutionLedger and PgStore implement ExecutionLedger. See [PostgreSQL](postgres.md) for its schema and transaction boundaries. The ledger stores the owning Run, operation, pinned request including runtime and Workspace input, revision, cancellation request, latest observation, and per-resource release conditions and receipts. `pending()` returns unreclaimed rows. CAS rejects altered requests or conditions, rolled-back cancellation or receipts, different resource identities, and stale revisions.
+`Runtime::execute_backend` and `Runtime::cancel_backend` obtain execution records from the runtime's `ExecutionStore`. Pass a clone of the runtime's store `Arc` to `ExecutionTool::new` for registered execution. The driver rejects a mismatched store before invoking, reconciling, or cancelling the tool.
+
+Use `ExecutionStore::execution_ledger` to inspect or reconcile records through their owning store. The memory ledger shares the store's transaction lock. The PostgreSQL ledger uses the same database and schema as the Run store. Reservation settlement and transcript purge check those records for unreclaimed executions. See [PostgreSQL](postgres.md) for its transaction boundaries.
+
+The ledger stores the owning Run, operation, pinned request including runtime and Workspace input, revision, cancellation request, latest observation, and per-resource release conditions and receipts. `pending()` returns unreclaimed rows. CAS rejects altered requests or conditions, rolled-back cancellation or receipts, different resource identities, and stale revisions.
 
 ## Backend rediscovery contract
 

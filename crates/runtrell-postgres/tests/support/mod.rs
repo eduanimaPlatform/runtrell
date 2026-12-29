@@ -125,6 +125,9 @@ impl RunStore for TestPg {
     async fn terminate(&self, claim: &Claim, terminal: Terminal, now: u64) -> Result<()> {
         self.0.terminate(claim, terminal, now).await
     }
+    async fn terminate_at_reservation(&self, claim: &Claim, now: u64) -> Result<()> {
+        self.0.terminate_at_reservation(claim, now).await
+    }
     async fn finalize(&self, claim: &Claim, completion: Completion, now: u64) -> Result<()> {
         self.0.finalize(claim, completion, now).await
     }

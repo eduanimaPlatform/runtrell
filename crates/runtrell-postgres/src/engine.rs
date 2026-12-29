@@ -677,6 +677,38 @@ impl RunStore for PgStore {
         self.commit(tx).await?;
         Ok(())
     }
+    async fn terminate_at_reservation(&self, c: &Claim, now: u64) -> Result<()> {
+        self.tx(Scope::Run(&c.run, Mode::SettleClose), |s| {
+            let mut run = settlement_owner(s, c)?;
+            if run
+                .owner
+                .as_ref()
+                .is_some_and(|owner| now < owner.lease_until)
+            {
+                return Err(Error::OwnershipLost);
+            }
+            let slots = runtrell::budget::close_unresolved_run(
+                &mut run,
+                &mut s.operations,
+                &mut s.accounts,
+                |id| s.unreviewed_late_attempts.contains(id),
+                |child| s.ready_settlement_children.contains(child),
+                now,
+            )?;
+            if !slots.is_empty() {
+                for id in slots {
+                    s.slots.remove(&id);
+                }
+                *get_mut(s, &c.run)? = run;
+                refresh_settlement(s, &c.run);
+                s.slots
+                    .remove(&format!("active:{}:{}", c.run.tenant, c.run.id));
+                s.queue.retain(|e| e.key != key(&c.run));
+            }
+            Ok(())
+        })
+        .await
+    }
     async fn finalize(&self, c: &Claim, completion: Completion, now: u64) -> Result<()> {
         let mut tx = self
             .pool
@@ -1177,6 +1209,42 @@ impl PgStore {
 impl OperationStore for PgStore {
     async fn budget_selection_time(&self) -> Result<u64> {
         crate::persistence::reservation_clock(&self.pool).await
+    }
+
+    async fn late_results(&self, c: &Claim, now: u64) -> Result<Vec<LateResult>> {
+        PgStore::late_results(self, c, now).await
+    }
+
+    async fn reject_late_result(
+        &self,
+        c: &Claim,
+        observation: &LateResult,
+        now: u64,
+    ) -> Result<()> {
+        let mut tx = self.execution_write().await?;
+        let s = Box::pin(self.load(&mut tx, Scope::Run(&c.run, Mode::Bare), true)).await?;
+        if fence(&s, c, now, false)?.transcript_purged() {
+            return Err(Error::Closed);
+        }
+        let updated = sqlx::query(&format!(
+            "UPDATE {schema}.late_results l SET rejected=true FROM {schema}.attempts a
+             WHERE l.operation=a.id AND a.tenant=$1 AND a.run_id=$2 AND NOT a.retired
+             AND l.operation=$3 AND l.generation=$4 AND l.worker=$5 AND l.digest=$6",
+            schema = self.schema,
+        ))
+        .bind(&c.run.tenant)
+        .bind(&c.run.id)
+        .bind(&observation.operation)
+        .bind(observation.generation.to_string())
+        .bind(&observation.worker)
+        .bind(&observation.digest)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| storage("PgStore::reject_late_result", e))?;
+        if updated.rows_affected() == 0 {
+            return Err(Error::NotFound);
+        }
+        self.commit(tx).await
     }
 
     async fn record_lookup_failure(

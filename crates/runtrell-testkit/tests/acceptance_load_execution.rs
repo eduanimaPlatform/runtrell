@@ -89,10 +89,10 @@ async fn rejects_recycled_execution(same_owner: bool) {
     let rt = runtime(store.clone(), FakeModel::default(), vec![]);
     let backend = FakeExecutionBackend::default();
     backend.lose.store(true, Ordering::SeqCst);
-    let ledger = MemoryExecutionLedger::default();
+    let ledger = store.execution_ledger();
     let reserve = Amount::new(0, 100);
     let unresolved = rt
-        .execute_backend(&old, "code", request(), reserve, &ledger, &backend)
+        .execute_backend(&old, "code", request(), reserve, &backend)
         .await
         .unwrap();
     assert_eq!(unresolved, ambiguous_fixture());
@@ -160,7 +160,7 @@ async fn rejects_recycled_execution(same_owner: bool) {
         same_owner,
     };
     let after = rt
-        .execute_backend(&current, "code", request(), reserve, &ledger, &recycled)
+        .execute_backend(&current, "code", request(), reserve, &recycled)
         .await;
     assert_eq!(after, Err(Error::UsageUnknown));
     assert_eq!(
@@ -187,7 +187,7 @@ async fn rejects_recycled_execution(same_owner: bool) {
     );
 
     let result = rt
-        .execute_backend(&current, "code", request(), reserve, &ledger, &backend)
+        .execute_backend(&current, "code", request(), reserve, &backend)
         .await
         .unwrap();
     assert!(
@@ -216,21 +216,14 @@ async fn sandbox_capacity_is_held_during_acquisition_and_unconfirmed_cleanup() {
     let (stopping, _) = run(&store, "stopping").await;
     let (other, _) = run(&store, "contender").await;
     let rt = runtime(store.clone(), FakeModel::default(), vec![]);
-    let ledger = MemoryExecutionLedger::default();
+    let ledger = store.execution_ledger();
     let backend = FakeExecutionBackend::default();
     backend.create_late.store(true, Ordering::SeqCst);
     let reserve = Amount::new(0, 100);
     let stop_backend = FakeExecutionBackend::default();
     stop_backend.fail_cleanup.store(true, Ordering::SeqCst);
     let _ = rt
-        .execute_backend(
-            &stopping,
-            "code",
-            request(),
-            reserve,
-            &ledger,
-            &stop_backend,
-        )
+        .execute_backend(&stopping, "code", request(), reserve, &stop_backend)
         .await;
     let stop_op = store
         .operation(&stopping.run, "code")
@@ -241,8 +234,7 @@ async fn sandbox_capacity_is_held_during_acquisition_and_unconfirmed_cleanup() {
     assert!(pending.resources[&Resource::Cpu].released);
     assert!(!pending.reclaimed());
     assert_eq!(store.slot_count(OperationKind::Sandbox).await, 1);
-    let mut acquiring =
-        pin!(rt.execute_backend(&claim, "code", request(), reserve, &ledger, &backend));
+    let mut acquiring = pin!(rt.execute_backend(&claim, "code", request(), reserve, &backend));
     assert!(
         acquiring
             .as_mut()
@@ -251,13 +243,11 @@ async fn sandbox_capacity_is_held_during_acquisition_and_unconfirmed_cleanup() {
     );
     assert_eq!(store.slot_count(OperationKind::Sandbox).await, 2);
     assert_eq!(
-        rt.execute_backend(&other, "code", request(), reserve, &ledger, &backend)
+        rt.execute_backend(&other, "code", request(), reserve, &backend)
             .await,
         Err(Error::Backpressure)
     );
-    rt.cancel_backend(&claim, "code", &ledger, &backend)
-        .await
-        .unwrap();
+    rt.cancel_backend(&claim, "code", &backend).await.unwrap();
     assert_eq!(store.get(&claim.run).await.unwrap().stop, Progress::Unknown);
     assert_eq!(store.account(&account).await.unwrap().reserved, reserve);
     assert_eq!(store.slot_count(OperationKind::Sandbox).await, 2);
@@ -271,12 +261,12 @@ async fn sandbox_capacity_is_held_during_acquisition_and_unconfirmed_cleanup() {
     assert!(!record.resources[&Resource::Disk].released);
     assert_eq!(store.slot_count(OperationKind::Sandbox).await, 2);
     assert_eq!(
-        rt.execute_backend(&other, "code", request(), reserve, &ledger, &backend)
+        rt.execute_backend(&other, "code", request(), reserve, &backend)
             .await,
         Err(Error::Backpressure)
     );
     // Control work still progresses while both Sandbox permits are held.
-    rt.cancel_backend(&stopping, "code", &ledger, &stop_backend)
+    rt.cancel_backend(&stopping, "code", &stop_backend)
         .await
         .unwrap();
     assert!(
@@ -288,15 +278,13 @@ async fn sandbox_capacity_is_held_during_acquisition_and_unconfirmed_cleanup() {
     );
     assert_eq!(store.slot_count(OperationKind::Sandbox).await, 1);
     assert!(matches!(
-        rt.execute_backend(&other, "code", request(), reserve, &ledger, &backend)
+        rt.execute_backend(&other, "code", request(), reserve, &backend)
             .await
             .unwrap(),
         ExternalResult::Applied { .. }
     ));
     assert_eq!(store.slot_count(OperationKind::Sandbox).await, 1);
-    rt.cancel_backend(&claim, "code", &ledger, &backend)
-        .await
-        .unwrap();
+    rt.cancel_backend(&claim, "code", &backend).await.unwrap();
     assert!(ledger.get(&claim.run, &op.id).await.unwrap().reclaimed());
     assert_eq!(
         store.account(&account).await.unwrap().reserved,

@@ -15,6 +15,11 @@ async fn two_stores() -> (Arc<PgStore>, Arc<PgStore>) {
 }
 
 async fn stores_with_capacity(capacity: Capacity) -> (Arc<PgStore>, Arc<PgStore>) {
+    let (store, reopen) = store_and_reopen(capacity).await;
+    (store, reopen().await)
+}
+
+async fn store_and_reopen(capacity: Capacity) -> (Arc<PgStore>, impl AsyncFn() -> Arc<PgStore>) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
     let schema = format!("settlement_{}", uuid::Uuid::new_v4().simple());
     let first = runtrell_postgres::pool_options()
@@ -32,12 +37,118 @@ async fn stores_with_capacity(capacity: Capacity) -> (Arc<PgStore>, Arc<PgStore>
         .connect(&url)
         .await
         .unwrap();
-    let restarted = Arc::new(
-        PgStore::initialize(second, &schema, capacity)
-            .await
-            .unwrap(),
-    );
-    (store, restarted)
+    let reopen = async move || {
+        Arc::new(
+            PgStore::connect(second.clone(), &schema, capacity.clone())
+                .await
+                .unwrap(),
+        )
+    };
+    (store, reopen)
+}
+
+#[test]
+fn terminate_at_reservation() {
+    use runtrell::data::{Access, DataStore, Namespace, StoragePolicy, WorkspaceStore};
+
+    support::block_on(async {
+        let (store, runs) = {
+            let _outcomes = runtrell::test_outcomes::guard();
+            let (store, restarted) = two_stores().await;
+            let active = settlement_contracts::terminate_at_reservation(
+                store.clone(),
+                restarted.clone(),
+                false,
+            )
+            .await;
+            let terminal =
+                settlement_contracts::terminate_at_reservation(store.clone(), restarted, true)
+                    .await;
+            (store, [active, terminal])
+        };
+        let payloads = DataStore::memory(StoragePolicy::default());
+        for run in runs {
+            let access = Access::owner(Namespace {
+                owner: run.clone(),
+                agent: "agent".into(),
+            });
+            payloads
+                .write(&access, "draft.txt", None, b"retained draft")
+                .await
+                .unwrap();
+            store.erase_run(&run, &payloads, 20_002).await.unwrap();
+            assert_eq!(
+                store.erasure_status(&run).await.unwrap(),
+                Some(runtrell_postgres::RunErasureState::Done)
+            );
+            assert_eq!(store.get(&run).await, Err(Error::Closed));
+            assert_eq!(
+                payloads.list(&access, None, 1).await.unwrap_err(),
+                Error::Closed
+            );
+        }
+    });
+}
+
+#[test]
+fn reservation_closure_preserves_late_result() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(async {
+        let (first, reopened) = two_stores().await;
+        for reject in [false, true] {
+            settlement_contracts::reservation_closure_preserves_late_result(
+                first.clone(),
+                reopened.clone(),
+                reject,
+            )
+            .await;
+        }
+    });
+}
+
+#[test]
+fn reservation_closure_checks_empty_run() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(async {
+        settlement_contracts::reservation_closure_checks_empty_run(two_stores().await.0).await
+    });
+}
+
+#[test]
+fn reservation_closure_waits_for_execution_reclamation() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(async {
+        let (store, _) = two_stores().await;
+        settlement_contracts::reservation_closure_waits_for_execution_reclamation(store.as_ref())
+            .await;
+    });
+}
+
+#[test]
+fn reservation_closure_preserves_partial_usage() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(async {
+        settlement_contracts::reservation_closure_preserves_partial_usage(two_stores().await.0)
+            .await;
+    });
+}
+
+#[test]
+fn reservation_closure_after_usage_window() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(async {
+        let capacity = settlement_contracts::reservation_closure_usage_window_capacity();
+        let (first, reopen) = store_and_reopen(capacity).await;
+        settlement_contracts::reservation_closure_after_usage_window(first.as_ref(), reopen).await;
+    });
+}
+
+#[test]
+fn reservation_closure_with_no_send() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(async {
+        settlement_contracts::reservation_closure_with_no_send(two_stores().await.0).await;
+    });
 }
 
 #[test]
@@ -74,12 +185,10 @@ fn wait_follows_the_lookup_window() {
 }
 
 #[test]
-fn initialize_adds_the_audit_column_to_an_existing_runtime_and_connect_requires_it() {
+fn initialize_adds_settlement_columns_to_an_existing_runtime_and_connect_requires_them() {
     let _outcomes = runtrell::test_outcomes::guard();
     support::block_on(async {
         let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
-        let (store, _) = two_stores().await;
-        let _ = store;
         let pool = runtrell_postgres::pool_options()
             .max_connections(2)
             .connect(&url)
@@ -89,26 +198,28 @@ fn initialize_adds_the_audit_column_to_an_existing_runtime_and_connect_requires_
         PgStore::initialize(pool.clone(), &schema, Capacity::default())
             .await
             .unwrap();
-        // A runtime created before the column existed.
-        sqlx::query(&format!(
-            "ALTER TABLE \"{schema}\".attempts DROP COLUMN recovery"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
+        for (table, column) in [("attempts", "recovery"), ("late_results", "rejected")] {
+            // Recreate the table layout before this column was installed.
+            sqlx::query(&format!(
+                "ALTER TABLE \"{schema}\".{table} DROP COLUMN {column}"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                PgStore::connect(pool.clone(), &schema, Capacity::default())
+                    .await
+                    .err(),
+                Some(Error::NotFound)
+            );
+            PgStore::initialize(pool.clone(), &schema, Capacity::default())
+                .await
+                .unwrap();
             PgStore::connect(pool.clone(), &schema, Capacity::default())
                 .await
-                .err(),
-            Some(Error::NotFound)
-        );
-        PgStore::initialize(pool.clone(), &schema, Capacity::default())
-            .await
-            .unwrap();
-        PgStore::connect(pool.clone(), &schema, Capacity::default())
-            .await
-            .unwrap();
-        // Re-running initialization is a no-op for the existing column.
+                .unwrap();
+        }
+        // Re-running initialization is a no-op for the existing columns.
         PgStore::initialize(pool, &schema, Capacity::default())
             .await
             .unwrap();
@@ -323,5 +434,47 @@ fn completed_sends_release_shared_capacity_before_budget_settlement() {
             }
             assert_eq!(second.slot_count(OperationKind::Model).await.unwrap(), 0);
         }
+    });
+}
+
+#[test]
+fn reservation_closure_reclaimed_sandbox() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(async {
+        let (first, reopened) = two_stores().await;
+        settlement_contracts::reservation_closure_reclaimed_sandbox(
+            first.as_ref(),
+            reopened.as_ref(),
+        )
+        .await;
+    });
+}
+
+#[test]
+fn reservation_closure_resource_extension() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(async {
+        let (first, reopened) = two_stores().await;
+        settlement_contracts::reservation_closure_resource_extension(
+            first.as_ref(),
+            reopened.as_ref(),
+        )
+        .await;
+    });
+}
+
+#[test]
+fn reservation_closure_child_receipts() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    support::block_on(async {
+        let mut capacity = Capacity::default();
+        capacity.global.insert(OperationKind::ChildRun, 2);
+        let (first, reopened) = stores_with_capacity(capacity).await;
+        settlement_contracts::reservation_closure_child_receipts(
+            first.as_ref(),
+            reopened.as_ref(),
+            || reopened.fail_next_write(),
+        )
+        .await;
     });
 }

@@ -362,37 +362,238 @@ pub fn settle_superseded_model(
             return Ok(());
         }
     }
-    let amount = original.request.reserve;
-    let quantities = &original.request.quantities;
-    for id in &original.budget_accounts {
-        let account = accounts.get_mut(id).ok_or(Error::NotFound)?;
-        if amount.exceeds(account.reserved) {
-            return Err(Error::Conflict);
-        }
-        account.unknown = account.unknown.checked_sub(1).ok_or(Error::Conflict)?;
-        account.reserved = account.reserved.subtract(amount);
-        account.used = account.used.checked_add(amount)?;
-        account
-            .settle_quantity_usage(quantities, quantities)
-            .map_err(|error| {
-                if error == Error::UsageUnknown {
-                    Error::ReservationDenied
-                } else {
-                    error
-                }
-            })?;
-        if account.reached() {
-            account.exhausted = true;
-        }
-    }
-    original.settled = true;
-    original.unknown_usage = false;
+    let quantities = original.request.quantities.clone();
+    original.charge_reservation(accounts, original.request.reserve, &quantities)?;
     original.unsettled_result = None;
     original.usage_observations.clear();
     Ok(())
 }
 
+/// Stage closure under the Run fence in a transaction. Returns the attempt
+/// slots to release. The caller verifies descendant readiness and execution
+/// reclamation even when no slots are released, and closes Sandbox costs in
+/// the execution ledger in the same transaction.
+#[doc(hidden)]
+pub fn close_unresolved_run(
+    run: &mut RunRecord,
+    operations: &mut BTreeMap<String, Operation>,
+    accounts: &mut BTreeMap<String, Account>,
+    has_late_result: impl Fn(&str) -> bool,
+    child_ready: impl Fn(&RunHandle) -> bool,
+    now: u64,
+) -> Result<Vec<String>> {
+    let terminal = matches!(run.state, RunState::Terminal(_));
+    let cleanup_confirmed =
+        terminal && run.stop == Progress::Confirmed && run.cleanup == Progress::Confirmed;
+    let settled_unknown_send = operations.values().any(|op| {
+        op.run == run.handle
+            && op.settled
+            && op.state == OperationState::Unknown
+            && op.send_count > 0
+    });
+    let mut outstanding = operations
+        .values_mut()
+        .filter(|op| op.run == run.handle && !op.settled)
+        .peekable();
+    if !terminal && outstanding.peek().is_none() {
+        return Err(Error::Conflict);
+    }
+    if (settled_unknown_send && !cleanup_confirmed)
+        || [&run.stop, &run.cleanup]
+            .into_iter()
+            .any(|p| !matches!(p, Progress::Confirmed | Progress::NotRequired))
+    {
+        return Err(Error::Pending("operation cleanup".into()));
+    }
+
+    let mut slots = Vec::new();
+    for op in outstanding {
+        if has_late_result(&op.id) {
+            return Err(Error::Pending("operation settlement".into()));
+        }
+        if op.before_body() {
+            // A re-admitted attempt can still carry evidence of its previous send.
+            if op.usage_receipt.is_some()
+                || !op.usage_observations.is_empty()
+                || matches!(
+                    op.preferred_result(),
+                    Some(ExternalResult::Applied { .. } | ExternalResult::Failed { .. })
+                )
+            {
+                return Err(Error::Pending("operation settlement".into()));
+            }
+            op.settle_before_body(run, accounts, now, &CloseReason::RunEnded)?;
+        } else if op.request.kind == OperationKind::ChildRun {
+            let child = op.child_handle()?;
+            if !child_ready(&child) {
+                return Err(Error::Pending("child Run cleanup".into()));
+            }
+            // Admission holds a child permit and makes no budget reservation.
+            op.state = OperationState::Applied;
+            op.result = Some(crate::driver::child_result(&child));
+            op.settled = true;
+            op.finished_at = Some(now);
+        } else {
+            // The Run fence prevents new work after terminal stop and cleanup
+            // are confirmed. Financial closure supplies no physical evidence.
+            if !cleanup_confirmed {
+                return Err(Error::Pending("operation cleanup".into()));
+            }
+            op.close_unresolved_send(accounts, now)?;
+        }
+        slots.push(op.id.clone());
+    }
+
+    if !slots.is_empty() {
+        if !terminal {
+            run.state = RunState::Terminal(Terminal::OutcomeUnknown(
+                "operation outcome unresolved".into(),
+            ));
+        }
+        run.revision = run.revision.checked_add(1).ok_or(Error::Conflict)?;
+    }
+    Ok(slots)
+}
+
 impl Operation {
+    /// Close usage after the recovery window under the Run fence and transaction.
+    fn close_unresolved_send(
+        &mut self,
+        accounts: &mut BTreeMap<String, Account>,
+        now: u64,
+    ) -> Result<()> {
+        if !self.request.kind.uses_send_slot() && self.request.kind != OperationKind::Sandbox {
+            return Err(Error::Pending("operation cleanup".into()));
+        }
+        if self.retired || self.settled || self.send_count == 0 || self.body_admission.is_some() {
+            return Err(Error::Conflict);
+        }
+        if !matches!(
+            self.state,
+            OperationState::Sent
+                | OperationState::Accepted
+                | OperationState::Unknown
+                | OperationState::Applied
+                | OperationState::Failed
+        ) || self.request.recovery_until.is_some_and(|until| now < until)
+        {
+            return Err(Error::Pending("operation settlement".into()));
+        }
+        let results = self.result.iter().chain(&self.unsettled_result);
+        let can_settle = |result: &ExternalResult| {
+            result.validate_evidence().is_ok()
+                && result.validate_adapter_claims().is_ok()
+                && self
+                    .request
+                    .settlement_result(result)
+                    .is_ok_and(|amount| amount.is_some())
+                && self.settlement_allowance(result, now).is_ok()
+        };
+        if results.clone().any(can_settle)
+            || self
+                .storage_limit_result()
+                .ok()
+                .flatten()
+                .as_ref()
+                .is_some_and(can_settle)
+        {
+            return Err(Error::Pending("operation settlement".into()));
+        }
+
+        let mut amount = self.request.reserve;
+        let mut quantities = self.request.quantities.clone();
+        let observations =
+            self.usage_receipt
+                .as_deref()
+                .into_iter()
+                .chain(&self.usage_observations)
+                .chain(results.filter_map(|result| match result {
+                    ExternalResult::Applied { usage, .. }
+                    | ExternalResult::Failed { usage, .. } => Some(usage),
+                    _ => None,
+                }));
+        for usage in observations {
+            let mut reported = Amount::default();
+            if usage.issue != Some(UsageIssue::Invalid) {
+                if usage
+                    .validate_subsets(
+                        usage.input.unwrap_or(u64::MAX),
+                        usage.output.unwrap_or(u64::MAX),
+                    )
+                    .is_ok()
+                {
+                    reported.tokens = usage
+                        .input
+                        .unwrap_or(0)
+                        .checked_add(usage.output.unwrap_or(0))
+                        .unwrap_or(0);
+                    if usage.issue != Some(UsageIssue::ArithmeticOverflow) {
+                        reported.micro_usd = usage.micro_usd.unwrap_or(0);
+                    }
+                }
+                for (key, value) in &usage.quantities {
+                    let used = quantities.entry(key.clone()).or_default();
+                    *used = (*used).max(*value);
+                }
+            }
+            if let Some(svg) = &usage.svg_usage {
+                // The author bill contributes only where it can be added to
+                // the independently measured primary bill.
+                if let Ok(tokens) = svg.token_total()
+                    && let Some(total) = reported.tokens.checked_add(tokens)
+                {
+                    reported.tokens = total;
+                }
+                if let Ok(cost) = svg.cost()
+                    && let Some(total) = reported.micro_usd.checked_add(cost)
+                {
+                    reported.micro_usd = total;
+                }
+            }
+            amount.tokens = amount.tokens.max(reported.tokens);
+            amount.micro_usd = amount.micro_usd.max(reported.micro_usd);
+        }
+        self.charge_reservation(accounts, amount, &quantities)?;
+        self.state = OperationState::Unknown;
+        self.finished_at = Some(now);
+        Ok(())
+    }
+
+    fn charge_reservation(
+        &mut self,
+        accounts: &mut BTreeMap<String, Account>,
+        amount: Amount,
+        quantities: &BTreeMap<String, u64>,
+    ) -> Result<()> {
+        let reserved = self.request.reserve;
+        for id in &self.budget_accounts {
+            let account = accounts.get_mut(id).ok_or(Error::NotFound)?;
+            if reserved.exceeds(account.reserved) {
+                return Err(Error::Conflict);
+            }
+            if self.unknown_usage {
+                account.unknown = account.unknown.checked_sub(1).ok_or(Error::Conflict)?;
+            }
+            account.reserved = account.reserved.subtract(reserved);
+            account.used = account.used.checked_add(amount)?;
+            account
+                .settle_quantity_usage(&self.request.quantities, quantities)
+                .map_err(|error| {
+                    if error == Error::UsageUnknown {
+                        Error::ReservationDenied
+                    } else {
+                        error
+                    }
+                })?;
+            if account.reached() || self.request.managed_overrun(amount) {
+                account.exhausted = true;
+            }
+        }
+        self.settled = true;
+        self.unknown_usage = false;
+        Ok(())
+    }
+
     /// A Model or Compaction attempt with an unknown outcome and a separately
     /// reserved replacement.
     pub(crate) fn is_superseded_unknown_model(&self) -> bool {

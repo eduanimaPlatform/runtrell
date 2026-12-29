@@ -2,7 +2,9 @@
 //! Model-callable execution. Compilation, catalog selection and Policy are separate gates.
 use super::*;
 use crate::data::{Access, ArtifactSpec, DataClass, StandardToolStore};
-use controller::{authorized_lookup, bound_execution, bounded, check_execution, poll_backend};
+use controller::{
+    authorized_lookup, bound_execution, bounded, check_execution, poll_backend, request_cancel,
+};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,12 +41,11 @@ pub struct ExecutionToolConfig {
     pub summary_bytes: usize,
 }
 /// The host connects resources; construction never acquires an execution environment.
-/// `control`, `policy` and `clock` must be the same authorities used by Runtime.
-pub struct ExecutionTool<S, W, L, B, P, C> {
-    pub control: Arc<S>,
+/// Share Runtime's control-store `Arc` and use the same policy and clock.
+pub struct ExecutionTool<S, W, B, P, C> {
+    control: Arc<S>,
     pub workspace: W,
     pub access: Access,
-    pub ledger: L,
     pub backend: B,
     pub policy: P,
     pub clock: C,
@@ -52,20 +53,13 @@ pub struct ExecutionTool<S, W, L, B, P, C> {
     #[cfg(feature = "python")]
     python: Option<python::PythonRuntime>,
 }
-impl<
-    S: ControlStore,
-    W: StandardToolStore,
-    L: ExecutionLedger,
-    B: ExecutionBackend,
-    P: Policy,
-    C: Clock,
-> ExecutionTool<S, W, L, B, P, C>
+impl<S: ExecutionStore, W: StandardToolStore, B: ExecutionBackend, P: Policy, C: Clock>
+    ExecutionTool<S, W, B, P, C>
 {
     pub fn new(
         control: Arc<S>,
         workspace: W,
         access: Access,
-        ledger: L,
         backend: B,
         authorities: (P, C),
         config: ExecutionToolConfig,
@@ -74,7 +68,6 @@ impl<
             control,
             workspace,
             access,
-            ledger,
             backend,
             policy: authorities.0,
             clock: authorities.1,
@@ -262,20 +255,16 @@ impl<
         Ok(request)
     }
     async fn finish(&self, c: &ToolContext) -> Result<Lookup> {
+        let ledger = &self.control.execution_ledger();
         let expected = bound_execution(c, &self.backend.capabilities().runtime_version);
-        let result = poll_backend(
-            &self.ledger,
-            &self.backend,
-            c,
-            &self.clock,
-            &expected,
-            || self.authorize_recovery(c, false),
-        )
+        let result = poll_backend(ledger, &self.backend, c, &self.clock, &expected, || {
+            self.authorize_recovery(c, false)
+        })
         .await?;
         let Lookup::Found(result) = result else {
             return Ok(result);
         };
-        let record = self.ledger.get(&c.claim.run, &c.operation).await?;
+        let record = ledger.get(&c.claim.run, &c.operation).await?;
         let raw = record
             .observation
             .as_ref()
@@ -370,15 +359,12 @@ fn preview(value: &Value, limit: usize) -> Value {
     };
     json!({"text":String::from_utf8_lossy(&bytes[..bytes.len().min(limit)]), "bytes":bytes.len(), "truncated":bytes.len()>limit})
 }
-impl<
-    S: ControlStore,
-    W: StandardToolStore,
-    L: ExecutionLedger,
-    B: ExecutionBackend,
-    P: Policy,
-    C: Clock,
-> Tool for ExecutionTool<S, W, L, B, P, C>
+impl<S: ExecutionStore, W: StandardToolStore, B: ExecutionBackend, P: Policy, C: Clock> Tool
+    for ExecutionTool<S, W, B, P, C>
 {
+    fn matches_control_store(&self, store: *const ()) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.control).cast(), store)
+    }
     fn operation_kind(&self) -> OperationKind {
         OperationKind::Sandbox
     }
@@ -436,6 +422,7 @@ impl<
         }
     }
     async fn invoke(&self, c: &ToolContext, input: Value) -> Result<ExternalResult> {
+        let ledger = &self.control.execution_ledger();
         if c.permission != "execute" {
             return Err(Error::PermissionDenied);
         }
@@ -463,7 +450,15 @@ impl<
                     .ok_or(Error::Deadline)?,
             );
         }
-        self.ledger
+        // A wrapper may forward neither the kind nor the store. The Runtime's own
+        // record decides whether this is a Sandbox operation of this store.
+        let operations = self.control.list_operations(&c.claim.run).await?;
+        if !operations.iter().any(|operation| {
+            operation.id == c.operation && operation.request.kind == OperationKind::Sandbox
+        }) {
+            return Err(Error::Conflict);
+        }
+        ledger
             .insert(ExecutionRecord::intent(c, request.clone()))
             .await?;
         self.check(c).await?;
@@ -481,7 +476,7 @@ impl<
             Ok(execution) => execution,
             Err(error) => {
                 // Acquisition may finish late. Persist cancellation before attempting stop.
-                request_cancel(&self.ledger, c).await?;
+                request_cancel(ledger, c).await?;
                 let _ = self.cancel(c, Value::Null).await;
                 return Err(error);
             }
@@ -489,8 +484,7 @@ impl<
         let expected = bound_execution(c, &self.backend.capabilities().runtime_version);
         check_execution(&expected, &execution)?;
         let cancelled = authorization.is_err()
-            || self
-                .ledger
+            || ledger
                 .get(&c.claim.run, &c.operation)
                 .await?
                 .cancel_requested;
@@ -513,9 +507,10 @@ impl<
         })
     }
     async fn lookup(&self, c: &ToolContext, _: Value) -> Result<Lookup> {
+        let ledger = &self.control.execution_ledger();
         self.authorize_recovery(c, false).await?;
         // No replacement acquisition or replay of a Ready environment on recovery.
-        let record = self.ledger.get(&c.claim.run, &c.operation).await?;
+        let record = ledger.get(&c.claim.run, &c.operation).await?;
         let expected = bound_execution(c, &self.backend.capabilities().runtime_version);
         let observation = authorized_lookup(
             &self.backend,
@@ -541,6 +536,7 @@ impl<
         self.finish(c).await
     }
     async fn stop_revoked(&self, c: &ToolContext) -> Result<()> {
+        let ledger = &self.control.execution_ledger();
         if c.claim.run != self.access.actor().owner
             || self.access.actor() != self.access.namespace()
             || c.account_binding != self.descriptor().account
@@ -551,7 +547,7 @@ impl<
             &*self.control,
             &self.policy,
             &self.clock,
-            &self.ledger,
+            ledger,
             &self.backend,
             c,
             ("execute", &self.backend.capabilities().runtime_version),
@@ -559,17 +555,18 @@ impl<
         .await
     }
     async fn cancel(&self, c: &ToolContext, _: Value) -> Result<Progress> {
+        let ledger = &self.control.execution_ledger();
         self.control
             .check(&c.claim, self.clock.now(), false)
             .await?;
         if c.claim.run != self.access.actor().owner {
             return Err(Error::PermissionDenied);
         }
-        match request_cancel(&self.ledger, c).await {
+        match request_cancel(ledger, c).await {
             Err(Error::NotFound) => return Ok(Progress::Unknown),
             result => result?,
         }
-        let record = self.ledger.get(&c.claim.run, &c.operation).await?;
+        let record = ledger.get(&c.claim.run, &c.operation).await?;
         let deadline = self
             .clock
             .now()

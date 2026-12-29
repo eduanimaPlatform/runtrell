@@ -36,6 +36,86 @@ fn capacity_wait_default_is_sixty_seconds_in_ms() {
 }
 
 #[test]
+fn terminate_at_reservation() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let store = Arc::new(MemoryStore::default());
+    block_on(async {
+        for already_terminal in [false, true] {
+            settlement_contracts::terminate_at_reservation(
+                store.clone(),
+                store.clone(),
+                already_terminal,
+            )
+            .await;
+        }
+    });
+}
+
+#[test]
+fn reservation_closure_preserves_late_result() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(async {
+        let store = Arc::new(MemoryStore::default());
+        for reject in [false, true] {
+            settlement_contracts::reservation_closure_preserves_late_result(
+                store.clone(),
+                store.clone(),
+                reject,
+            )
+            .await;
+        }
+    });
+}
+
+#[test]
+fn reservation_closure_checks_empty_run() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(settlement_contracts::reservation_closure_checks_empty_run(
+        Arc::new(MemoryStore::default()),
+    ));
+}
+
+#[test]
+fn reservation_closure_waits_for_execution_reclamation() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let store = MemoryStore::default();
+    block_on(settlement_contracts::reservation_closure_waits_for_execution_reclamation(&store));
+}
+
+#[test]
+fn reservation_closure_preserves_partial_usage() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(async {
+        settlement_contracts::reservation_closure_preserves_partial_usage(Arc::new(
+            MemoryStore::default(),
+        ))
+        .await;
+    });
+}
+
+#[test]
+fn reservation_closure_after_usage_window() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let store = Arc::new(MemoryStore::new(
+        settlement_contracts::reservation_closure_usage_window_capacity(),
+    ));
+    block_on(
+        settlement_contracts::reservation_closure_after_usage_window(store.as_ref(), async || {
+            store.clone()
+        }),
+    );
+}
+
+#[test]
+fn reservation_closure_with_no_send() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(async {
+        settlement_contracts::reservation_closure_with_no_send(Arc::new(MemoryStore::default()))
+            .await;
+    });
+}
+
+#[test]
 fn terminal_claim_backoff() {
     let _outcomes = runtrell::test_outcomes::guard();
     let store = Arc::new(MemoryStore::default());
@@ -115,4 +195,39 @@ fn dependent_resource_extension_in_memory() {
         store.clone(),
         store,
     ));
+}
+
+#[test]
+fn reservation_closure_reclaimed_sandbox() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(async {
+        let first = MemoryStore::default();
+        let reopened = first.clone();
+        settlement_contracts::reservation_closure_reclaimed_sandbox(&first, &reopened).await;
+    });
+}
+
+#[test]
+fn reservation_closure_resource_extension() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(async {
+        let first = MemoryStore::default();
+        let reopened = first.clone();
+        settlement_contracts::reservation_closure_resource_extension(&first, &reopened).await;
+    });
+}
+
+#[test]
+fn reservation_closure_child_receipts() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    block_on(async {
+        let mut capacity = runtrell::Capacity::default();
+        capacity.global.insert(runtrell::OperationKind::ChildRun, 2);
+        let first = MemoryStore::new(capacity);
+        let reopened = first.clone();
+        settlement_contracts::reservation_closure_child_receipts(&first, &reopened, || {
+            reopened.fail_next_write()
+        })
+        .await;
+    });
 }

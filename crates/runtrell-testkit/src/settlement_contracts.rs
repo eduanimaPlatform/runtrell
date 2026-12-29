@@ -47,6 +47,1396 @@ async fn resume<S: ControlStore>(store: &S, run: &RunHandle, now: u64) -> Result
     .await
 }
 
+/// Close a Run using only durable attempt state after its owner's lease expires.
+pub async fn terminate_at_reservation<S: ControlStore>(
+    first: Arc<S>,
+    reopened: Arc<S>,
+    already_terminal: bool,
+) -> RunHandle {
+    let account = first
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let shared = first
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = first
+        .start(RunSpec::new(
+            "t",
+            &format!("retired-definition-{already_terminal}"),
+            account.clone(),
+            "answer",
+        ))
+        .await
+        .unwrap();
+    let sender = first.claim(&run, "sender", 0, 10).await.unwrap();
+    let reserve = Amount::new(17, 29);
+    let kind = if already_terminal {
+        OperationKind::Model
+    } else {
+        OperationKind::Tool
+    };
+    let mut request = DispatchRequest::new("lost-reply", kind, "fake", json!({}), reserve);
+    request.recovery_until = Some(20);
+    request.shared_budget_accounts = vec![shared.clone()];
+    request.quantities.insert("calls".into(), 1);
+    let op = first.begin(&sender, request, 0).await.unwrap();
+    first.mark_sent(&sender, &op.id, 0).await.unwrap();
+    let unsent = first
+        .begin(
+            &sender,
+            DispatchRequest::new("unsent", OperationKind::Tool, "fake", json!({}), reserve),
+            0,
+        )
+        .await
+        .unwrap();
+    let prior = Terminal::Failed("definition unavailable".into());
+    if already_terminal {
+        first
+            .record(
+                &sender,
+                &op.id,
+                ExternalResult::ambiguous(
+                    AmbiguityEvidence::InvocationStarted,
+                    AmbiguityReason::ResponseLost,
+                ),
+                1,
+            )
+            .await
+            .unwrap();
+        first.terminate(&sender, prior.clone(), 2).await.unwrap();
+    } else {
+        first
+            .record(
+                &sender,
+                &op.id,
+                ExternalResult::Accepted {
+                    external_id: "running-job".into(),
+                },
+                1,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Use the same worker ID to prove a stale generation alone is refused.
+    let successor = reopened.claim(&run, "sender", 10, 10).await.unwrap();
+    let RenewOutcome::Renewed(renewed) = reopened.renew(&successor, 15, 10).await.unwrap() else {
+        panic!("expected a renewed lease");
+    };
+    assert_eq!(
+        reopened.terminate_at_reservation(&successor, 20).await,
+        Err(Error::OwnershipLost)
+    );
+    assert_eq!(
+        reopened.terminate_at_reservation(&sender, 25).await,
+        Err(Error::OwnershipLost)
+    );
+    let other_worker = Claim {
+        worker: "other".into(),
+        ..renewed.clone()
+    };
+    assert_eq!(
+        reopened.terminate_at_reservation(&other_worker, 25).await,
+        Err(Error::OwnershipLost)
+    );
+    let balance = first.account(&shared).await.unwrap();
+    assert_eq!(balance.reserved, reserve);
+    assert_eq!(balance.used, Amount::default());
+    assert_eq!(balance.unknown, u64::from(already_terminal));
+
+    let terminal = if already_terminal {
+        prior
+    } else {
+        Terminal::Cancelled("stop job".into())
+    };
+    assert_eq!(
+        reopened.terminate_at_reservation(&renewed, 25).await,
+        Err(Error::Pending("operation cleanup".into()))
+    );
+    assert_eq!(first.account(&shared).await.unwrap(), balance);
+    if !already_terminal {
+        let accepted = first.operation(&run, "lost-reply").await.unwrap().unwrap();
+        assert_eq!(accepted.state, OperationState::Accepted);
+        assert_eq!(
+            accepted.accepted_external_id.as_deref(),
+            Some("running-job")
+        );
+        assert!(!accepted.settled);
+    }
+
+    let maintenance = reopened
+        .claim(&run, "maintenance", 10_000, 1)
+        .await
+        .unwrap();
+    if !already_terminal {
+        reopened
+            .cancel_claim(&maintenance, "stop job", 10_000)
+            .await
+            .unwrap();
+    }
+    reopened
+        .cleanup(&maintenance, Progress::Confirmed, Progress::Pending, 10_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.terminate_at_reservation(&maintenance, 10_001).await,
+        Err(Error::Pending("operation cleanup".into()))
+    );
+    let renewed = reopened
+        .claim(&run, "maintenance", 20_000, 1)
+        .await
+        .unwrap();
+    reopened
+        .cleanup(&renewed, Progress::Confirmed, Progress::Confirmed, 20_000)
+        .await
+        .unwrap();
+    let (closed, repeated) = tokio::join!(
+        bx(|| reopened.terminate_at_reservation(&renewed, 20_001)),
+        bx(|| first.terminate_at_reservation(&renewed, 20_001)),
+    );
+    closed.unwrap();
+    repeated.unwrap();
+    let record = first.get(&run).await.unwrap();
+    assert_eq!(record.stop, Progress::Confirmed);
+    assert_eq!(record.cleanup, Progress::Confirmed);
+    assert_eq!(record.state, RunState::Terminal(terminal));
+    assert_eq!(record.settlement, Progress::Confirmed);
+    assert!(record.settlement_retry.is_none());
+    let saved = first.list_operations(&run).await.unwrap();
+    assert!(
+        saved
+            .iter()
+            .any(|op| op.id == unsent.id && op.settled && op.state == OperationState::Failed)
+    );
+    assert!(
+        saved
+            .iter()
+            .any(|attempt| attempt.id == op.id && attempt.transcript_purge_ready())
+    );
+    let result = ExternalResult::Applied {
+        output: json!({}),
+        external_id: None,
+        usage: Usage::measured(2, 0, 3),
+        physical_evidence: None,
+    };
+    assert_eq!(
+        first.record(&sender, &op.id, result.clone(), 20_001).await,
+        Err(Error::OwnershipLost)
+    );
+    let observer = reopened.claim(&run, "observer", 20_001, 1).await.unwrap();
+    assert_eq!(
+        reopened.record(&observer, &op.id, result, 20_001).await,
+        Err(Error::Conflict)
+    );
+    for id in [account, shared] {
+        let balance = first.account(&id).await.unwrap();
+        assert_eq!(balance.reserved, Amount::default());
+        assert_eq!(balance.used, reserve);
+        assert_eq!(balance.quantity_reserved["calls"], 0);
+        assert_eq!(balance.quantity_used["calls"], 1);
+        assert_eq!(balance.unknown, 0);
+    }
+    let mut exception = if already_terminal {
+        OutcomeException::unresolved(
+            "lost-reply",
+            OperationKind::Model,
+            AmbiguityReason::ResponseLost,
+        )
+    } else {
+        OutcomeException::unsettled("lost-reply", kind, OperationState::Unknown)
+    };
+    exception.unknown_usage = false;
+    exception.unsettled = false;
+    expect(
+        &run,
+        ExpectedOutcome {
+            exceptions: vec![exception],
+            ..ExpectedOutcome::default()
+        },
+    );
+    run
+}
+
+/// A result saved after lease expiry must be reconciled before reservation closure.
+pub async fn reservation_closure_preserves_late_result<S: ControlStore>(
+    store: Arc<S>,
+    reopened: Arc<S>,
+    reject: bool,
+) {
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new(
+            "t",
+            &format!("late-result-{reject}"),
+            account.clone(),
+            "answer",
+        ))
+        .await
+        .unwrap();
+    let sender = store.claim(&run, "sender", 0, 10).await.unwrap();
+    let reserve = Amount::new(5, 5);
+    let op = store
+        .begin(
+            &sender,
+            DispatchRequest::new("tool", OperationKind::Tool, "fake", json!({}), reserve),
+            0,
+        )
+        .await
+        .unwrap();
+    store.mark_sent(&sender, &op.id, 1).await.unwrap();
+    store
+        .terminate(
+            &sender,
+            Terminal::Failed("definition unavailable".into()),
+            2,
+        )
+        .await
+        .unwrap();
+    store
+        .cleanup(&sender, Progress::Confirmed, Progress::Confirmed, 3)
+        .await
+        .unwrap();
+    let usage = Usage::measured(8, 0, 9);
+    let result = if reject {
+        ExternalResult::Failed {
+            code: "TOOL_FAILURE".into(),
+            usage,
+            retry_after: None,
+            repair_hint: None,
+            provider_diagnostic: None,
+            physical_evidence: None,
+        }
+    } else {
+        ExternalResult::Applied {
+            output: json!({}),
+            external_id: None,
+            usage,
+            physical_evidence: None,
+        }
+    };
+    let stale = if reject {
+        store.record(&sender, &op.id, result.clone(), 10).await
+    } else {
+        store
+            .observe_result(&sender, &op.id, result.clone(), 10)
+            .await
+    };
+    assert_eq!(stale, Err(Error::OwnershipLost));
+    let before = store.get(&run).await.unwrap();
+    let balance = store.account(&account).await.unwrap();
+    assert_eq!(
+        reopened.terminate_at_reservation(&sender, 10).await,
+        Err(Error::Pending("operation settlement".into()))
+    );
+    assert_eq!(store.get(&run).await.unwrap(), before);
+    assert_eq!(store.account(&account).await.unwrap(), balance);
+    let successor = reopened.claim(&run, "successor", 10, 1).await.unwrap();
+    let observations = reopened.late_results(&successor, 10).await.unwrap();
+    let [observation] = observations.as_slice() else {
+        panic!("expected one late result");
+    };
+    assert_eq!(observation.operation, op.id);
+    assert_eq!(observation.result, result);
+    let expected_charge = if reject {
+        assert_eq!(
+            store.reject_late_result(&sender, observation, 10).await,
+            Err(Error::OwnershipLost)
+        );
+        for _ in 0..2 {
+            reopened
+                .reject_late_result(&successor, observation, 10)
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.account(&account).await.unwrap(), balance);
+        assert_eq!(
+            store.record(&sender, &op.id, result, 10).await,
+            Err(Error::OwnershipLost)
+        );
+        assert!(
+            reopened
+                .late_results(&successor, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut exception =
+            OutcomeException::unsettled("tool", OperationKind::Tool, OperationState::Unknown);
+        exception.unsettled = false;
+        expect(
+            &run,
+            ExpectedOutcome {
+                exceptions: vec![exception],
+                ..ExpectedOutcome::default()
+            },
+        );
+        reserve
+    } else {
+        reopened
+            .record(&successor, &op.id, result, 10)
+            .await
+            .unwrap();
+        Amount::new(8, 9)
+    };
+    reopened
+        .terminate_at_reservation(&successor, 11)
+        .await
+        .unwrap();
+    let final_balance = store.account(&account).await.unwrap();
+    assert_eq!(final_balance.used, expected_charge);
+    assert_eq!(final_balance.reserved, Amount::default());
+}
+
+/// Even a terminal Run with no attempts has cleanup obligations.
+pub async fn reservation_closure_checks_empty_run<S: ControlStore>(store: Arc<S>) {
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "empty-run", account.clone(), "answer"))
+        .await
+        .unwrap();
+    let mut child = RunSpec::new("t", "child-run", account, "answer");
+    child.parent = Some(run.clone());
+    let child = store.start(child).await.unwrap();
+    let mut claim = store.claim(&run, "worker", 0, 1).await.unwrap();
+    let terminal = Terminal::Failed("definition unavailable".into());
+    store.terminate(&claim, terminal.clone(), 0).await.unwrap();
+    let mut outcomes = Vec::new();
+    for (now, stop, cleanup, pending) in [
+        (
+            0,
+            Progress::Pending,
+            Progress::Confirmed,
+            "operation cleanup",
+        ),
+        (
+            1,
+            Progress::Confirmed,
+            Progress::Pending,
+            "operation cleanup",
+        ),
+        (
+            2,
+            Progress::Confirmed,
+            Progress::Confirmed,
+            "child Run cleanup",
+        ),
+    ] {
+        if now > 0 {
+            claim = store.claim(&run, "worker", now, 1).await.unwrap();
+        }
+        store.cleanup(&claim, stop, cleanup, now).await.unwrap();
+        let before = store.get(&run).await.unwrap();
+        outcomes.push((
+            store.terminate_at_reservation(&claim, now + 1).await,
+            Err(Error::Pending(pending.into())),
+        ));
+        assert_eq!(store.get(&run).await.unwrap(), before);
+    }
+    let child_claim = store.claim(&child, "child", 3, 1).await.unwrap();
+    store.terminate(&child_claim, terminal, 3).await.unwrap();
+    let before = store.get(&run).await.unwrap();
+    store.terminate_at_reservation(&claim, 3).await.unwrap();
+    assert_eq!(store.get(&run).await.unwrap(), before);
+    let (actual, expected): (Vec<_>, Vec<_>) = outcomes.into_iter().unzip();
+    assert_eq!(actual, expected);
+}
+
+/// Keep the Run, its transcript, and its budget intact until executions are reclaimed.
+pub async fn reservation_closure_waits_for_execution_reclamation(
+    store: &impl runtrell::execution::ExecutionStore,
+) {
+    use runtrell::execution::*;
+
+    let ledger = store.execution_ledger();
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    for (name, unsent, transcript) in [
+        ("unsent", true, TranscriptPolicy::PurgeOnTerminal),
+        ("empty", false, TranscriptPolicy::Retain),
+        ("ordinary", false, TranscriptPolicy::PurgeOnTerminal),
+    ] {
+        let mut spec = RunSpec::new("t", name, account.clone(), "run body");
+        spec.transcript = transcript;
+        let run = store.start(spec).await.unwrap();
+        let claim = store.claim(&run, "worker", 0, 10).await.unwrap();
+        let context = ToolContext {
+            claim: claim.clone(),
+            operation: "execution".into(),
+            principal: "host".into(),
+            attempt: 1,
+            deadline: None,
+            permission: "execute".into(),
+            additional_permissions: vec![],
+            account_binding: "host".into(),
+            managed_send: None,
+            recovery_proof: None,
+        };
+        let intent =
+            ExecutionRecord::intent(&context, ExecutionRequest::process("test-only", vec![]));
+        let saved = ledger.insert(intent.clone()).await.unwrap();
+        let operation = if unsent {
+            Some(
+                store
+                    .begin(
+                        &claim,
+                        DispatchRequest::new(
+                            "tool",
+                            OperationKind::Tool,
+                            "fake",
+                            json!("attempt body"),
+                            Amount::new(5, 5),
+                        ),
+                        0,
+                    )
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        if !unsent {
+            store
+                .terminate(&claim, Terminal::DeadlineReached, 1)
+                .await
+                .unwrap();
+        }
+        let before = store.get(&run).await.unwrap();
+        if !unsent {
+            assert_eq!(before.state, RunState::Terminal(Terminal::DeadlineReached));
+        }
+        let budget = store.account(&account).await.unwrap();
+        assert_eq!(
+            store.terminate_at_reservation(&claim, 10).await,
+            Err(Error::Pending("execution not reclaimed".into())),
+            "{name}"
+        );
+        assert_eq!(store.get(&run).await.unwrap(), before);
+        assert!(!before.transcript_purged());
+        assert_eq!(before.spec.input, "run body");
+        assert_eq!(store.account(&account).await.unwrap(), budget);
+        assert_eq!(store.operation(&run, "tool").await.unwrap(), operation);
+        assert_eq!(ledger.get(&run, &context.operation).await.unwrap(), saved);
+
+        let mut reclaimed = saved;
+        reclaimed.observe(Observation {
+            execution: ExecutionRef {
+                owner: run.clone(),
+                id: context.operation.clone(),
+                runtime_version: "test".into(),
+            },
+            state: ExecutionState::Destroyed,
+            result: None,
+            failure: None,
+            cost_micro_usd: Some(0),
+            released_resources: [
+                Resource::Cpu,
+                Resource::Memory,
+                Resource::Pid,
+                Resource::Disk,
+                Resource::Volume,
+            ]
+            .into(),
+        });
+        assert!(ledger.cas(0, reclaimed).await.unwrap().reclaimed());
+        store.terminate_at_reservation(&claim, 10).await.unwrap();
+        let after = store.get(&run).await.unwrap();
+        if unsent {
+            expect(
+                &run,
+                ExpectedOutcome {
+                    terminal_unknown: true,
+                    ..ExpectedOutcome::default()
+                },
+            );
+            assert!(after.transcript_purged());
+            assert_eq!(
+                ledger.get(&run, &context.operation).await,
+                Err(Error::NotFound)
+            );
+            assert_eq!(ledger.insert(intent).await, Err(Error::Closed));
+            assert!(
+                store
+                    .operation(&run, "tool")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .settled
+            );
+            let budget = store.account(&account).await.unwrap();
+            assert_eq!(budget.used, Amount::default());
+            assert_eq!(budget.reserved, Amount::default());
+        } else {
+            assert_eq!(after, before);
+        }
+    }
+}
+
+/// A reclaimed Sandbox can close at its reserve without inventing measured cost.
+pub async fn reservation_closure_reclaimed_sandbox(
+    first: &impl runtrell::execution::ExecutionStore,
+    reopened: &impl runtrell::execution::ExecutionStore,
+) {
+    use runtrell::execution::*;
+
+    let account = first
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = first
+        .start(RunSpec::new("t", "sandbox-close", account.clone(), "run"))
+        .await
+        .unwrap();
+    let claim = first.claim(&run, "worker", 0, 10).await.unwrap();
+    let reserve = Amount::new(0, 15);
+    let op = first
+        .begin(
+            &claim,
+            DispatchRequest::new(
+                "sandbox",
+                OperationKind::Sandbox,
+                "fake",
+                json!({}),
+                reserve,
+            ),
+            0,
+        )
+        .await
+        .unwrap();
+    first.mark_sent(&claim, &op.id, 1).await.unwrap();
+    let context = ToolContext {
+        claim: claim.clone(),
+        operation: op.id.clone(),
+        principal: "host".into(),
+        attempt: 1,
+        deadline: None,
+        permission: "execute".into(),
+        additional_permissions: vec![],
+        account_binding: "host".into(),
+        managed_send: None,
+        recovery_proof: None,
+    };
+    let ledger = first.execution_ledger();
+    first
+        .terminate(&claim, Terminal::DeadlineReached, 2)
+        .await
+        .unwrap();
+    first
+        .cleanup(&claim, Progress::Confirmed, Progress::Confirmed, 3)
+        .await
+        .unwrap();
+    let before = first.account(&account).await.unwrap();
+    assert!(matches!(
+        reopened.terminate_at_reservation(&claim, 10).await,
+        Err(Error::Pending(_))
+    ));
+    assert_eq!(first.account(&account).await.unwrap(), before);
+    let mut record = ledger
+        .insert(ExecutionRecord::intent(
+            &context,
+            ExecutionRequest::process("test-only", vec![]),
+        ))
+        .await
+        .unwrap();
+    let mut observation = Observation {
+        execution: ExecutionRef {
+            owner: run.clone(),
+            id: op.id.clone(),
+            runtime_version: "test".into(),
+        },
+        state: ExecutionState::Stopped,
+        result: None,
+        failure: None,
+        cost_micro_usd: None,
+        released_resources: [Resource::Cpu, Resource::Memory, Resource::Pid].into(),
+    };
+    record.observe(observation.clone());
+    let record = ledger.cas(0, record).await.unwrap();
+    assert!(matches!(
+        reopened.terminate_at_reservation(&claim, 10).await,
+        Err(Error::Pending(_))
+    ));
+    assert_eq!(first.account(&account).await.unwrap(), before);
+    assert_eq!(ledger.get(&run, &op.id).await.unwrap(), record);
+
+    let mut destroyed = record;
+    observation.state = ExecutionState::Destroyed;
+    observation
+        .released_resources
+        .extend([Resource::Disk, Resource::Volume]);
+    destroyed.observe(observation);
+    assert!(!ledger.cas(1, destroyed).await.unwrap().reclaimed());
+
+    reopened.terminate_at_reservation(&claim, 10).await.unwrap();
+    first.terminate_at_reservation(&claim, 11).await.unwrap();
+    let execution = ledger.get(&run, &op.id).await.unwrap();
+    assert!(execution.reclaimed());
+    assert_eq!(execution.observation.unwrap().cost_micro_usd, None);
+    assert_eq!(
+        first.get(&run).await.unwrap().settlement,
+        Progress::Confirmed
+    );
+    let balance = first.account(&account).await.unwrap();
+    assert_eq!(balance.used, reserve);
+    assert_eq!(balance.reserved, Amount::default());
+    let mut exception =
+        OutcomeException::unsettled("sandbox", OperationKind::Sandbox, OperationState::Unknown);
+    exception.unsettled = false;
+    expect(
+        &run,
+        ExpectedOutcome {
+            exceptions: vec![exception],
+            ..Default::default()
+        },
+    );
+}
+
+/// Extension settlement charges only the pinned increment after confirmed cleanup.
+pub async fn reservation_closure_resource_extension<S: ControlStore>(first: &S, reopened: &S) {
+    let account = first
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = first
+        .start(RunSpec::new("t", "extension-close", account.clone(), "run"))
+        .await
+        .unwrap();
+    let claim = first.claim(&run, "worker", 0, 10).await.unwrap();
+    let source = first
+        .begin(
+            &claim,
+            DispatchRequest::new(
+                "create",
+                OperationKind::Tool,
+                "cache",
+                json!({}),
+                Amount::new(0, 30),
+            ),
+            0,
+        )
+        .await
+        .unwrap();
+    first.mark_sent(&claim, &source.id, 1).await.unwrap();
+    first
+        .record(
+            &claim,
+            &source.id,
+            ExternalResult::Applied {
+                output: json!({}),
+                external_id: Some("cache-a".into()),
+                usage: Usage {
+                    resource_expires_at_ms: Some(5),
+                    ..Usage::measured(0, 0, 30)
+                },
+                physical_evidence: None,
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    let request =
+        DispatchRequest::extend_resource(&source, "cache-a", 5, 50, json!({}), Amount::new(0, 40));
+    let op = first.begin(&claim, request, 3).await.unwrap();
+    first.mark_sent(&claim, &op.id, 4).await.unwrap();
+    first
+        .terminate(&claim, Terminal::DeadlineReached, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.terminate_at_reservation(&claim, 10).await,
+        Err(Error::Pending("operation cleanup".into()))
+    );
+    assert_eq!(
+        first.account(&account).await.unwrap().reserved,
+        Amount::new(0, 40)
+    );
+    let claim = reopened.claim(&run, "cleanup", 10, 1).await.unwrap();
+    reopened
+        .cleanup(&claim, Progress::Confirmed, Progress::Confirmed, 10)
+        .await
+        .unwrap();
+    reopened.terminate_at_reservation(&claim, 11).await.unwrap();
+    first.terminate_at_reservation(&claim, 12).await.unwrap();
+    let balance = first.account(&account).await.unwrap();
+    assert_eq!(balance.reserved, Amount::default());
+    assert_eq!(balance.used, Amount::new(0, 70));
+    let mut exception = OutcomeException::unsettled(
+        &op.request.key,
+        OperationKind::Tool,
+        OperationState::Unknown,
+    );
+    exception.unsettled = false;
+    expect(
+        &run,
+        ExpectedOutcome {
+            exceptions: vec![exception],
+            ..Default::default()
+        },
+    );
+}
+
+/// Closing child receipts and the parent's remaining reservation is atomic.
+pub async fn reservation_closure_child_receipts<S: ControlStore>(
+    first: &S,
+    reopened: &S,
+    fail_next_write: impl FnOnce(),
+) {
+    let account = first
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let parent = first
+        .start(RunSpec::new("t", "parent-close", account.clone(), "run"))
+        .await
+        .unwrap();
+    let claim = first.claim(&parent, "worker", 0, 10).await.unwrap();
+    let reserve = Amount::new(5, 5);
+    let send = first
+        .begin(
+            &claim,
+            DispatchRequest::new("a-send", OperationKind::Tool, "fake", json!({}), reserve),
+            0,
+        )
+        .await
+        .unwrap();
+    first.mark_sent(&claim, &send.id, 1).await.unwrap();
+    let mut children = Vec::new();
+    for name in ["child-one", "child-two"] {
+        let child = first
+            .admit_child(
+                &claim,
+                name,
+                RunSpec::new("t", name, account.clone(), "child"),
+                1,
+            )
+            .await
+            .unwrap();
+        let child_claim = first.claim(&child, name, 1, 20).await.unwrap();
+        children.push((child, child_claim, name));
+    }
+    first
+        .terminate(&claim, Terminal::Failed("definition unavailable".into()), 2)
+        .await
+        .unwrap();
+    first
+        .cleanup(&claim, Progress::Confirmed, Progress::Confirmed, 3)
+        .await
+        .unwrap();
+    let (child, child_claim, _) = &children[0];
+    let op = first
+        .begin(
+            child_claim,
+            DispatchRequest::new(
+                "child-send",
+                OperationKind::Tool,
+                "fake",
+                json!({}),
+                reserve,
+            ),
+            2,
+        )
+        .await
+        .unwrap();
+    first.mark_sent(child_claim, &op.id, 3).await.unwrap();
+    first
+        .terminate(child_claim, Terminal::DeadlineReached, 4)
+        .await
+        .unwrap();
+    first
+        .cleanup(child_claim, Progress::Confirmed, Progress::Confirmed, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.get(child).await.unwrap().settlement,
+        Progress::Pending
+    );
+
+    let before = first.get(&parent).await.unwrap();
+    let attempts = first.list_operations(&parent).await.unwrap();
+    let pending_balance = first.account(&account).await.unwrap();
+    assert_eq!(
+        reopened.terminate_at_reservation(&claim, 10).await,
+        Err(Error::Pending("child Run cleanup".into()))
+    );
+    assert_eq!(first.get(&parent).await.unwrap(), before);
+    assert_eq!(first.list_operations(&parent).await.unwrap(), attempts);
+    assert_eq!(first.account(&account).await.unwrap(), pending_balance);
+
+    let (_, other_claim, _) = &children[1];
+    let (settled, terminated) = tokio::join!(
+        bx(|| first.terminate_at_reservation(child_claim, 21)),
+        bx(|| reopened.terminate(other_claim, Terminal::DeadlineReached, 11)),
+    );
+    settled.unwrap();
+    terminated.unwrap();
+    let balance = first.account(&account).await.unwrap();
+
+    fail_next_write();
+    assert_eq!(
+        reopened.terminate_at_reservation(&claim, 22).await,
+        Err(Error::Storage)
+    );
+    assert_eq!(first.get(&parent).await.unwrap(), before);
+    assert_eq!(first.list_operations(&parent).await.unwrap(), attempts);
+    assert_eq!(first.account(&account).await.unwrap(), balance);
+    let probe = SlotRequest {
+        provider_quota_group: None,
+        key: "probe".into(),
+        tenant: parent.tenant.clone(),
+        run: parent.id.clone(),
+        kind: OperationKind::ChildRun,
+    };
+    assert_eq!(first.acquire(probe.clone()).await, Err(Error::Backpressure));
+
+    let (left, right) = tokio::join!(
+        bx(|| first.terminate_at_reservation(&claim, 23)),
+        bx(|| reopened.terminate_at_reservation(&claim, 23)),
+    );
+    left.unwrap();
+    right.unwrap();
+    first.acquire(probe.clone()).await.unwrap();
+    first.release_slot(&probe.key).await.unwrap();
+    for (child, _, name) in &children {
+        let receipt = first.operation(&parent, name).await.unwrap().unwrap();
+        assert!(receipt.settled);
+        assert_eq!(receipt.child_handle().unwrap(), *child);
+        assert_eq!(
+            receipt.usage_outcome(),
+            UsageOutcome::Measured(&Usage::measured(0, 0, 0))
+        );
+    }
+    assert_eq!(
+        first.get(&parent).await.unwrap().settlement,
+        Progress::Confirmed
+    );
+    let balance = first.account(&account).await.unwrap();
+    assert_eq!(balance.reserved, Amount::default());
+    assert_eq!(balance.used, Amount::new(10, 10));
+    for (run, key) in [(&parent, "a-send"), (child, "child-send")] {
+        let mut exception =
+            OutcomeException::unsettled(key, OperationKind::Tool, OperationState::Unknown);
+        exception.unsettled = false;
+        expect(
+            run,
+            ExpectedOutcome {
+                exceptions: vec![exception],
+                ..Default::default()
+            },
+        );
+    }
+}
+
+/// Preserve incomplete usage and settle its completed measurement once.
+pub async fn reservation_closure_preserves_partial_usage<S: ControlStore>(store: Arc<S>) {
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new(
+            "t",
+            "partial-usage",
+            account.clone(),
+            "answer",
+        ))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "sender", 0, 10).await.unwrap();
+    let reserve = Amount::new(5, 5);
+    let mut request = DispatchRequest::new("tool", OperationKind::Tool, "fake", json!({}), reserve);
+    request.recovery_until = Some(20);
+    let op = store.begin(&claim, request, 0).await.unwrap();
+    store.mark_sent(&claim, &op.id, 0).await.unwrap();
+    let result = |usage| ExternalResult::Applied {
+        output: json!({}),
+        external_id: None,
+        usage,
+        physical_evidence: None,
+    };
+    let mut partial = Usage::measured(8, 0, 9);
+    partial.micro_usd = None;
+    store
+        .observe_result(&claim, &op.id, result(partial.clone()), 1)
+        .await
+        .unwrap();
+    store
+        .terminate(&claim, Terminal::Failed("definition unavailable".into()), 2)
+        .await
+        .unwrap();
+    store
+        .cleanup(&claim, Progress::Confirmed, Progress::Confirmed, 3)
+        .await
+        .unwrap();
+    let before = store.get(&run).await.unwrap();
+    let balance = store.account(&account).await.unwrap();
+    assert_eq!(
+        store.terminate_at_reservation(&claim, 10).await,
+        Err(Error::Pending("operation settlement".into()))
+    );
+    assert_eq!(store.get(&run).await.unwrap(), before);
+    assert_eq!(store.account(&account).await.unwrap(), balance);
+    let saved = store.operation(&run, "tool").await.unwrap().unwrap();
+    assert_eq!(saved.unsettled_result, Some(result(partial.clone())));
+    assert_eq!(saved.usage_observations, vec![partial]);
+
+    let claim = store.claim(&run, "observer", 10, 1).await.unwrap();
+    let complete = result(Usage::measured(8, 0, 9));
+    for _ in 0..2 {
+        store
+            .record(&claim, &op.id, complete.clone(), 10)
+            .await
+            .unwrap();
+    }
+    store.terminate_at_reservation(&claim, 11).await.unwrap();
+    let balance = store.account(&account).await.unwrap();
+    assert_eq!(balance.used, Amount::new(8, 9));
+    assert_eq!(balance.reserved, Amount::default());
+}
+
+/// Allow all usage-window cases to retain their final claims in the test store.
+pub fn reservation_closure_usage_window_capacity() -> Capacity {
+    let mut capacity = Capacity::default();
+    capacity.global.insert(OperationKind::Run, 32);
+    capacity.tenant.insert(OperationKind::Run, 32);
+    capacity
+}
+
+/// Close partially metered attempts once their pinned recovery window has ended.
+pub async fn reservation_closure_after_usage_window<S: ControlStore>(
+    first: &S,
+    reopen: impl AsyncFn() -> Arc<S>,
+) {
+    for source in [
+        "receipt",
+        "observation",
+        "applied",
+        "failed",
+        "storage-limit",
+        "svg-inconsistent",
+        "svg-cost-mismatch",
+        "svg-with-invalid-primary",
+        "svg-token-sum-overflow",
+        "primary-cost-overflow",
+        "overflow",
+        "unmarked-overflow",
+        "invalid",
+        "unmarked-invalid",
+        "mixed",
+    ] {
+        for complete in [false, true] {
+            if complete
+                && matches!(
+                    source,
+                    "storage-limit"
+                        | "svg-inconsistent"
+                        | "svg-cost-mismatch"
+                        | "svg-with-invalid-primary"
+                        | "svg-token-sum-overflow"
+                        | "primary-cost-overflow"
+                        | "overflow"
+                        | "unmarked-overflow"
+                        | "invalid"
+                        | "unmarked-invalid"
+                        | "mixed"
+                )
+            {
+                continue;
+            }
+            let account = first
+                .create_account("t", Amount::new(100, 100), None)
+                .await
+                .unwrap();
+            let run = first
+                .start(RunSpec::new(
+                    "t",
+                    &format!("usage-window-{source}-{complete}"),
+                    account.clone(),
+                    "answer",
+                ))
+                .await
+                .unwrap();
+            let claim = first.claim(&run, "sender", 0, 10).await.unwrap();
+            let reserve = Amount::new(5, 5);
+            let target = if source.starts_with("svg-") {
+                "image.generate"
+            } else {
+                "fake"
+            };
+            let mut request =
+                DispatchRequest::new("tool", OperationKind::Tool, target, json!({}), reserve);
+            request.recovery_until = Some(20);
+            request.quantities.insert("calls".into(), 1);
+            let op = first.begin(&claim, request, 0).await.unwrap();
+            first.mark_sent(&claim, &op.id, 1).await.unwrap();
+
+            let result = |usage| {
+                if source == "failed" {
+                    ExternalResult::Failed {
+                        code: "TOOL_FAILURE".into(),
+                        usage,
+                        retry_after: None,
+                        repair_hint: None,
+                        provider_diagnostic: None,
+                        physical_evidence: None,
+                    }
+                } else {
+                    ExternalResult::Applied {
+                        output: json!({"finished": true}),
+                        external_id: None,
+                        usage,
+                        physical_evidence: None,
+                    }
+                }
+            };
+            let mut usage = Usage::measured(2, 0, 3);
+            usage.quantities.insert("calls".into(), 1);
+            if !complete {
+                match source {
+                    "receipt" => usage.output = None,
+                    "observation" => {
+                        usage.quantities.clear();
+                    }
+                    "applied" | "storage-limit" => {
+                        usage.input = Some(8);
+                        usage.micro_usd = None;
+                    }
+                    "failed" => {
+                        usage.output = None;
+                        usage.micro_usd = Some(9);
+                        usage.quantities.insert("calls".into(), 2);
+                    }
+                    "svg-inconsistent"
+                    | "svg-cost-mismatch"
+                    | "svg-with-invalid-primary"
+                    | "svg-token-sum-overflow" => {
+                        usage = Usage::measured(8, 0, 9);
+                        usage.quantities.insert("calls".into(), 2);
+                        let mut svg = SvgUsage {
+                            model: Some("author".into()),
+                            input: Some(4),
+                            output: Some(3),
+                            total: Some(7),
+                            reported: json!({
+                                "model": "author", "input_tokens": 4,
+                                "output_tokens": 3, "total_tokens": 7
+                            }),
+                            micro_usd: Some(7),
+                            price: Some(SvgAuthorPrice {
+                                model: "author".into(),
+                                input: 1_000_000,
+                                output: 1_000_000,
+                                reasoning_in_output: true,
+                            }),
+                            ..Default::default()
+                        };
+                        match source {
+                            "svg-inconsistent" => {
+                                svg.total = Some(8);
+                                svg.reported["total_tokens"] = json!(8);
+                                svg.micro_usd = None;
+                                svg.price = None;
+                            }
+                            "svg-cost-mismatch" => svg.micro_usd = Some(99),
+                            "svg-token-sum-overflow" => {
+                                svg.input = Some(u64::MAX - 3);
+                                svg.total = Some(u64::MAX);
+                                svg.reported["input_tokens"] = json!(u64::MAX - 3);
+                                svg.reported["total_tokens"] = json!(u64::MAX);
+                                svg.micro_usd = None;
+                                svg.price = None;
+                            }
+                            _ => usage.issue = Some(UsageIssue::Invalid),
+                        }
+                        usage.svg_usage = Some(Box::new(svg));
+                    }
+                    "primary-cost-overflow" => {
+                        usage = Usage::measured(8, 0, 0);
+                        usage.micro_usd = None;
+                        usage.issue = Some(UsageIssue::ArithmeticOverflow);
+                        usage.quantities.insert("calls".into(), 2);
+                    }
+                    "overflow" | "unmarked-overflow" => {
+                        usage.input = Some(u64::MAX);
+                        usage.output = Some(1);
+                        usage.micro_usd = Some(99);
+                        usage.quantities.insert("calls".into(), 99);
+                        if source == "overflow" {
+                            usage.issue = Some(UsageIssue::ArithmeticOverflow);
+                        }
+                    }
+                    "invalid" | "unmarked-invalid" | "mixed" => {
+                        usage.input = Some(90);
+                        usage.micro_usd = Some(99);
+                        usage.quantities.insert("calls".into(), 99);
+                        if source == "unmarked-invalid" {
+                            usage.cached = Some(91);
+                        } else {
+                            usage.issue = Some(UsageIssue::Invalid);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if matches!(source, "receipt" | "storage-limit" | "mixed") {
+                first
+                    .observe_usage_receipt(&claim, &op.id, usage.clone(), 2)
+                    .await
+                    .unwrap();
+                if source == "mixed" {
+                    let mut observed = Usage::measured(8, 0, 7);
+                    observed.output = None;
+                    observed.quantities.insert("calls".into(), 2);
+                    first
+                        .observe_result(&claim, &op.id, result(observed), 2)
+                        .await
+                        .unwrap();
+                }
+                if source == "storage-limit" {
+                    let mut observed = Usage::measured(1, 0, 7);
+                    observed.output = None;
+                    first
+                        .observe_result(&claim, &op.id, result(observed), 2)
+                        .await
+                        .unwrap();
+                    first.settle_storage_limit(&claim, &op.id, 2).await.unwrap();
+                }
+            } else if !complete && matches!(source, "applied" | "failed") {
+                assert_eq!(
+                    first.record(&claim, &op.id, result(usage.clone()), 2).await,
+                    Err(Error::UsageUnknown)
+                );
+            } else {
+                first
+                    .observe_result(&claim, &op.id, result(usage.clone()), 2)
+                    .await
+                    .unwrap();
+            }
+            first
+                .terminate(&claim, Terminal::Failed("definition unavailable".into()), 3)
+                .await
+                .unwrap();
+            first
+                .cleanup(&claim, Progress::Confirmed, Progress::Confirmed, 4)
+                .await
+                .unwrap();
+
+            let reopened = reopen().await;
+            let before = first.get(&run).await.unwrap();
+            let balance = first.account(&account).await.unwrap();
+            let saved = first.operation(&run, "tool").await.unwrap().unwrap();
+            assert_eq!(
+                reopened.terminate_at_reservation(&claim, 19).await,
+                Err(Error::Pending("operation settlement".into()))
+            );
+            assert_eq!(reopened.get(&run).await.unwrap(), before);
+            assert_eq!(reopened.account(&account).await.unwrap(), balance);
+            assert_eq!(
+                reopened.operation(&run, "tool").await.unwrap(),
+                Some(saved.clone())
+            );
+            if source == "mixed" {
+                assert_eq!(saved.usage_receipt.as_deref(), Some(&usage));
+                assert_eq!(saved.usage_observations.len(), 1);
+            } else if source.starts_with("svg-")
+                || matches!(
+                    source,
+                    "overflow"
+                        | "primary-cost-overflow"
+                        | "unmarked-overflow"
+                        | "invalid"
+                        | "unmarked-invalid"
+                )
+            {
+                assert_eq!(saved.usage_observations, vec![usage.clone()]);
+            }
+
+            if complete {
+                assert_eq!(
+                    reopened.terminate_at_reservation(&claim, 20).await,
+                    Err(Error::Pending("operation settlement".into()))
+                );
+                let current = reopened.claim(&run, "observer", 20, 1).await.unwrap();
+                if source == "receipt" {
+                    reopened
+                        .settle_storage_limit(&current, &op.id, 20)
+                        .await
+                        .unwrap();
+                } else {
+                    reopened
+                        .record(&current, &op.id, result(usage), 20)
+                        .await
+                        .unwrap();
+                }
+                let balance = first.account(&account).await.unwrap();
+                assert_eq!(balance.used, Amount::new(2, 3));
+                assert_eq!(balance.reserved, Amount::default());
+                continue;
+            }
+
+            let (left, right) = tokio::join!(
+                first.terminate_at_reservation(&claim, 20),
+                reopened.terminate_at_reservation(&claim, 20),
+            );
+            assert_eq!(left, Ok(()), "{source}");
+            assert_eq!(right, Ok(()), "{source}");
+            let closed = reopened.operation(&run, "tool").await.unwrap().unwrap();
+            let mut exception =
+                OutcomeException::unsettled("tool", OperationKind::Tool, OperationState::Unknown);
+            exception.unsettled = false;
+            exception.usage_issue = match source {
+                "applied" => Some(UsageIssue::PricingUnavailable),
+                "storage-limit" => Some(UsageIssue::Incomplete),
+                "failed" => Some(UsageIssue::Incomplete),
+                "observation" => Some(UsageIssue::SettlementUnverified),
+                "overflow" | "primary-cost-overflow" => Some(UsageIssue::ArithmeticOverflow),
+                "svg-inconsistent"
+                | "svg-cost-mismatch"
+                | "svg-with-invalid-primary"
+                | "svg-token-sum-overflow"
+                | "unmarked-overflow"
+                | "invalid"
+                | "unmarked-invalid" => Some(UsageIssue::Invalid),
+                "mixed" => Some(UsageIssue::Incomplete),
+                _ => None,
+            };
+            expect_operations(&run, vec![exception]);
+            assert_eq!(closed.state, OperationState::Unknown);
+            assert!(closed.settled);
+            assert!(!closed.unknown_usage);
+            assert_eq!(closed.finished_at, Some(20));
+            assert_eq!(closed.usage_receipt, saved.usage_receipt);
+            assert_eq!(closed.usage_observations, saved.usage_observations);
+            assert_eq!(closed.unsettled_result, saved.unsettled_result);
+            assert_eq!(closed.result, saved.result);
+            let after = reopened.get(&run).await.unwrap();
+            assert_eq!(after.state, before.state);
+            assert_eq!(after.settlement, Progress::Confirmed);
+            assert_eq!(after.revision, before.revision + 1);
+            let charged = reopened.account(&account).await.unwrap();
+            assert_eq!(
+                charged.used,
+                match source {
+                    "applied" => Amount::new(8, 5),
+                    "storage-limit" | "mixed" => Amount::new(8, 7),
+                    "failed" => Amount::new(5, 9),
+                    "svg-inconsistent" | "svg-token-sum-overflow" => Amount::new(8, 9),
+                    "svg-cost-mismatch" => Amount::new(15, 9),
+                    "svg-with-invalid-primary" => Amount::new(7, 7),
+                    "primary-cost-overflow" => Amount::new(8, 5),
+                    "unmarked-overflow" => Amount::new(5, 99),
+                    _ => reserve,
+                },
+                "{source}",
+            );
+            assert_eq!(charged.reserved, Amount::default());
+            assert_eq!(charged.unknown, 0);
+            assert_eq!(
+                charged.quantity_used["calls"],
+                match source {
+                    "failed"
+                    | "mixed"
+                    | "svg-inconsistent"
+                    | "svg-cost-mismatch"
+                    | "svg-token-sum-overflow"
+                    | "primary-cost-overflow" => 2,
+                    "overflow" | "unmarked-overflow" | "unmarked-invalid" => 99,
+                    _ => 1,
+                },
+                "{source}",
+            );
+            assert_eq!(charged.quantity_reserved["calls"], 0);
+
+            let mut actual = Usage::measured(30, 0, 40);
+            actual.quantities.insert("calls".into(), 3);
+            let actual = result(actual);
+            assert_eq!(
+                first.record(&claim, &op.id, actual.clone(), 21).await,
+                Err(Error::OwnershipLost)
+            );
+            let current = reopened.claim(&run, "observer", 21, 1).await.unwrap();
+            let late = reopened.late_results(&current, 21).await.unwrap();
+            assert_eq!(late.len(), 1);
+            assert_eq!(late[0].result, actual);
+            assert_eq!(
+                reopened.record(&current, &op.id, actual, 21).await,
+                Err(Error::Conflict)
+            );
+            assert_eq!(first.account(&account).await.unwrap(), charged);
+            assert_eq!(first.operation(&run, "tool").await.unwrap(), Some(closed));
+        }
+    }
+}
+
+/// Return a reservation that never sent anything, even without a billable attempt.
+pub async fn reservation_closure_with_no_send<S: ControlStore>(store: Arc<S>) {
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "unsent-only", account.clone(), "answer"))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "sender", 0, 10).await.unwrap();
+    let mut request = DispatchRequest::new(
+        "tool",
+        OperationKind::Tool,
+        "fake",
+        json!({}),
+        Amount::new(5, 5),
+    );
+    request.quantities.insert("calls".into(), 1);
+    store.begin(&claim, request, 0).await.unwrap();
+    store.terminate_at_reservation(&claim, 10).await.unwrap();
+    let closed = store.get(&run).await.unwrap();
+    let outcome = Terminal::OutcomeUnknown("operation outcome unresolved".into());
+    assert_eq!(closed.state, RunState::Terminal(outcome));
+    expect(
+        &run,
+        ExpectedOutcome {
+            terminal_unknown: true,
+            ..ExpectedOutcome::default()
+        },
+    );
+    assert_eq!(closed.delivery, Delivery::None);
+    assert_eq!(closed.settlement, Progress::Confirmed);
+    assert_eq!(closed.stop, Progress::NotRequired);
+    assert_eq!(closed.cleanup, Progress::NotRequired);
+    store.terminate_at_reservation(&claim, 10).await.unwrap();
+    assert_eq!(store.get(&run).await.unwrap(), closed);
+    let saved = store.operation(&run, "tool").await.unwrap().unwrap();
+    assert!(saved.settled);
+    assert_eq!(saved.send_count, 0);
+    let balance = store.account(&account).await.unwrap();
+    assert_eq!(balance.used, Amount::default());
+    assert_eq!(balance.reserved, Amount::default());
+    assert_eq!(
+        balance
+            .quantity_used
+            .get("calls")
+            .copied()
+            .unwrap_or_default(),
+        0
+    );
+    assert_eq!(
+        balance
+            .quantity_reserved
+            .get("calls")
+            .copied()
+            .unwrap_or_default(),
+        0
+    );
+}
+
 /// Check exponential terminal reconciliation claims against the same durable ledger.
 pub async fn terminal_claim_backoff<S: ControlStore>(first: Arc<S>, reopened: Arc<S>) {
     let account = first

@@ -38,13 +38,13 @@ fn u08_reserve_only_on_code_demand_and_keep_unknown_cost() {
     block_on(async {
         let (s, c, a) = setup().await;
         let rt = runtime(s.clone(), FakeModel::default(), vec![]);
-        let ledger = MemoryExecutionLedger::default();
+        let ledger = s.execution_ledger();
         let b = FakeExecutionBackend::default();
         assert!(ledger.pending().await.unwrap().is_empty());
         assert_eq!(s.slot_count(OperationKind::Sandbox).await, 0);
         b.unknown_cost.store(true, Ordering::SeqCst);
         let result = rt
-            .execute_backend(&c, "code", request(), Amount::new(0, 100), &ledger, &b)
+            .execute_backend(&c, "code", request(), Amount::new(0, 100), &b)
             .await
             .unwrap();
         assert!(matches!(result, ExternalResult::Accepted { .. }));
@@ -55,7 +55,7 @@ fn u08_reserve_only_on_code_demand_and_keep_unknown_cost() {
         assert_eq!(s.account(&a).await.unwrap().reserved.micro_usd, 100);
         b.unknown_cost.store(false, Ordering::SeqCst);
         assert!(matches!(
-            rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &ledger, &b)
+            rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &b)
                 .await
                 .unwrap(),
             ExternalResult::Applied { .. }
@@ -70,20 +70,14 @@ fn a08_cancel_during_acquisition_and_late_environment_is_never_started() {
     block_on(async {
         let (s, c, _) = setup().await;
         let rt = runtime(s.clone(), FakeModel::default(), vec![]);
-        let ledger = MemoryExecutionLedger::default();
+        let ledger = s.execution_ledger();
         let b = FakeExecutionBackend::default();
         b.delay.store(true, Ordering::SeqCst);
-        let mut running = std::pin::pin!(rt.execute_backend(
-            &c,
-            "code",
-            request(),
-            Amount::new(0, 100),
-            &ledger,
-            &b
-        ));
+        let mut running =
+            std::pin::pin!(rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &b));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(running.as_mut().poll(&mut cx).is_pending());
-        rt.cancel_backend(&c, "code", &ledger, &b).await.unwrap();
+        rt.cancel_backend(&c, "code", &b).await.unwrap();
         b.delay.store(false, Ordering::SeqCst);
         let _ = running.await;
         let op = s.operation(&c.run, "code").await.unwrap().unwrap();
@@ -99,11 +93,11 @@ fn a14_cleanup_worker_restart_and_duplicate_reconciliation() {
     block_on(async {
         let (s, c, _) = setup().await;
         let rt = runtime(s.clone(), FakeModel::default(), vec![]);
-        let ledger = MemoryExecutionLedger::default();
+        let ledger = s.execution_ledger();
         let b = FakeExecutionBackend::default();
         b.fail_cleanup.store(true, Ordering::SeqCst);
         assert_eq!(
-            rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &ledger, &b)
+            rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &b)
                 .await
                 .unwrap(),
             runtrell_testkit::ambiguous_fixture()
@@ -115,7 +109,7 @@ fn a14_cleanup_worker_restart_and_duplicate_reconciliation() {
         let rt = runtime(s.clone(), FakeModel::default(), vec![]);
         for _ in 0..2 {
             assert!(matches!(
-                rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &ledger, &b)
+                rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &b)
                     .await
                     .unwrap(),
                 ExternalResult::Applied { .. }
@@ -130,16 +124,16 @@ fn lost_acquisition_response_is_found_and_cancelled_without_second_execution() {
     block_on(async {
         let (s, c, _) = setup().await;
         let rt = runtime(s.clone(), FakeModel::default(), vec![]);
-        let ledger = MemoryExecutionLedger::default();
+        let ledger = s.execution_ledger();
         let b = FakeExecutionBackend::default();
         b.lose.store(true, Ordering::SeqCst);
         assert_eq!(
-            rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &ledger, &b)
+            rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &b)
                 .await
                 .unwrap(),
             runtrell_testkit::ambiguous_fixture()
         );
-        rt.cancel_backend(&c, "code", &ledger, &b).await.unwrap();
+        rt.cancel_backend(&c, "code", &b).await.unwrap();
         let op = s.operation(&c.run, "code").await.unwrap().unwrap();
         assert!(
             ledger
@@ -237,17 +231,17 @@ fn lost_acquisition_response_resumes_original_environment() {
     block_on(async {
         let (s, c, _) = setup().await;
         let rt = runtime(s.clone(), FakeModel::default(), vec![]);
-        let ledger = MemoryExecutionLedger::default();
+        let ledger = s.execution_ledger();
         let b = FakeExecutionBackend::default();
         b.lose.store(true, Ordering::SeqCst);
         assert_eq!(
-            rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &ledger, &b)
+            rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &b)
                 .await
                 .unwrap(),
             runtrell_testkit::ambiguous_fixture()
         );
         assert!(matches!(
-            rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &ledger, &b)
+            rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &b)
                 .await
                 .unwrap(),
             ExternalResult::Applied { .. }
@@ -300,7 +294,6 @@ fn acquisition_timeout_preserves_reservation_and_late_environment() {
     block_on(async {
         let (s, c, a) = setup().await;
         let rt = runtime(s.clone(), FakeModel::default(), vec![]);
-        let ledger = MemoryExecutionLedger::default();
         let b = FakeExecutionBackend::default();
         b.delay.store(true, Ordering::SeqCst);
         let mut request = request();
@@ -310,7 +303,6 @@ fn acquisition_timeout_preserves_reservation_and_late_environment() {
             "code",
             request.clone(),
             Amount::new(0, 100),
-            &ledger,
             &b
         ));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -324,7 +316,7 @@ fn acquisition_timeout_preserves_reservation_and_late_environment() {
         assert_eq!(s.account(&a).await.unwrap().reserved.micro_usd, 100);
         b.delay.store(false, Ordering::SeqCst);
         assert!(matches!(
-            rt.execute_backend(&c, "code", request, Amount::new(0, 100), &ledger, &b)
+            rt.execute_backend(&c, "code", request, Amount::new(0, 100), &b)
                 .await
                 .unwrap(),
             ExternalResult::Applied { .. }
@@ -338,13 +330,12 @@ fn a18_reclaimed_resources_and_unknown_cost_have_distinct_run_states() {
     block_on(async {
         let (s, c, a) = setup().await;
         let rt = runtime(s.clone(), FakeModel::default(), vec![]);
-        let ledger = MemoryExecutionLedger::default();
         let b = FakeExecutionBackend::default();
         b.unknown_cost.store(true, Ordering::SeqCst);
-        rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &ledger, &b)
+        rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &b)
             .await
             .unwrap();
-        rt.cancel_backend(&c, "code", &ledger, &b).await.unwrap();
+        rt.cancel_backend(&c, "code", &b).await.unwrap();
         let run = s.get(&c.run).await.unwrap();
         assert_eq!(run.stop, Progress::Confirmed);
         assert_eq!(run.cleanup, Progress::Confirmed);
@@ -366,25 +357,19 @@ fn a08_environment_created_after_cancellation_is_discovered_and_destroyed() {
     block_on(async {
         let (s, c, _) = setup().await;
         let rt = runtime(s.clone(), FakeModel::default(), vec![]);
-        let ledger = MemoryExecutionLedger::default();
+        let ledger = s.execution_ledger();
         let b = FakeExecutionBackend::default();
         b.create_late.store(true, Ordering::SeqCst);
-        let mut running = std::pin::pin!(rt.execute_backend(
-            &c,
-            "code",
-            request(),
-            Amount::new(0, 100),
-            &ledger,
-            &b
-        ));
+        let mut running =
+            std::pin::pin!(rt.execute_backend(&c, "code", request(), Amount::new(0, 100), &b));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(running.as_mut().poll(&mut cx).is_pending());
-        rt.cancel_backend(&c, "code", &ledger, &b).await.unwrap();
+        rt.cancel_backend(&c, "code", &b).await.unwrap();
         assert_eq!(s.get(&c.run).await.unwrap().stop, Progress::Unknown);
         assert_eq!(s.slot_count(OperationKind::Sandbox).await, 1);
         b.create_late.store(false, Ordering::SeqCst);
         let _ = running.await;
-        rt.cancel_backend(&c, "code", &ledger, &b).await.unwrap();
+        rt.cancel_backend(&c, "code", &b).await.unwrap();
         let op = s.operation(&c.run, "code").await.unwrap().unwrap();
         let record = ledger.get(&c.run, &op.id).await.unwrap();
         assert!(record.reclaimed());

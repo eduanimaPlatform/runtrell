@@ -29,6 +29,7 @@ mod persistence;
 pub use erasure::RunErasureState;
 pub use observation::storage_error;
 use observation::storage_error as storage;
+pub use runtrell::LateResult;
 
 /// Creates pool options that discard connections with abandoned transactions.
 ///
@@ -82,6 +83,8 @@ struct Ledger {
     slots: BTreeMap<String, SlotRequest>,
     queue: VecDeque<QueueEntry>,
     phase_children_pending: bool,
+    ready_settlement_children: BTreeSet<RunHandle>,
+    unreviewed_late_attempts: BTreeSet<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct SlotWire {
@@ -98,16 +101,6 @@ struct QueueWire {
     scheduling: SchedulingPolicy,
     deadline: u64,
 }
-/// An immutable observation; never authorizes settlement or releases a slot.
-#[derive(Clone, Debug)]
-pub struct LateResult {
-    pub operation: String,
-    pub generation: u64,
-    pub worker: String,
-    pub observed_at: u64,
-    pub result: ExternalResult,
-}
-
 /// Tables the schema creates; `connect` requires every one.
 const SCHEMA_TABLES: [&str; 17] = [
     "owner_receipts",
@@ -290,6 +283,13 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| storage("PgStore::initialize", e))?;
+        sqlx::raw_sql(
+            &include_str!("../migrations/0011_late_result_rejection.sql")
+                .replace("{{schema}}", &store.schema),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| storage("PgStore::initialize", e))?;
         let config = capacity_value(&store.capacity);
         sqlx::query(&format!("INSERT INTO {}.schema_config(singleton,version,capacity) VALUES(true,{SCHEMA_VERSION},$1) ON CONFLICT DO NOTHING", store.schema))
             .bind(&config).execute(&mut *tx).await.map_err(|e| storage("PgStore::initialize", e))?;
@@ -413,6 +413,17 @@ impl PgStore {
         if !has_capacity_scopes {
             return Err(Error::NotFound);
         }
+        let has_late_result_rejection: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid = to_regclass($1) \
+             AND attname = 'rejected' AND NOT attisdropped)",
+        )
+        .bind(format!("{}.late_results", store.schema))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| storage("PgStore::connect", e))?;
+        if !has_late_result_rejection {
+            return Err(Error::NotFound);
+        }
         if saved != capacity_value(&store.capacity) {
             return Err(Error::Conflict);
         }
@@ -485,11 +496,11 @@ impl PgStore {
     pub async fn late_results(&self, c: &Claim, now: u64) -> Result<Vec<LateResult>> {
         self.check(c, now, false).await?;
         let rows = sqlx::query(&format!(
-            "SELECT l.operation,l.generation,l.worker,l.observed_at::text AS at,l.result
+            "SELECT l.operation,l.generation,l.worker,l.observed_at::text AS at,l.result,l.digest
              FROM {}.late_results l JOIN {}.attempts a ON a.id=l.operation
              JOIN {}.runs r ON r.tenant=a.tenant AND r.id=a.run_id
              WHERE r.tenant=$1 AND r.id=$2 AND r.owner_worker=$3
-             AND r.owner_generation=$4::text::numeric AND NOT a.retired
+             AND r.owner_generation=$4::text::numeric AND NOT a.retired AND NOT l.rejected
              ORDER BY l.observed_at,l.digest",
             self.schema, self.schema, self.schema,
         ))
@@ -523,6 +534,9 @@ impl PgStore {
                         r.try_get("result")
                             .map_err(|e| storage("PgStore::late_results", e))?,
                     )?,
+                    digest: r
+                        .try_get("digest")
+                        .map_err(|e| storage("PgStore::late_results", e))?,
                 })
             })
             .collect()

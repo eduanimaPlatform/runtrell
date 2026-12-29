@@ -11,6 +11,7 @@ trait ErasedTool: Send + Sync {
     fn authorize_input<'a>(&'a self, run: &'a RunRecord, input: &'a Value) -> Call<'a, ()>;
     fn authorize_result<'a>(&'a self, run: &'a RunRecord, output: &'a Value) -> Call<'a, ()>;
     fn quote<'a>(&'a self, run: &'a RunRecord, input: &'a Value) -> Call<'a, Amount>;
+    fn matches_control_store(&self, store: *const ()) -> bool;
     fn operation_kind(&self) -> OperationKind;
     fn pricing_snapshot(&self) -> Option<models::PricingSnapshot>;
     fn descriptor(&self) -> ToolDescriptor;
@@ -41,6 +42,9 @@ impl<T: Tool> ErasedTool for Erase<T> {
     }
     fn quote<'a>(&'a self, run: &'a RunRecord, input: &'a Value) -> Call<'a, Amount> {
         Box::pin(self.0.quote(run, input))
+    }
+    fn matches_control_store(&self, store: *const ()) -> bool {
+        self.0.matches_control_store(store)
     }
     fn operation_kind(&self) -> OperationKind {
         self.0.operation_kind()
@@ -103,6 +107,9 @@ impl Tool for RegisteredTool {
     }
     async fn quote(&self, run: &RunRecord, input: &Value) -> Result<Amount> {
         self.0.quote(run, input).await
+    }
+    fn matches_control_store(&self, store: *const ()) -> bool {
+        self.0.matches_control_store(store)
     }
     fn operation_kind(&self) -> OperationKind {
         self.0.operation_kind()

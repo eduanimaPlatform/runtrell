@@ -18,6 +18,12 @@ struct Entry {
 /// Simulated external inventory, independent of a backend client's lifetime.
 #[derive(Clone, Default)]
 pub struct FakeExecutionRegistry(Arc<Mutex<BTreeMap<String, Entry>>>);
+impl FakeExecutionRegistry {
+    /// Whether no backend has ever acquired an environment.
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct FakeExecutionBackend {
