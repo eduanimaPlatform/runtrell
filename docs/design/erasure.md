@@ -20,7 +20,8 @@ After the latest claim expires, `RunStore::terminate_at_reservation` can
 settle unresolved sends whose recovery window has ended. It charges the
 greater of the pinned reservation and valid, representable partial usage for
 each budget dimension. The attempt retains evidence of invalid and overflowing
-usage components excluded from the charge. Sufficient settlement evidence
+usage components excluded from the charge. Valid token counters that overflow
+exhaust the reservation's token-limited accounts. Sufficient settlement evidence
 remains eligible for ordinary settlement.
 Sandbox closure requires physical reclamation in the matching execution record.
 The reservation charge settles its remaining cost obligation. A resource

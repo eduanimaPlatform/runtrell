@@ -182,7 +182,7 @@ async fn document_errors_debug_trace_and_provider_echoes_are_redacted() {
                 _: &'a ExternalAttachment,
                 _: runtrell::preparation::MemoryReservation,
             ) -> ResolveFuture<'a> {
-                Box::pin(async { Err(ResolutionError) })
+                Box::pin(async { Err(ResolutionError::Rejected) })
             }
         }
         c.attachment_resolver = Some(Arc::new(Refuse));

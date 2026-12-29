@@ -1021,6 +1021,7 @@ pub async fn reservation_closure_after_usage_window<S: ControlStore>(
         "applied",
         "failed",
         "storage-limit",
+        "image-missing-usage",
         "svg-inconsistent",
         "svg-cost-mismatch",
         "svg-with-invalid-primary",
@@ -1037,6 +1038,7 @@ pub async fn reservation_closure_after_usage_window<S: ControlStore>(
                 && matches!(
                     source,
                     "storage-limit"
+                        | "image-missing-usage"
                         | "svg-inconsistent"
                         | "svg-cost-mismatch"
                         | "svg-with-invalid-primary"
@@ -1066,7 +1068,7 @@ pub async fn reservation_closure_after_usage_window<S: ControlStore>(
                 .unwrap();
             let claim = first.claim(&run, "sender", 0, 10).await.unwrap();
             let reserve = Amount::new(5, 5);
-            let target = if source.starts_with("svg-") {
+            let target = if source.starts_with("svg-") || source == "image-missing-usage" {
                 "image.generate"
             } else {
                 "fake"
@@ -1113,6 +1115,12 @@ pub async fn reservation_closure_after_usage_window<S: ControlStore>(
                         usage.output = None;
                         usage.micro_usd = Some(9);
                         usage.quantities.insert("calls".into(), 2);
+                    }
+                    "image-missing-usage" => {
+                        usage = Usage {
+                            issue: Some(UsageIssue::Missing),
+                            ..Usage::default()
+                        };
                     }
                     "svg-inconsistent"
                     | "svg-cost-mismatch"
@@ -1209,7 +1217,7 @@ pub async fn reservation_closure_after_usage_window<S: ControlStore>(
                         .unwrap();
                     first.settle_storage_limit(&claim, &op.id, 2).await.unwrap();
                 }
-            } else if !complete && matches!(source, "applied" | "failed") {
+            } else if !complete && matches!(source, "applied" | "failed" | "image-missing-usage") {
                 assert_eq!(
                     first.record(&claim, &op.id, result(usage.clone()), 2).await,
                     Err(Error::UsageUnknown)
@@ -1298,6 +1306,7 @@ pub async fn reservation_closure_after_usage_window<S: ControlStore>(
                 "failed" => Some(UsageIssue::Incomplete),
                 "observation" => Some(UsageIssue::SettlementUnverified),
                 "overflow" | "primary-cost-overflow" => Some(UsageIssue::ArithmeticOverflow),
+                "image-missing-usage" => Some(UsageIssue::Missing),
                 "svg-inconsistent"
                 | "svg-cost-mismatch"
                 | "svg-with-invalid-primary"
@@ -1339,6 +1348,18 @@ pub async fn reservation_closure_after_usage_window<S: ControlStore>(
             );
             assert_eq!(charged.reserved, Amount::default());
             assert_eq!(charged.unknown, 0);
+            assert_eq!(
+                charged.admission(false),
+                if matches!(
+                    source,
+                    "overflow" | "unmarked-overflow" | "svg-token-sum-overflow"
+                ) {
+                    Err(Error::BudgetAtLimit)
+                } else {
+                    Ok(())
+                },
+                "{source}",
+            );
             assert_eq!(
                 charged.quantity_used["calls"],
                 match source {
@@ -1977,6 +1998,13 @@ pub async fn image_storage_fault_matrix<S: ControlStore + 'static>(store: Arc<S>
             Some(Error::OwnershipLost),
             1,
         ),
+        (
+            "response-after-takeover-at-image-limit",
+            None,
+            Some(DataClass::Intermediate),
+            Some(Error::OwnershipLost),
+            1,
+        ),
         ("image-body", None, Some(DataClass::Intermediate), None, 1),
         (
             "limit-after-usage-write-failure",
@@ -2010,7 +2038,14 @@ pub async fn image_storage_fault_matrix<S: ControlStore + 'static>(store: Arc<S>
     ] {
         let mut f = fixture(store.clone(), &format!("image-fault-{stage}")).await;
         f.provider.usage = Usage::measured(3, 5, 8);
-        if expected_first_error == Some(Error::OwnershipLost) {
+        let takeover = stage == "response-after-takeover-at-image-limit";
+        let response_entered = Arc::new(tokio::sync::Notify::new());
+        let response_release = Arc::new(tokio::sync::Notify::new());
+        if takeover {
+            let entered = response_entered.clone();
+            f.provider.on_response = Some(Arc::new(move || entered.notify_one()));
+            f.provider.response_release = Some(response_release.clone());
+        } else if expected_first_error == Some(Error::OwnershipLost) {
             let clock = f.clock.clone();
             f.provider.on_response = Some(Arc::new(move || clock.set(10)));
         }
@@ -2027,7 +2062,26 @@ pub async fn image_storage_fault_matrix<S: ControlStore + 'static>(store: Arc<S>
         let first = store.claim(&f.handle, "first", 0, 10).await.unwrap();
         let faulty = Arc::new(crate::faulty::Faulty::new(store.clone()));
         *faulty.fault.lock().unwrap() = fault;
-        let result = f.runtime(faulty.clone()).drive(&first).await;
+        let runtime = f.runtime(faulty.clone());
+        let drive = runtime.drive(&first);
+        let (result, successor) = if takeover {
+            let acquire = async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    response_entered.notified(),
+                )
+                .await
+                .expect("the response must wait until the next worker claims the Run");
+                f.clock.set(10);
+                let successor = store.claim(&f.handle, "second", 10, 100).await.unwrap();
+                response_release.notify_one();
+                successor
+            };
+            let (result, successor) = tokio::join!(drive, acquire);
+            (result, Some(successor))
+        } else {
+            (drive.await, None)
+        };
         assert!(
             faulty.fault.lock().unwrap().is_none(),
             "{stage}: fault was not exercised"
@@ -2040,7 +2094,19 @@ pub async fn image_storage_fault_matrix<S: ControlStore + 'static>(store: Arc<S>
         let claim = if let Some(error) = expected_first_error {
             assert_eq!(result, Err(error), "{stage}");
             f.clock.set(10);
-            let successor = store.claim(&f.handle, "second", 10, 100).await.unwrap();
+            if takeover {
+                let attempt = f.op(&*store).await;
+                assert_eq!(attempt.usage_receipt.as_deref(), Some(&f.provider.usage));
+                assert!(!attempt.settled);
+                assert_eq!(
+                    store.settle_storage_limit(&first, &attempt.id, 10).await,
+                    Err(Error::OwnershipLost)
+                );
+            }
+            let successor = match successor {
+                Some(successor) => successor,
+                None => store.claim(&f.handle, "second", 10, 100).await.unwrap(),
+            };
             assert_eq!(
                 f.runtime(store.clone())
                     .drive(&successor)

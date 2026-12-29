@@ -358,6 +358,9 @@ attempt write lock. A stale lookup cannot downgrade saved evidence. Valid
 operation-boundary evidence from an old owner can be appended after settlement
 or while the current owner prepares a replay of the same attempt. The append
 checks the operation and attempt binding and leaves the ledger intact.
+Migration 0013 records the worker on send admission. A delayed accounting-only
+receipt can be retained by the worker and generation that released the latest
+send while the attempt remains open. The current owner settles that receipt.
 
 The settled result is authoritative. Settlement clears redundant usage
 observations and unsettled results. Pending attempts retain partial evidence

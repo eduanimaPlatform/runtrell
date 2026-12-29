@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.13.0-rc.25
+
+- Exhaust token-limited accounts when valid token usage overflows during
+  reservation closure. Keep the original observations and independently
+  measured cost.
+- Recheck the previous ACP turn on the next prompt after an unconfirmed stop.
+  Admit new work after the Run reports that it stopped.
+- Preserve image usage from the original sender after takeover so the current
+  owner can settle it even when the response exceeds storage limits. Apply
+  PostgreSQL migration 0013 to record the sender on new attempts. It changes the
+  table only when the column is missing. Rust code
+  constructing `Operation` directly must supply the `send_worker` field.
+  Test code constructing `FakeImages` directly can use `..Default::default()`
+  to leave its new response gate unset.
+- Bound body admission by the dispatch deadline and let the expiry sweep reclaim
+  attempts still waiting on store locks. Apply reservation deadlines consistently
+  in the memory and PostgreSQL stores.
+- Use `ResolutionError::Unavailable` for temporary external attachment
+  failures and `ResolutionError::Rejected` for a refused binding. Replace
+  the former unit value with the appropriate variant in resolver implementations.
+- Reserve an unused loopback socket for the provider connection-refusal test
+  to prevent other parallel fixtures from claiming its port.
+- Public API changes introduced in 0.13.0-rc.22 include
+  `Error::RetryBackoff { until }` and `CloseReason::ToolPreparationRejected`.
+  Update exhaustive matches for both variants. The public test helper
+  `budget_contracts::slow_shared_account_selection` takes a store-clock
+  validity window as its second argument.
+
 ## 0.13.0-rc.24
 
 - Apply PostgreSQL migration 0012 with the schema owner. Terminal transitions

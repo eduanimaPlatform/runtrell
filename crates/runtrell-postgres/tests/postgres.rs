@@ -495,7 +495,7 @@ async fn different_tokio_runtimes_share_one_durable_reservation_authority() {
                         .connect(&url)
                         .await
                         .unwrap();
-                    let s = PgStore::initialize(pool, &schema, Capacity::default())
+                    let s = PgStore::connect(pool, &schema, Capacity::default())
                         .await
                         .unwrap();
                     s.begin(

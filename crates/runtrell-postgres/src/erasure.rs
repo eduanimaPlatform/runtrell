@@ -259,6 +259,7 @@ impl PgStore {
                 }
                 op.unsettled_result = None;
                 op.usage_receipt = None;
+                op.send_worker = None;
                 op.lookup_failure = None;
                 op.accepted_external_id = None;
                 for entry in &mut op.approvals {
@@ -280,7 +281,7 @@ impl PgStore {
                 }
                 self.update_attempt(
                     &mut tx,
-                    "request,result,usage_observations,recovery,control_result,usage_receipt,unsettled_result,lookup_failure,accepted_external_id,approvals".split(','),
+                    "request,result,usage_observations,recovery,control_result,usage_receipt,send_worker,unsettled_result,lookup_failure,accepted_external_id,approvals".split(','),
                     encode_operation(&op)?,
                 )
                 .await?;

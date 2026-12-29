@@ -345,11 +345,12 @@ fn place<T: PartialEq>(
     }
 }
 
-pub struct ResolutionError;
-impl std::fmt::Debug for ResolutionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ResolutionError")
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolutionError {
+    /// The authorized source could not be read because of a temporary failure.
+    Unavailable,
+    /// The requested binding was refused or cannot be resolved.
+    Rejected,
 }
 impl std::fmt::Display for ResolutionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -357,6 +358,17 @@ impl std::fmt::Display for ResolutionError {
     }
 }
 impl std::error::Error for ResolutionError {}
+
+impl ResolutionError {
+    #[doc(hidden)]
+    pub fn into_runtime_error(self) -> Error {
+        match self {
+            Self::Unavailable => Error::TransientStorage,
+            Self::Rejected => Error::Invalid("ATTACHMENT_RESOLUTION".into()),
+        }
+    }
+}
+
 pub type ResolveFuture<'a> = Pin<
     Box<dyn Future<Output = std::result::Result<ResolvedAttachment, ResolutionError>> + Send + 'a>,
 >;

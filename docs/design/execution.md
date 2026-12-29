@@ -22,6 +22,8 @@ Lifecycle tests use `runtrell-testkit`'s `FakeExecutionBackend`, which simulates
 
 Untrusted code runs in a process backend. On macOS, sandbox-exec uses a deny-default profile with a read-only runtime, writable private scratch, no network, and no fork. On Linux, bubblewrap requires user, mount, PID, and network namespaces, private scratch, an explicit read-only runtime, and die-with-parent. The host supplies external tooling. Missing tools prevent startup. Container, VM, and cloud backends can implement the same contract.
 
+Ubuntu 23.10 and later can deny capabilities inside unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`). bubblewrap then fails before the program starts, for example with `loopback: Failed RTM_NEWADDR: Operation not permitted`. Load an AppArmor profile that allows `userns` for the bubblewrap executable. Do not turn the restriction off for the whole host, and do not run the payload without the network namespace.
+
 ## Enforcement capabilities
 
 | Limit | macOS ProcessBackend | Linux ProcessBackend (limited configuration) |

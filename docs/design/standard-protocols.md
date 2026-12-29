@@ -68,8 +68,9 @@ notification has no reply. The eventual prompt response reports
 `stopReason: "cancelled"`. Two optional fields in `_meta` distinguish store
 acceptance (`runtrell/cancellationAccepted`) from confirmed physical stop
 (`runtrell/stopConfirmed`). If a prompt finishes without confirmation that
-the work stopped, the agent closes the connection after the prompt response.
-The runtime host retains the Run for reconciliation.
+the work stopped, the next prompt rechecks the previous turn through `Turn::cancel`.
+The adapter returns `agent_busy` while the stop remains unconfirmed. It can admit a
+prompt on the same connection once the previous Run reports a confirmed stop.
 The built-in runtime turn keeps the prompt open during retry backoff and
 drives it again when the retry is due or a Run or claim deadline is reached.
 On a clean connection close the adapter cancels the active turn and drains the

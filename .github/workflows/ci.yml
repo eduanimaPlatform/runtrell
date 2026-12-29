@@ -159,12 +159,27 @@ jobs:
             mkdir /sys/fs/cgroup/runtrell-ci
             printf "+cpu +memory +pids" > /sys/fs/cgroup/runtrell-ci/cgroup.subtree_control
           '
+          # Ubuntu 24.04 denies capabilities in unprivileged user namespaces unless an
+          # AppArmor profile allows them. Allow bubblewrap alone; the restriction stays on.
+          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+            'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' |
+            sudo tee /etc/apparmor.d/bwrap >/dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          bwrap --unshare-user --unshare-net --ro-bind / / true
           # Inside the payload user namespace the administrator loses DAC override, so the
           # state root must not sit under the runner home (mode 0750, owned by runner).
           sudo install -d -o root -g root -m 0700 /var/lib/runtrell-ci-state
           echo "RUNTRELL_CGROUP_ROOT=/sys/fs/cgroup/runtrell-ci" >> "$GITHUB_ENV"
           echo "RUNTRELL_LINUX_STATE_ROOT=/var/lib/runtrell-ci-state" >> "$GITHUB_ENV"
           echo "RUNTRELL_PYTHON_VERSION=$(/usr/bin/python3 -c 'import platform; print(platform.python_version())')" >> "$GITHUB_ENV"
+      - name: Check ProcessBackend mount boundaries as an unprivileged user
+        run: |
+          set -euo pipefail
+          name=real_isolation_loop_output_fork_env_and_workspace_boundaries
+          cargo test -p runtrell --locked ${{ matrix.args }} --test execution -- \
+            --exact "$name" --include-ignored --color never | tee "$RUNNER_TEMP/process-isolation.log"
+          grep -Fx "test $name ... ok" "$RUNNER_TEMP/process-isolation.log"
       - name: Build unprivileged and list required tests
         run: |
           cargo build -p xtask --locked

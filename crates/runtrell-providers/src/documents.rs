@@ -231,7 +231,7 @@ impl Adapter {
                                 reservation.as_ref().ok_or_else(invalid)?.clone(),
                             )
                             .await
-                            .map_err(|_| Error::Invalid("ATTACHMENT_RESOLUTION".into()))?,
+                            .map_err(ResolutionError::into_runtime_error)?,
                     ),
                     Attachment::Stored(_) => Cow::Borrowed(stored.next().ok_or_else(invalid)?),
                 };

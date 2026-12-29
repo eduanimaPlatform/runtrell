@@ -318,6 +318,7 @@ impl MemoryStore {
             }
             op.state = OperationState::Intent;
             op.send_generation = None;
+            op.send_worker = None;
             op.replay_proof_generation = Some(claim.generation);
             // The claim that holds the proof now holds the unsent attempt.
             let limit = op.body_admission.take().and_then(|old| old.limit);
@@ -722,6 +723,7 @@ fn admit_child(
             settled: false,
             unknown_usage: false,
             send_generation: None,
+            send_worker: None,
             send_count: 0,
             body_admission: None,
             replay_proof_generation: None,
@@ -1323,6 +1325,7 @@ impl MemoryStore {
             op.body_admission = Some(admission);
             op.state = OperationState::Sent;
             op.send_generation = Some(c.generation);
+            op.send_worker = Some(c.worker.clone());
             op.send_count = op.send_count.checked_add(1).ok_or(Error::Conflict)?;
             if op.request.kind.uses_send_slot() && !s.slots.contains_key(id) {
                 let slot = SlotRequest {
@@ -1675,11 +1678,10 @@ impl OperationStore for MemoryStore {
     ) -> Result<()> {
         self.tx(|s| {
             let op = s.operations.get(id).ok_or(Error::NotFound)?;
-            // The worker can save accounting evidence from its released send
-            // after lease expiry. It still cannot settle or act after takeover.
-            if op.send_generation == Some(c.generation) {
-                settlement_owner(s, c)?;
-            } else {
+            if get(s, &c.run)?.transcript_purged() {
+                return Err(Error::Closed);
+            }
+            if !op.sent_by(c) {
                 fence(s, c, now, false)?;
             }
             let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
@@ -1847,6 +1849,11 @@ impl OperationStore for MemoryStore {
                     .as_ref()
                     .and_then(|extension| s.operations.get(&extension.source_operation));
                 request.validate_extension_source(&c.run, source, now)?;
+                let replaying = released
+                    .as_ref()
+                    .is_some_and(|op| op.replay_proof_generation.is_some());
+                let limit = options.preparation_limit(&request, replaying);
+                crate::budget::preparation_deadline(limit, now)?;
                 if request.attempt == 0 {
                     return Err(Error::Invalid("attempt starts at one".into()));
                 }
@@ -1926,6 +1933,7 @@ impl OperationStore for MemoryStore {
                     settled: false,
                     unknown_usage: false,
                     send_generation: None,
+                    send_worker: None,
                     send_count: replayed.map_or(0, |old| old.send_count),
                     body_admission: Some(options.body_admission(c)),
                     replay_proof_generation: replayed.and_then(|old| old.replay_proof_generation),
@@ -2279,6 +2287,51 @@ mod reservation_time_tests {
         atomic::{AtomicU64, Ordering},
         mpsc,
     };
+
+    #[tokio::test]
+    async fn host_deadline_refuses_new_reservation() {
+        let store = MemoryStore::default();
+        let account = store
+            .create_account("t", Amount::new(100, 100), None)
+            .await
+            .unwrap();
+        let run = store
+            .start(RunSpec::new("t", "host-deadline", account.clone(), "judge"))
+            .await
+            .unwrap();
+        let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+        let request = DispatchRequest::new(
+            "job",
+            OperationKind::Tool,
+            "job",
+            Value::Null,
+            Amount::new(1, 1),
+        );
+        for code in ["RETRY_EXHAUSTED: total elapsed", "VALIDATION_REPAIR_LIMIT"] {
+            let mut options = ReservationOptions::new(&|| 10, None);
+            options.preparation_limit = Some((10, code));
+            assert_eq!(
+                store.begin_with(&claim, request.clone(), options).await,
+                Err(Error::Invalid(code.into()))
+            );
+        }
+        let mut recovery = request;
+        recovery.recovery_until = Some(10);
+        recovery.recovery_proof = Some(RecoveryProof {
+            bytes: vec![1],
+            generation: "test-proof".into(),
+            expires_at: 20,
+        });
+        assert_eq!(
+            store.begin(&claim, recovery, 10).await,
+            Err(Error::Invalid("RECOVERY_PROOF_EXPIRED".into()))
+        );
+        assert!(store.list_operations(&run).await.unwrap().is_empty());
+        assert_eq!(
+            store.account(&account).await.unwrap().reserved,
+            Amount::default()
+        );
+    }
 
     #[tokio::test]
     async fn account_lock_wait_invalidates_selection() {

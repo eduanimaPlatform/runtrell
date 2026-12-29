@@ -116,6 +116,7 @@ impl Operation {
             self.request.input = Value::Null;
         }
         self.request.recovery_proof = None;
+        self.send_worker = None;
         if let Some(result) = &mut self.result {
             result.clear_transcript(self.request.kind == OperationKind::ChildRun);
         }

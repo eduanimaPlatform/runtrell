@@ -102,6 +102,18 @@ impl ResourceExtension {
     }
 }
 
+/// Return the reservation or send deadline, refusing at the boundary itself.
+#[doc(hidden)]
+pub fn preparation_deadline(limit: Option<(u64, &str)>, now: u64) -> Result<Option<u64>> {
+    match limit {
+        Some((at, code)) if now >= at => Err(match code {
+            "RESOURCE_LEASE_EXPIRED" | "DEADLINE_BEFORE_SEND" => Error::Deadline,
+            code => Error::Invalid(code.into()),
+        }),
+        _ => Ok(limit.map(|(at, _)| at)),
+    }
+}
+
 impl DispatchRequest {
     /// Absolute request limits that apply before a reservation or a send.
     #[doc(hidden)]
@@ -363,7 +375,7 @@ pub fn settle_superseded_model(
         }
     }
     let quantities = original.request.quantities.clone();
-    original.charge_reservation(accounts, original.request.reserve, &quantities)?;
+    original.charge_reservation(accounts, original.request.reserve, &quantities, false)?;
     original.unsettled_result = None;
     original.usage_observations.clear();
     Ok(())
@@ -502,6 +514,7 @@ impl Operation {
 
         let mut amount = self.request.reserve;
         let mut quantities = self.request.quantities.clone();
+        let mut tokens_overflowed = false;
         let observations =
             self.usage_receipt
                 .as_deref()
@@ -522,11 +535,12 @@ impl Operation {
                     )
                     .is_ok()
                 {
-                    reported.tokens = usage
+                    let tokens = usage
                         .input
                         .unwrap_or(0)
-                        .checked_add(usage.output.unwrap_or(0))
-                        .unwrap_or(0);
+                        .checked_add(usage.output.unwrap_or(0));
+                    tokens_overflowed |= tokens.is_none();
+                    reported.tokens = tokens.unwrap_or(0);
                     // An overflowing token total does not invalidate a
                     // separately measured, representable cost.
                     reported.micro_usd = usage.micro_usd.unwrap_or(0);
@@ -539,10 +553,12 @@ impl Operation {
             if let Some(svg) = &usage.svg_usage {
                 // The author bill contributes only where it can be added to
                 // the independently measured primary bill.
-                if let Ok(tokens) = svg.token_total()
-                    && let Some(total) = reported.tokens.checked_add(tokens)
-                {
-                    reported.tokens = total;
+                if let Ok(tokens) = svg.token_total() {
+                    let total = reported.tokens.checked_add(tokens);
+                    tokens_overflowed |= total.is_none();
+                    if let Some(total) = total {
+                        reported.tokens = total;
+                    }
                 }
                 if let Ok(cost) = svg.cost()
                     && let Some(total) = reported.micro_usd.checked_add(cost)
@@ -553,7 +569,7 @@ impl Operation {
             amount.tokens = amount.tokens.max(reported.tokens);
             amount.micro_usd = amount.micro_usd.max(reported.micro_usd);
         }
-        self.charge_reservation(accounts, amount, &quantities)?;
+        self.charge_reservation(accounts, amount, &quantities, tokens_overflowed)?;
         self.state = OperationState::Unknown;
         self.finished_at = Some(now);
         Ok(())
@@ -564,6 +580,7 @@ impl Operation {
         accounts: &mut BTreeMap<String, Account>,
         amount: Amount,
         quantities: &BTreeMap<String, u64>,
+        tokens_overflowed: bool,
     ) -> Result<()> {
         let reserved = self.request.reserve;
         for id in &self.budget_accounts {
@@ -585,7 +602,10 @@ impl Operation {
                         error
                     }
                 })?;
-            if account.reached() || self.request.managed_overrun(amount) {
+            if (tokens_overflowed && account.policy.tokens)
+                || account.reached()
+                || self.request.managed_overrun(amount)
+            {
                 account.exhausted = true;
             }
         }

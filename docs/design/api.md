@@ -15,8 +15,9 @@ physical reclamation. The reservation charge settles the execution cost obligati
 without recording a measured cost. The charge takes the greater of the
 pinned reservation and valid, representable observations for each budget
 dimension. Invalid usage components are excluded from the charge. The primary
-bill and the SVG author bill are validated separately. An SVG contribution
-that would overflow the sum is omitted from that dimension. All receipts,
+bill and the SVG author bill are validated separately. If valid token counters
+overflow in the primary or combined bill, closure exhausts token-limited
+accounts while preserving the representable charge and independent cost. All receipts,
 observations, and the original result remain on the attempt,
 including results already recorded as Applied or Failed. The store marks the
 attempt settled with `OperationState::Unknown`. Evidence sufficient for ordinary
@@ -1063,7 +1064,8 @@ pub trait RunStore: Send + Sync {
     /// ends, charges unresolved released sends at the greater of their pinned
     /// reservations and valid, representable observations for each budget
     /// dimension. Invalid and overflowing components are excluded from the
-    /// charge, and the evidence is retained on the attempt. The terminal Run
+    /// charge, and the evidence is retained on the attempt. Token overflow in
+    /// valid counters exhausts token-limited accounts. The terminal Run
     /// must have confirmed stop and cleanup, including any resource extension.
     /// Released Sandbox attempts also require physical reclamation in the execution ledger.
     /// A completed child's admission closes at zero after the store verifies
@@ -1071,10 +1073,11 @@ pub trait RunStore: Send + Sync {
     /// Existing terminal reasons survive. Repeating the call with the same
     /// expired claim has no additional effect.
     ///
-    /// Returns `Pending` when any outstanding attempt has sufficient evidence
-    /// for ordinary settlement or a late result awaiting reconciliation.
-    /// Stop, cleanup, execution reclamation,
-    /// and descendant Runs must be ready even when no reservations remain.
+    /// Returns `Pending` when an attempt has sufficient evidence for ordinary
+    /// settlement or an unreviewed late result. Reconcile or reject that
+    /// observation using the current claim. Descendant Runs must be terminal,
+    /// cleaned up and settled. Stop, cleanup, execution reclamation and
+    /// descendant readiness are checked even when no reservations remain.
     /// The transition leaves the Run and its reservations unchanged on failure.
     fn terminate_at_reservation(
         &self,
@@ -1187,7 +1190,9 @@ pub trait OperationStore: Send + Sync {
         result: ExternalResult,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
-    /// Persist usage separately from response bodies under the current claim.
+    /// Persist usage separately from response bodies. The worker that released
+    /// this send may retain usage after takeover. Settlement requires the current
+    /// owner, and a retired or settled attempt cannot accept another receipt.
     fn observe_usage_receipt(
         &self,
         claim: &Claim,
@@ -1295,6 +1300,8 @@ pub trait OperationStore: Send + Sync {
     /// This is the only way to release a body. `now` is read inside that
     /// transaction; that one instant decides, and what the gate permits counts
     /// as sent, whatever happens until the first frame.
+    /// When the driver times out waiting for admission, it drops the gate and
+    /// lets the expiry sweep recover a still-unreleased attempt.
     fn begin_body(
         &self,
         claim: &Claim,
