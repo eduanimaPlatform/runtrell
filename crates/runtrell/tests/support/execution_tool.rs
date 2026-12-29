@@ -271,11 +271,18 @@ async fn reserve_execution(
 }
 
 async fn run_to_result(tool: &impl Tool, context: &ToolContext, input: &Value) -> ExternalResult {
-    let mut result = tool.invoke(context, input.clone()).await.unwrap();
+    let mut result = tool
+        .invoke(context, input.clone())
+        .await
+        .expect("initial execution invocation");
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         while matches!(result, ExternalResult::Accepted { .. }) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            if let Lookup::Found(found) = tool.lookup(context, input.clone()).await.unwrap() {
+            if let Lookup::Found(found) = tool
+                .lookup(context, input.clone())
+                .await
+                .expect("execution result lookup")
+            {
                 result = found;
             }
         }
@@ -356,5 +363,158 @@ impl NamespaceBackend for InterruptedNamespace {
             .committed
             .insert(key.into(), (version + 1, payload.to_vec()));
         Ok(())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "python"))]
+pub async fn exercise_python_lookup(
+    backend: impl ExecutionBackend,
+    limits: ExecutionLimits,
+    runtime: python::PythonRuntime,
+) {
+    let control = Arc::new(MemoryStore::default());
+    let account = control
+        .create_account("test", Amount::new(1000, 1000), None)
+        .await
+        .unwrap();
+    let owner = control
+        .start(RunSpec::new("test", "python-tool", account, "execute"))
+        .await
+        .unwrap();
+    let claim = control
+        .claim(&owner, "worker", WallClock.now(), 60_000)
+        .await
+        .unwrap();
+    let workspace = DataStore::memory(StoragePolicy::default());
+    let access = Access::owner(Namespace {
+        owner,
+        agent: "main".into(),
+    });
+    workspace
+        .write(
+            &access,
+            "job.py",
+            None,
+            b"from pathlib import Path\nPath('answer.txt').write_text('42')\n",
+        )
+        .await
+        .unwrap();
+    let tool = ExecutionTool::new(
+        control.clone(),
+        workspace.clone(),
+        access.clone(),
+        TimedBackend(backend),
+        (Allow, WallClock),
+        ExecutionToolConfig {
+            executables: Default::default(),
+            limits,
+            requires_descendants: false,
+            reserve: Amount::new(0, 100),
+            summary_bytes: 64,
+        },
+    )
+    .python(runtime);
+    assert!(tool.diagnostics().is_empty());
+    let input = json!({"program":{"Python":{"script":"job.py"}},"files":["job.py"],"outputs":["answer.txt"]});
+    let context = reserve_execution(&control, &claim, &tool, "python-tool", &input).await;
+    let result = run_to_result(&tool, &context, &input).await;
+    let output = settle_execution(&control, &context, result).await;
+    assert_eq!(output["saved"], true, "{output}");
+    assert_eq!(output["exit"], 0, "{output}");
+    let snapshot = workspace.snapshot(&access).await.unwrap();
+    let saved = snapshot
+        .files
+        .iter()
+        .find(|file| file.path == "answer.txt")
+        .expect("Python output was published");
+    let answer = workspace
+        .read(&access, "answer.txt", saved.revision, 0, 16)
+        .await
+        .unwrap();
+    assert_eq!(answer.bytes(), b"42");
+    assert!(
+        control
+            .execution_ledger()
+            .pending()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "python"))]
+struct TimedBackend<B>(B);
+
+#[cfg(all(target_os = "linux", feature = "python"))]
+impl<B: ExecutionBackend> ExecutionBackend for TimedBackend<B> {
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+    fn supports(&self, request: &ExecutionRequest) -> Result<()> {
+        self.0.supports(request)
+    }
+    async fn acquire(&self, c: &ToolContext, request: &ExecutionRequest) -> Result<ExecutionRef> {
+        let elapsed = PhaseTime::start("acquire");
+        let result = self.0.acquire(c, request).await;
+        elapsed.finish();
+        result
+    }
+    async fn start(&self, c: &ToolContext, execution: &ExecutionRef) -> Result<()> {
+        let elapsed = PhaseTime::start("start");
+        let result = self.0.start(c, execution).await;
+        elapsed.finish();
+        result
+    }
+    async fn lookup(&self, c: &ToolContext) -> Result<Option<Observation>> {
+        let elapsed = PhaseTime::start("lookup");
+        let result = self.0.lookup(c).await;
+        elapsed.finish();
+        result
+    }
+    async fn cancel(&self, c: &ToolContext) -> Result<()> {
+        self.0.cancel(c).await
+    }
+    async fn stop(&self, c: &ToolContext) -> Result<Progress> {
+        self.0.stop(c).await
+    }
+    async fn destroy(&self, c: &ToolContext) -> Result<Progress> {
+        let elapsed = PhaseTime::start("reclaim");
+        let result = self.0.destroy(c).await;
+        elapsed.finish();
+        result
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "python"))]
+struct PhaseTime {
+    phase: &'static str,
+    started: std::time::Instant,
+    completed: bool,
+}
+
+#[cfg(all(target_os = "linux", feature = "python"))]
+impl PhaseTime {
+    fn start(phase: &'static str) -> Self {
+        Self {
+            phase,
+            started: std::time::Instant::now(),
+            completed: false,
+        }
+    }
+
+    fn finish(mut self) {
+        self.completed = true;
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "python"))]
+impl Drop for PhaseTime {
+    fn drop(&mut self) {
+        eprintln!(
+            "execution {} completed={} elapsed_us={}",
+            self.phase,
+            self.completed,
+            self.started.elapsed().as_micros()
+        );
     }
 }

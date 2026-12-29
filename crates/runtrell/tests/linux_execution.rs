@@ -660,11 +660,32 @@ async fn linux_concurrent_runs_reclaim_independently() {
 
 #[path = "support/execution_tool.rs"]
 mod execution_tool;
+
+fn execution_tool_limits() -> ExecutionLimits {
+    // These result/reclamation tests include cold cgroup and tmpfs setup,
+    // staging and durable writes. Deadline behavior has dedicated tests.
+    ExecutionLimits {
+        acquire_ms: 5_000,
+        ..request("").limits
+    }
+}
 #[tokio::test]
 #[ignore = "requires delegated cgroup v2 and host mount privileges"]
 async fn linux_execution_tool_saves_and_reclaims() {
     let _outcomes = runtrell::test_outcomes::guard();
     let root = root();
     let backend = backend(root.path());
-    execution_tool::exercise(backend, request("").limits).await;
+    execution_tool::exercise(backend, execution_tool_limits()).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "python"))]
+#[tokio::test]
+#[ignore = "requires privileged Linux test environment with a host-prepared Python runtime"]
+async fn linux_python_execution_tool_looks_up_and_reclaims() {
+    let root = root();
+    let hash = runtrell::data::content_digest(&std::fs::read("/usr/bin/python3").unwrap());
+    let version = std::env::var("RUNTRELL_PYTHON_VERSION").expect("exact host Python version");
+    let runtime = python::PythonRuntime::new("/usr/bin/python3", &version, &hash).unwrap();
+    execution_tool::exercise_python_lookup(backend(root.path()), execution_tool_limits(), runtime)
+        .await;
 }

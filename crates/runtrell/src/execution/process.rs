@@ -183,7 +183,9 @@ impl ProcessBackend {
             {
                 command.args(["--ro-bind", executable, executable]);
             }
-            command.arg("--");
+            // Paths created to hold the read-only runtime mounts must also
+            // reject writes. The workspace and /tmp are separate mounts.
+            command.args(["--remount-ro", "/", "--"]);
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         return Err(Error::Unsupported("OS confinement".into()));

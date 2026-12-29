@@ -491,3 +491,166 @@ fn connect_requires_storage_control_columns() {
         env
     });
 }
+
+#[test]
+fn api_cancels_service_run_without_wait_column_update_privileges() {
+    run(|mut env| async move {
+        let settings = Capacity::default();
+        let owner = PgStore::initialize(env.admin.clone(), &env.schema, settings.clone())
+            .await
+            .unwrap();
+        let schema = format!("\"{}\"", env.schema);
+        let (role, pool) = env.login_role().await;
+        env.sql(&format!("GRANT USAGE ON SCHEMA {schema} TO {role}"))
+            .await;
+        env.sql(&format!(
+            "GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}"
+        ))
+        .await;
+        env.sql(&format!(
+            "GRANT UPDATE (cancel, state, revision, stop, cleanup) ON {schema}.runs TO {role}"
+        ))
+        .await;
+        env.sql(&format!(
+            "GRANT DELETE ON {schema}.queue_entries, {schema}.slots TO {role}"
+        ))
+        .await;
+        env.sql(&format!(
+            "GRANT UPDATE (holder) ON {schema}.capacity_slots TO {role}"
+        ))
+        .await;
+        let api = PgStore::connect(pool.clone(), &env.schema, settings)
+            .await
+            .unwrap();
+        let mut tx = env.admin.begin().await.unwrap();
+        let account = owner
+            .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
+            .await
+            .unwrap();
+        let run = owner
+            .start_service_in(
+                &mut tx,
+                RunSpec::new("tenant", "parked", account, "input"),
+                "source",
+                1,
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        env.sql(&format!("UPDATE {schema}.service_runs SET capacity_scopes='{{\"model\":1}}', capacity_deadline=20")).await;
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT has_column_privilege($1, 'capacity_deadline', 'UPDATE')"
+            )
+            .bind(format!("{schema}.service_runs"))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        );
+
+        let signature = format!(
+            "{schema}.set_service_capacity_wait(text,text,text,numeric,numeric,jsonb,numeric)"
+        );
+        assert!(
+            !sqlx::query_scalar::<_, bool>("SELECT has_function_privilege($1, 'EXECUTE')")
+                .bind(&signature)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !sqlx::query_scalar::<_, bool>("SELECT has_function_privilege($1, 'EXECUTE')")
+                .bind(format!("{schema}.clear_terminal_service_wait()"))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        );
+
+        api.cancel(&run, "requested").await.unwrap();
+        assert!(matches!(
+            api.get(&run).await.unwrap().state,
+            RunState::Terminal(Terminal::Cancelled(_))
+        ));
+        assert!(sqlx::query_scalar::<_, bool>(&format!(
+            "SELECT capacity_scopes IS NULL AND capacity_deadline IS NULL FROM {schema}.service_runs"
+        )).fetch_one(&pool).await.unwrap());
+        pool.close().await;
+        env
+    });
+}
+
+#[test]
+fn wait_changes_require_the_current_service_claim() {
+    run(|mut env| async move {
+        let store = PgStore::initialize(env.admin.clone(), &env.schema, Capacity::default())
+            .await
+            .unwrap();
+        let schema = format!("\"{}\"", env.schema);
+        let (role, pool) = env.login_role().await;
+        env.sql(&format!("GRANT USAGE ON SCHEMA {schema} TO {role}"))
+            .await;
+        env.sql(&format!(
+            "GRANT EXECUTE ON FUNCTION {schema}.set_service_capacity_wait(text,text,text,numeric,numeric,jsonb,numeric) TO {role}"
+        )).await;
+        let mut tx = env.admin.begin().await.unwrap();
+        let account = store
+            .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
+            .await
+            .unwrap();
+        let mut spec = RunSpec::new("tenant", "parked", account, "input");
+        spec.deadline = Some(15);
+        let run = store
+            .start_service_in(&mut tx, spec, "source", 1)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let first = store.claim_next("first", 1, 4).await.unwrap().unwrap();
+
+        let park = |claim: Claim, now: u64, deadline: Option<u64>| {
+            let namespace = schema.clone();
+            let pool = pool.clone();
+            async move {
+                sqlx::query(&format!(
+                    "SELECT {namespace}.set_service_capacity_wait($1,$2,$3,$4::text::numeric,$5::text::numeric,$6,$7::text::numeric)"
+                ))
+                .bind(&claim.run.tenant).bind(&claim.run.id).bind(&claim.worker)
+                .bind(claim.generation.to_string()).bind(now.to_string())
+                .bind(deadline.map(|_| serde_json::json!({"model":1})))
+                .bind(deadline.map(|at| at.to_string()))
+                .execute(&pool).await.unwrap();
+            }
+        };
+        let deadline = || async {
+            sqlx::query_scalar::<_, Option<String>>(&format!(
+                "SELECT capacity_deadline::text FROM {schema}.service_runs"
+            ))
+            .fetch_one(&env.admin)
+            .await
+            .unwrap()
+        };
+        park(first.clone(), 1, Some(20)).await;
+        assert_eq!(deadline().await.as_deref(), Some("20"));
+        park(first.clone(), 5, None).await;
+        assert_eq!(deadline().await.as_deref(), Some("20"));
+
+        let next = store.claim_next("next", 5, 20).await.unwrap().unwrap();
+        assert_eq!(next.run, run);
+        park(first, 5, None).await;
+        let mut wrong_tenant = next.clone();
+        wrong_tenant.run.tenant = "other".into();
+        park(wrong_tenant, 5, None).await;
+        assert_eq!(deadline().await.as_deref(), Some("20"));
+        park(next.clone(), 6, Some(25)).await;
+        assert_eq!(deadline().await.as_deref(), Some("25"));
+
+        store
+            .terminate(&next, Terminal::DeadlineReached, 15)
+            .await
+            .unwrap();
+        assert_eq!(deadline().await, None);
+        park(next, 16, Some(25)).await;
+        assert_eq!(deadline().await, None);
+        pool.close().await;
+        env
+    });
+}

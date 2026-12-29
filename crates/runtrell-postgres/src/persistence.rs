@@ -39,6 +39,7 @@ pub(crate) enum Scope<'a> {
     Slot(&'a str, Option<&'a RunHandle>),
     Queue(&'a QueueEntry),
     Attempt(&'a RunHandle, &'a str, bool),
+    Send(&'a Claim, &'a str, bool, u64),
     Settle(&'a RunHandle, &'a str),
     Begin(&'a RunHandle, &'a DispatchRequest),
     Logical(&'a RunHandle, &'a str),
@@ -120,8 +121,8 @@ impl PgStore {
                     options.validate_time(reservation_clock(&mut *tx).await?)?;
                 }
                 let (mut op, bounds) = staged?;
+                let now = options.now();
                 if let Some(fence) = bounds {
-                    let now = options.now();
                     if now >= fence.lease_until {
                         return Err(Error::OwnershipLost);
                     }
@@ -140,6 +141,8 @@ impl PgStore {
                         op.created_at = now;
                     }
                 }
+                self.set_capacity_wait(&mut tx, claim, now, None, None)
+                    .await?;
                 Ok(op)
             }
             .await;
@@ -269,15 +272,12 @@ impl PgStore {
         }
         Box::pin(self.prepare_unsuccessful_purge(conn, &mut before, &mut state)).await?;
         Box::pin(self.save(conn, &before, &state)).await?;
-        match scope {
-            Scope::Begin(run, _) => self.clear_capacity_wait(conn, run).await?,
-            Scope::Attempt(run, id, _)
-                if !before.slots.contains_key(id) && state.slots.contains_key(id) =>
-            {
-                // Send acquisition transferred its retry credit to the new permit.
-                self.clear_capacity_wait(conn, run).await?;
-            }
-            _ => {}
+        if let Scope::Send(claim, id, _, now) = scope
+            && !before.slots.contains_key(id)
+            && state.slots.contains_key(id)
+        {
+            // Send acquisition transferred its retry credit to the new permit.
+            self.set_capacity_wait(conn, claim, now, None, None).await?;
         }
         if self.fail_next.swap(false, Ordering::SeqCst) {
             sqlx::query("SELECT 1/0")
@@ -575,7 +575,7 @@ impl PgStore {
         let mut s = Ledger::default();
         let budget_scope = scope;
         let (scope, selection, selected_slot) = match scope {
-            Scope::Attempt(h, id, budget) => (
+            Scope::Attempt(h, id, budget) | Scope::Send(Claim { run: h, .. }, id, budget, _) => (
                 Scope::Run(h, if budget { Mode::Work } else { Mode::Ops }),
                 if budget {
                     Selection::Outstanding(id)
@@ -600,6 +600,7 @@ impl PgStore {
         };
         match scope {
             Scope::Attempt(..)
+            | Scope::Send(..)
             | Scope::Settle(..)
             | Scope::Begin(..)
             | Scope::Logical(..)
@@ -912,7 +913,9 @@ impl PgStore {
                                 );
                             }
                         }
-                        Scope::Attempt(_, id, _) | Scope::Settle(_, id) => {
+                        Scope::Attempt(_, id, _)
+                        | Scope::Send(_, id, _, _)
+                        | Scope::Settle(_, id) => {
                             if let Some(op) = s.operations.get(id).filter(|op| op.run == *h) {
                                 stored.extend(op.budget_accounts.iter().cloned());
                                 if op.request.outcome_retry
@@ -1147,11 +1150,6 @@ impl PgStore {
         }
         for (k, r) in &s.runs {
             if before.runs.get(k) != Some(r) {
-                let newly_terminal = matches!(r.state, RunState::Terminal(_))
-                    && !before
-                        .runs
-                        .get(k)
-                        .is_some_and(|run| matches!(run.state, RunState::Terminal(_)));
                 const COLUMNS: &str = "handle,spec,request_spec,service_root,schema,revision,sequence,owner,generation,state,checkpoint,cancel,stop,cleanup,settlement,settlement_retry,delivery,output,receipt,completion,phase,transcript_purge";
                 let value = |ledger: &Ledger, run: &RunRecord| -> Result<Value> {
                     let mut value = json!(run);
@@ -1175,9 +1173,6 @@ impl PgStore {
                     .await?;
                 } else {
                     self.put(conn, "runs", COLUMNS, "tenant,id", new).await?;
-                }
-                if newly_terminal {
-                    self.clear_capacity_wait(conn, &r.handle).await?;
                 }
                 if r.transcript_purged()
                     && !before.runs.get(k).is_some_and(RunRecord::transcript_purged)

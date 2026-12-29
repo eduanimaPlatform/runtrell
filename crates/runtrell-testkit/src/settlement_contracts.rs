@@ -1332,7 +1332,7 @@ pub async fn reservation_closure_after_usage_window<S: ControlStore>(
                     "svg-cost-mismatch" => Amount::new(15, 9),
                     "svg-with-invalid-primary" => Amount::new(7, 7),
                     "primary-cost-overflow" => Amount::new(8, 5),
-                    "unmarked-overflow" => Amount::new(5, 99),
+                    "overflow" | "unmarked-overflow" => Amount::new(5, 99),
                     _ => reserve,
                 },
                 "{source}",
