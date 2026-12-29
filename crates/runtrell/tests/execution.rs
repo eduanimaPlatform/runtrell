@@ -122,7 +122,7 @@ async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
         ),
         (
             "escape",
-            "if (printf forbidden > /usr/runtrell-forbidden-write); then exit 0; fi; printf denied; exit 1",
+            "if printf forbidden > /usr/runtrell-forbidden-write; then exit 0; fi; printf denied; exit 1",
             true,
         ),
     ];
