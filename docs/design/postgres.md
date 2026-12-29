@@ -237,6 +237,11 @@ The SQL below illustrates the service queue grants. Substitute your initialized
 schema and existing logins. As with the other runtime tables, use dedicated
 logins without schema ownership or inherited broader privileges.
 
+The worker login is trusted with every Run in the schema: it takes claims and
+updates `runs` directly. Worker names and generations keep concurrent workers
+apart; they are not a security boundary between holders of that login. Use
+separate schemas for workers that must not affect each other's Runs.
+
 ```sql
 GRANT USAGE ON SCHEMA runtime TO runtime_api, runtime_worker;
 GRANT SELECT ON runtime.service_runs TO runtime_api, runtime_worker;
