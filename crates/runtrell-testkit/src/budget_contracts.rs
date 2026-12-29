@@ -1120,7 +1120,12 @@ pub async fn budget_selection_uses_store_month<S: ControlStore + 'static>(
     assert_eq!(operations.len(), 1);
     assert_eq!(operations[0].created_at, worker_now);
     assert!(operations[0].budget_accounts.contains(&monthly));
-    assert!(store.account(&monthly).await.unwrap().used.tokens > 0);
+    assert!(operations[0].settled);
+    let charged = store.account(&monthly).await.unwrap();
+    assert_eq!(charged.used, Amount::new(4, 4));
+    assert_eq!(charged.reserved, Amount::default());
+    runtime.reconcile(&claim).await.unwrap();
+    assert_eq!(store.account(&monthly).await.unwrap(), charged);
 }
 
 pub async fn slow_shared_account_selection<S: ControlStore + 'static>(

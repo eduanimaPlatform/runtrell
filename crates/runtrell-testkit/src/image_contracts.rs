@@ -43,6 +43,7 @@ pub fn png() -> Vec<u8> {
 pub struct FakeImages {
     pub sends: Arc<AtomicU64>,
     pub on_response: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub response_release: Option<Arc<tokio::sync::Notify>>,
     pub data: String,
     pub mime: String,
     pub usage: Usage,
@@ -53,6 +54,7 @@ impl Default for FakeImages {
         Self {
             sends: Arc::default(),
             on_response: None,
+            response_release: None,
             data: STANDARD.encode(png()),
             mime: "image/png".into(),
             usage: Usage::measured(3, 5, 8),
@@ -88,6 +90,9 @@ impl ImagePort for FakeImages {
         self.sends.fetch_add(1, Ordering::SeqCst);
         if let Some(on_response) = &self.on_response {
             on_response();
+        }
+        if let Some(release) = &self.response_release {
+            release.notified().await;
         }
         Ok(ImageResponse::Received {
             images: vec![EncodedImage {

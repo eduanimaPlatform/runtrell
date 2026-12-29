@@ -418,14 +418,16 @@ async fn contract<S: ControlStore>(store: Arc<S>, wire: Wire, kind: OperationKin
     let tenant = wire_scope(wire, kind);
     for &case in OUTCOME_CASES {
         let mut spy = None;
+        let mut refused_socket = None;
         let (endpoint, server) = match case {
             OutcomeCase::Dns => ("https://provider-fixture.invalid/test".to_owned(), None),
             OutcomeCase::Connect => {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                (
-                    format!("http://{}/test", listener.local_addr().unwrap()),
-                    None,
-                )
+                // Keep this port allocated without accepting TCP connections.
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let endpoint = format!("http://{}/test", socket.local_addr().unwrap());
+                refused_socket = Some(socket);
+                (endpoint, None)
             }
             OutcomeCase::Tls => {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -646,6 +648,7 @@ async fn contract<S: ControlStore>(store: Arc<S>, wire: Wire, kind: OperationKin
                 "pre-send failure reached the server: {wire:?} {case:?}"
             );
         }
+        drop(refused_socket);
         if let Some(server) = server {
             let requests = server.await.unwrap();
             let no_request = matches!(case, OutcomeCase::Tls);

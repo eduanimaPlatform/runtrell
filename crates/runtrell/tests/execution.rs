@@ -95,6 +95,8 @@ fn hard_resource_requirements_are_rejected_before_acquisition() {
 #[tokio::test]
 #[ignore = "requires usable Seatbelt or bubblewrap namespaces; run explicitly on a confinement-capable host"]
 async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
+    #[cfg(target_os = "linux")]
+    let _outcomes = runtrell::test_outcomes::guard();
     let root = private_root();
     #[cfg(target_os = "macos")]
     let launcher = "/usr/bin/sandbox-exec";
@@ -104,11 +106,23 @@ async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
         root.path().canonicalize().unwrap(),
         env!("CARGO_BIN_EXE_runtrell-exec-limit"),
         launcher,
-        &["/bin/sh"],
+        &[
+            "/bin/sh",
+            #[cfg(all(target_os = "linux", feature = "python"))]
+            "/usr/bin/python3",
+        ],
     )
     .unwrap();
     let probes = [
         ("ok", "printf '%s' \"$HOME|$TMPDIR|$PATH\"", false),
+        #[cfg(target_os = "linux")]
+        (
+            "mounts",
+            "test -d /usr && test ! -w /usr && test -d /lib && test ! -w /lib && \
+             test -d /etc && test ! -w /etc && test -w /workspace && \
+             grep -q ' /tmp .* - tmpfs ' /proc/self/mountinfo && test -w /tmp",
+            false,
+        ),
         ("loop", "while :; do :; done", true),
         (
             "fork",
@@ -198,6 +212,33 @@ async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
             }
         }
         assert_eq!(b.destroy(&c).await.unwrap(), Progress::Confirmed);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let limits = ExecutionLimits {
+            isolation: Isolation::Untrusted,
+            wall_ms: 4000,
+            output_bytes: 8192,
+            ..Default::default()
+        };
+        execution_tool::exercise(b.clone(), limits.clone()).await;
+        #[cfg(feature = "python")]
+        {
+            let executable = "/usr/bin/python3";
+            let version = std::process::Command::new(executable)
+                .arg("--version")
+                .output()
+                .unwrap();
+            assert!(version.status.success());
+            let version = std::str::from_utf8(&version.stdout)
+                .unwrap()
+                .trim()
+                .strip_prefix("Python ")
+                .unwrap();
+            let hash = runtrell::data::content_digest(&std::fs::read(executable).unwrap());
+            let runtime = python::PythonRuntime::new(executable, version, &hash).unwrap();
+            execution_tool::exercise_python_lookup(b, limits, runtime).await;
+        }
     }
 }
 
@@ -396,7 +437,7 @@ async fn request_runtime_hash_is_not_replaced_by_a_new_backend_allowlist() {
     assert_eq!(backend.destroy(&c).await.unwrap(), Progress::Confirmed);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "support/execution_tool.rs"]
 mod execution_tool;
 #[tokio::test]

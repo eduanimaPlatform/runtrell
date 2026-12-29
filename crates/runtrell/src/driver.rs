@@ -1410,7 +1410,14 @@ impl<
             }
             Ok(self.clock.now())
         };
-        let gate = || self.store.begin_body(c, &op.id, &now);
+        let gate = || async {
+            tokio::select! {
+                biased;
+                result = self.store.begin_body(c, &op.id, &now) => Ok(result),
+                () = self.wait_for_deadline(limit.at) => Err(limit.error.clone()),
+            }
+        };
+        let mut gate_timed_out = false;
         let mut started = false;
         let invocation = boxed(|| async {
             if let Some(send) = &send {
@@ -1448,7 +1455,9 @@ impl<
                 if reply.is_closed() {
                     return Err(Error::Conflict);
                 }
-                if let Err(error) = bx(gate).await {
+                let admitted = bx(gate).await;
+                gate_timed_out = admitted.is_err();
+                if let Err(error) = admitted.and_then(std::convert::identity) {
                     let _ = reply.send(Err(error.clone()));
                     return Err(error);
                 }
@@ -1461,7 +1470,9 @@ impl<
                     result = work => Ok(result),
                 }
             } else {
-                bx(gate).await?;
+                let admitted = bx(gate).await;
+                gate_timed_out = admitted.is_err();
+                admitted??;
                 started = true;
                 tokio::select! {
                     biased;
@@ -1471,6 +1482,11 @@ impl<
             }
         });
         let invocation = invocation.await;
+        if gate_timed_out {
+            // Cleanup takes the same locks as the admission gate. The expiry
+            // sweep will release the attempt if the body was never admitted.
+            return invocation.and_then(std::convert::identity);
+        }
         let invoked = match invocation {
             Ok(Err(Error::StorageByteLimit)) | Err(Error::StorageByteLimit) => {
                 if started {

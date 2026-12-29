@@ -24,6 +24,211 @@ async fn open() -> (sqlx::PgPool, String, PgStore) {
     (pool, schema, store)
 }
 
+async fn wait_for_blocked_writer(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, pid: i32) {
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn body_gate_deadline_can_expire_while_postgres_is_locked() {
+    use runtrell_testkit::{
+        BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
+    };
+    use std::{sync::Arc, time::Duration};
+
+    let (pool, schema, store) = open().await;
+    let store = Arc::new(store);
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let mut spec = RunSpec::new("t", "body-gate-lock", account.clone(), "input");
+    spec.deadline = Some(10);
+    let run = store.start(spec).await.unwrap();
+    let claim = store.claim(&run, "worker", 1, 100).await.unwrap();
+    let clock = TestClock::default();
+    clock.set(1);
+    let runtime = Runtime {
+        store: store.clone(),
+        clock: clock.clone(),
+        model: FakeModel::scripted(vec![]),
+        tools: Vec::<BusinessTool>::new(),
+        policy: FakePolicy::default(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let pricing = models::resolve("openai/gpt-6-luna", models::OperationKind::Completion)
+        .unwrap()
+        .pricing();
+    let mut request = DispatchRequest::new(
+        "effect",
+        OperationKind::Model,
+        "fake",
+        json!({}),
+        Amount::new(5, 5),
+    );
+    request.pricing = Some(Box::new(pricing.clone()));
+    let (held, lock) = tokio::sync::oneshot::channel();
+    let dispatch = runtime.dispatch(
+        &claim,
+        request,
+        "test",
+        |context| async move {
+            let send = context.managed_send.as_ref().unwrap();
+            send.authorize_tracked(&context, &pricing, Amount::default())?;
+            let mut tx = pool.begin().await.unwrap();
+            let pid: i32 = sqlx::query_scalar(&format!(
+                "SELECT pg_backend_pid() FROM {schema}.attempts WHERE id=$1 FOR UPDATE"
+            ))
+            .bind(&context.operation)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert!(held.send((tx, pid)).is_ok(), "lock receiver dropped");
+            send.begin_body().await?;
+            panic!("the body must not be released after its deadline");
+        },
+        |_| async { panic!("an unsent attempt must not need lookup") },
+    );
+    tokio::pin!(dispatch);
+    let (mut tx, pid) = tokio::select! {
+        lock = lock => lock.unwrap(),
+        result = &mut dispatch => panic!("dispatch ended before the gate: {result:?}"),
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(2), wait_for_blocked_writer(&mut tx, pid)) => result.expect("the gate must wait on the attempt lock"),
+        result = &mut dispatch => panic!("dispatch ended before contending for the lock: {result:?}"),
+    }
+    clock.set(10);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), &mut dispatch)
+            .await
+            .unwrap(),
+        Err(Error::Deadline)
+    );
+    tx.rollback().await.unwrap();
+    store.settle_expired(&run, 10).await.unwrap();
+    assert!(
+        store
+            .operation(&run, "effect")
+            .await
+            .unwrap()
+            .unwrap()
+            .settled
+    );
+    let account = store.account(&account).await.unwrap();
+    assert_eq!(account.used, Amount::default());
+    assert_eq!(account.reserved, Amount::default());
+}
+
+#[tokio::test]
+async fn retry_window_can_expire_inside_reservation_admission() {
+    use runtrell_testkit::{
+        BusinessTool, DecisionFinalizer, DecisionValidator, FakeModel, FakePolicy, TestClock,
+    };
+    use std::{sync::Arc, time::Duration};
+
+    let (pool, schema, store) = open().await;
+    let store = Arc::new(store);
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new(
+            "t",
+            "retry-window-lock",
+            account.clone(),
+            "input",
+        ))
+        .await
+        .unwrap();
+    let model = FakeModel::scripted(vec![]);
+    let deadline = model.retry_policy().max_elapsed;
+    let claim = store.claim(&run, "worker", 0, 2 * deadline).await.unwrap();
+    let mut request = DispatchRequest::new(
+        "effect",
+        OperationKind::Model,
+        "fake",
+        json!({}),
+        Amount::new(5, 5),
+    );
+    let first = store.begin(&claim, request.clone(), 0).await.unwrap();
+    store.mark_sent(&claim, &first.id, 1).await.unwrap();
+    store
+        .record(
+            &claim,
+            &first.id,
+            ExternalResult::Failed {
+                physical_evidence: None,
+                code: "TEMPORARY".into(),
+                usage: Usage::non_billable(NonBillableReason::NotSent),
+                retry_after: Some(1),
+                repair_hint: None,
+                provider_diagnostic: None,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    request.attempt = 2;
+    let clock = TestClock::default();
+    clock.set(deadline - 1);
+    let runtime = Runtime {
+        store: store.clone(),
+        clock: clock.clone(),
+        model,
+        tools: Vec::<BusinessTool>::new(),
+        policy: FakePolicy::default(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(&format!(
+        "SELECT pg_backend_pid() FROM {schema}.budget_accounts WHERE id=$1 FOR UPDATE"
+    ))
+    .bind(&account)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let dispatch = runtime.dispatch(
+        &claim,
+        request,
+        "test",
+        |_| async { panic!("the expired retry must not send") },
+        |_| async { panic!("the expired retry must not look up") },
+    );
+    tokio::pin!(dispatch);
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(2), wait_for_blocked_writer(&mut tx, pid)) => result.expect("the reservation must wait on the account lock"),
+        result = &mut dispatch => panic!("dispatch ended before the reservation lock: {result:?}"),
+    }
+    clock.set(deadline);
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        dispatch.await,
+        Err(Error::Invalid("RETRY_EXHAUSTED: total elapsed".into()))
+    );
+    let attempts = store.list_operations(&run).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].id, first.id);
+    assert_eq!(
+        store.account(&account).await.unwrap().reserved,
+        Amount::default()
+    );
+}
+
 #[tokio::test]
 async fn host_transaction_commit_rollback_and_failure() {
     let _outcomes = runtrell::test_outcomes::guard();
@@ -1545,4 +1750,20 @@ async fn storage_limit_preserves_adapter_usage_validation() {
         &store,
     )
     .await;
+}
+
+#[tokio::test]
+async fn initialization_does_not_exclude_attempt_readers() {
+    let (pool, schema, _store) = open().await;
+    let mut reader = pool.begin().await.unwrap();
+    sqlx::query(&format!(
+        "LOCK TABLE {schema}.attempts IN ACCESS SHARE MODE"
+    ))
+    .execute(&mut *reader)
+    .await
+    .unwrap();
+    PgStore::initialize(pool.clone(), &schema, Capacity::default())
+        .await
+        .unwrap();
+    reader.rollback().await.unwrap();
 }

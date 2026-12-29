@@ -78,6 +78,16 @@ fn responses_image_quote_depends_on_dimensions() {
     assert!(responses_media_tokens("gpt-5.4", "application/pdf", None, 200_000) > 200_000);
 }
 
+#[cfg(test)]
+#[test]
+fn unmodeled_image_quote_covers_encoded_bytes() {
+    let small = responses_media_tokens("unmodeled", "image/png", Some((1024, 1024)), 512);
+    let large = responses_media_tokens("unmodeled", "image/png", Some((1024, 1024)), 4096);
+    assert!(small >= 512u64.div_ceil(3) * 4);
+    assert!(large >= 4096u64.div_ceil(3) * 4);
+    assert!(large > small);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Wire {
     Responses,

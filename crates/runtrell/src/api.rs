@@ -1104,6 +1104,19 @@ impl<'a> ReservationOptions<'a> {
         (self.now)()
     }
 
+    #[doc(hidden)]
+    pub fn preparation_limit(
+        &self,
+        request: &DispatchRequest,
+        replaying: bool,
+    ) -> Option<(u64, &'static str)> {
+        request
+            .preparation_limit(replaying)
+            .into_iter()
+            .chain(self.preparation_limit)
+            .min_by_key(|(at, _)| *at)
+    }
+
     /// Checks a replay against the stored quote and account selection.
     pub fn matches_admission(&self, operation: &Operation, request: DispatchRequest) -> bool {
         operation.matches_admission(request, self.model_quote.is_some())
@@ -1666,6 +1679,9 @@ pub struct Operation {
     pub settled: bool,
     pub unknown_usage: bool,
     pub send_generation: Option<u64>,
+    /// Worker that committed the latest send admission, for delayed usage receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_worker: Option<String>,
     pub send_count: u32,
     #[serde(default)]
     pub body_admission: Option<BodyAdmission>,
@@ -1689,6 +1705,13 @@ pub struct Operation {
     pub recovery: Option<Box<SettlementRecord>>,
 }
 impl Operation {
+    #[doc(hidden)]
+    pub fn sent_by(&self, claim: &Claim) -> bool {
+        self.run == claim.run
+            && self.send_generation == Some(claim.generation)
+            && self.send_worker.as_deref() == Some(claim.worker.as_str())
+    }
+
     /// Save only accounting fields. Receipt replays must agree.
     #[doc(hidden)]
     pub fn observe_usage_receipt(&mut self, mut usage: Usage) -> Result<()> {
@@ -3271,7 +3294,8 @@ pub trait RunStore: Send + Sync {
     /// ends, charges unresolved released sends at the greater of their pinned
     /// reservations and valid, representable observations for each budget
     /// dimension. Invalid and overflowing components are excluded from the
-    /// charge, and the evidence is retained on the attempt. The terminal Run
+    /// charge, and the evidence is retained on the attempt. Token overflow in
+    /// valid counters exhausts token-limited accounts. The terminal Run
     /// must have confirmed stop and cleanup, including any resource extension.
     /// Released Sandbox attempts also require physical reclamation in the execution ledger.
     /// A completed child's admission closes at zero after the store verifies
@@ -3279,10 +3303,11 @@ pub trait RunStore: Send + Sync {
     /// Existing terminal reasons survive. Repeating the call with the same
     /// expired claim has no additional effect.
     ///
-    /// Returns `Pending` when any outstanding attempt has sufficient evidence
-    /// for ordinary settlement or a late result awaiting reconciliation.
-    /// Stop, cleanup, execution reclamation,
-    /// and descendant Runs must be ready even when no reservations remain.
+    /// Returns `Pending` when an attempt has sufficient evidence for ordinary
+    /// settlement or an unreviewed late result. Reconcile or reject that
+    /// observation using the current claim. Descendant Runs must be terminal,
+    /// cleaned up and settled. Stop, cleanup, execution reclamation and
+    /// descendant readiness are checked even when no reservations remain.
     /// The transition leaves the Run and its reservations unchanged on failure.
     fn terminate_at_reservation(
         &self,
@@ -3395,7 +3420,9 @@ pub trait OperationStore: Send + Sync {
         result: ExternalResult,
         now: u64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
-    /// Persist usage separately from response bodies under the current claim.
+    /// Persist usage separately from response bodies. The worker that released
+    /// this send may retain usage after takeover. Settlement requires the current
+    /// owner, and a retired or settled attempt cannot accept another receipt.
     fn observe_usage_receipt(
         &self,
         claim: &Claim,
@@ -3503,6 +3530,8 @@ pub trait OperationStore: Send + Sync {
     /// This is the only way to release a body. `now` is read inside that
     /// transaction; that one instant decides, and what the gate permits counts
     /// as sent, whatever happens until the first frame.
+    /// When the driver times out waiting for admission, it drops the gate and
+    /// lets the expiry sweep recover a still-unreleased attempt.
     fn begin_body(
         &self,
         claim: &Claim,

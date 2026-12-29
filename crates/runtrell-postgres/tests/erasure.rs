@@ -192,6 +192,16 @@ async fn erases_all_database_bodies_and_payloads_preserving_accounting_and_refus
         .await
         .unwrap();
     e.store.begin_body(&c, &op.id, &|| Ok(3)).await.unwrap();
+    assert_eq!(
+        e.store
+            .operation(&h, &op.request.key)
+            .await
+            .unwrap()
+            .unwrap()
+            .send_worker
+            .as_deref(),
+        Some(c.worker.as_str())
+    );
     e.store
         .record(
             &c,
@@ -303,6 +313,15 @@ async fn erases_all_database_bodies_and_payloads_preserving_accounting_and_refus
     assert_eq!(approvals[1]["request"]["generation"], c.generation);
     assert_eq!(approvals[1]["request"]["target"], "");
     assert_eq!(approvals[1]["request"]["catalog_revision"], "");
+    let erased_worker: Option<String> = sqlx::query_scalar(&format!(
+        "SELECT send_worker FROM {}.attempts WHERE id=$1",
+        e.schema,
+    ))
+    .bind(&op.id)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(erased_worker, None);
     let entries: Vec<Value> = sqlx::query_scalar(&format!(
         "SELECT to_jsonb(b) FROM {}.budget_entries b WHERE attempt_id=$1",
         e.schema
@@ -820,7 +839,7 @@ async fn pending_deletion_fences_late_writers_before_external_erasure_completes(
 async fn opaque_tenant_identity_can_be_erased_even_without_data_namespaces() {
     let _outcomes = runtrell::test_outcomes::guard();
     let e = env().await;
-    let tenant = "organization:大学/部門";
+    let tenant = "organization:\u{5927}\u{5b66}/\u{90e8}\u{9580}";
     let account = e
         .store
         .create_account(tenant, Amount::new(100, 100), None)

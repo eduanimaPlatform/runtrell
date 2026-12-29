@@ -42,6 +42,9 @@ selection and checks its length and hash. Keep the pinned workspace revision or
 artifact available until its last use. External `AttachmentResolver` inputs
 can be linked as workspace references for the same behavior. Unlinked
 resolver inputs publish their selected PDF as a staged artifact.
+An `AttachmentResolver` reports temporary source failures as
+`ResolutionError::Unavailable`. Document preparation releases its unsent
+attempt for retry when the source is unavailable.
 
 Pass the worker resources to the data store with
 `DataStore::with_preparation_budget(resources.clone())`. Document views admit

@@ -91,7 +91,7 @@ impl AttachmentResolver for Resolver {
             && input.reference_id == "page-1"
             && self.resolved.load(Ordering::SeqCst) > 0
         {
-            return Err(ResolutionError);
+            return Err(ResolutionError::Rejected);
         }
         self.authorized.fetch_add(1, Ordering::SeqCst);
         Ok(())

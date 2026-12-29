@@ -412,6 +412,7 @@ fn admit_child(
             settled: false,
             unknown_usage: false,
             send_generation: None,
+            send_worker: None,
             send_count: 0,
             body_admission: None,
             replay_proof_generation: None,
@@ -854,17 +855,6 @@ impl BudgetAuthority for PgStore {
         .await
     }
 }
-// A waiter must stop trying to acquire capacity at the deadline that wakes it.
-fn capacity_deadline(limit: Option<(u64, &str)>, now: u64) -> Result<Option<u64>> {
-    match limit {
-        Some((at, code)) if now >= at => Err(match code {
-            "RESOURCE_LEASE_EXPIRED" | "DEADLINE_BEFORE_SEND" => Error::Deadline,
-            code => Error::Invalid(code.into()),
-        }),
-        _ => Ok(limit.map(|(at, _)| at)),
-    }
-}
-
 impl PgStore {
     async fn mark_send(
         &self,
@@ -922,7 +912,7 @@ impl PgStore {
                     }
                 }
                 if op.request.kind.uses_send_slot() && !s.slots.contains_key(id) {
-                    let deadline = capacity_deadline(limit, now)?;
+                    let deadline = runtrell::budget::preparation_deadline(limit, now)?;
                     let slot = SlotRequest {
                         key: id.to_owned(),
                         tenant: c.run.tenant.clone(),
@@ -940,6 +930,7 @@ impl PgStore {
                 op.body_admission = Some(admission);
                 op.state = OperationState::Sent;
                 op.send_generation = Some(c.generation);
+                op.send_worker = Some(c.worker.clone());
                 op.send_count = op.send_count.checked_add(1).ok_or(Error::Conflict)?;
                 Ok(())
             })
@@ -1280,11 +1271,10 @@ impl OperationStore for PgStore {
     ) -> Result<()> {
         self.tx(Scope::Attempt(&c.run, id, false), |s| {
             let op = s.operations.get(id).ok_or(Error::NotFound)?;
-            // The worker can save accounting evidence from its released send
-            // after lease expiry. It still cannot settle or act after takeover.
-            if op.send_generation == Some(c.generation) {
-                settlement_owner(s, c)?;
-            } else {
+            if get(s, &c.run)?.transcript_purged() {
+                return Err(Error::Closed);
+            }
+            if !op.sent_by(c) {
                 fence(s, c, now, false)?;
             }
             let op = s.operations.get_mut(id).ok_or(Error::NotFound)?;
@@ -1360,6 +1350,7 @@ impl OperationStore for PgStore {
             }
             op.state = OperationState::Intent;
             op.send_generation = None;
+            op.send_worker = None;
             op.replay_proof_generation = Some(c.generation);
             // The claim that holds the proof now holds the unsent attempt.
             let limit = op.body_admission.take().and_then(|old| old.limit);
@@ -1437,8 +1428,6 @@ impl OperationStore for PgStore {
 
         let request_kind = request.kind;
         let provider_quota_group = request.provider_quota_group.clone();
-        let preparation = options.body_admission(c).limit;
-        let preparation_limit = preparation.as_ref().map(|(at, code)| (*at, code.as_str()));
         let mut reclaimed = false;
         let (result, limit) = loop {
             let mut limit = None;
@@ -1494,12 +1483,8 @@ impl OperationStore for PgStore {
                     .as_ref()
                     .and_then(|extension| s.operations.get(&extension.source_operation));
                 request.validate_extension_source(&c.run, source, now)?;
-                limit = request
-                    .preparation_limit(replaying)
-                    .into_iter()
-                    .chain(preparation_limit)
-                    .min_by_key(|(at, _)| *at);
-                capacity_deadline(limit, now)?;
+                limit = options.preparation_limit(&request, replaying);
+                runtrell::budget::preparation_deadline(limit, now)?;
                 if request.attempt == 0 {
                     return Err(Error::Invalid("attempt starts at one".into()));
                 }
@@ -1582,6 +1567,7 @@ impl OperationStore for PgStore {
                     settled: false,
                     unknown_usage: false,
                     send_generation: None,
+                    send_worker: None,
                     send_count: replayed.map_or(0, |old| old.send_count),
                     body_admission: Some(options.body_admission(c)),
                     replay_proof_generation: replayed.and_then(|old| old.replay_proof_generation),
@@ -1619,7 +1605,7 @@ impl OperationStore for PgStore {
         };
         if result == Err(Error::Backpressure) {
             let now = options.now();
-            let deadline = capacity_deadline(limit, now)?;
+            let deadline = runtrell::budget::preparation_deadline(limit, now)?;
             self.remember_capacity_wait(
                 c,
                 request_kind,

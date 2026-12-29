@@ -7,7 +7,7 @@ use execution::WRITE_SETTINGS;
 pub(crate) const SETTLEMENT_DUE: &str =
     "COALESCE((r.settlement_retry->>'next_at')::numeric <= $1::text::numeric, true)";
 
-const ATTEMPT_COLUMNS: &str = "id,run,request,state,result,control_result,usage_receipt,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id";
+const ATTEMPT_COLUMNS: &str = "id,run,request,state,result,control_result,usage_receipt,settled,unknown_usage,send_generation,send_worker,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id";
 const CHILD_PENDING: &str = "COALESCE(erasure='pending',false) OR NOT (state ? 'Terminal')
     OR stop #>> '{}' NOT IN ('NotRequired','Confirmed')
     OR cleanup #>> '{}' NOT IN ('NotRequired','Confirmed')

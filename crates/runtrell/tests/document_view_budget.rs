@@ -85,6 +85,7 @@ async fn view(
 struct ExternalImage {
     bytes: Vec<u8>,
     reads: AtomicUsize,
+    failure: Mutex<Option<ResolutionError>>,
     entered: Notify,
     release: Notify,
 }
@@ -107,6 +108,9 @@ impl AttachmentResolver for ExternalImage {
     ) -> ResolveFuture<'a> {
         Box::pin(async move {
             self.reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = self.failure.lock().unwrap().take() {
+                return Err(error);
+            }
             self.entered.notify_one();
             self.release.notified().await;
             Ok(ResolvedAttachment::bytes(
@@ -139,10 +143,25 @@ fn external_image() -> (Arc<ExternalImage>, Value) {
     let source = Arc::new(ExternalImage {
         bytes,
         reads: AtomicUsize::new(0),
+        failure: Mutex::new(None),
         entered: Notify::new(),
         release: Notify::new(),
     });
     (source, input)
+}
+
+#[tokio::test]
+async fn transient_external_document_resolution_can_be_retried() {
+    let budget = MemoryBudget::new(NonZeroUsize::MIN, NonZeroUsize::new(4096).unwrap()).unwrap();
+    let (source, input) = external_image();
+    let (tool, context) = view(budget, Some(source.clone())).await;
+    *source.failure.lock().unwrap() = Some(ResolutionError::Unavailable);
+    let failure = tool.prepare_dispatch(&context, &input).await;
+    assert_eq!(failure, Err(Error::TransientStorage));
+    assert!(failure.unwrap_err().interrupts_dispatch());
+    source.release.notify_one();
+    tool.prepare_dispatch(&context, &input).await.unwrap();
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

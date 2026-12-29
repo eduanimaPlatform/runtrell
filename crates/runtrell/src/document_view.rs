@@ -587,7 +587,7 @@ impl<S: StandardToolStore, P: Policy, R: RunStore, C: Clock> DocumentView<S, P, 
                     .ok_or(Error::PermissionDenied)?
                     .resolve(c, "document.view", &target, reservation.clone())
                     .await
-                    .map_err(|_| Error::Invalid("ATTACHMENT_RESOLUTION".into()))?;
+                    .map_err(ResolutionError::into_runtime_error)?;
                 result.validate(&target)?;
                 match result.into_data() {
                     AttachmentData::Bytes(bytes) => {

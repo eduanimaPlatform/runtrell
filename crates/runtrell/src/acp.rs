@@ -229,54 +229,69 @@ impl<P: Policy> Policy for AcpPolicy<P> {
     }
 }
 
-#[derive(Default)]
-enum ForegroundState {
-    #[default]
+enum ForegroundState<T> {
     Idle,
     Running(SessionId, watch::Sender<bool>),
-    StopUnconfirmed,
+    StopUnconfirmed(Arc<T>),
 }
 
-#[derive(Default)]
-struct Foreground {
-    state: Mutex<ForegroundState>,
+struct Foreground<T> {
+    state: Mutex<ForegroundState<T>>,
     finished: Notify,
 }
 
-struct ForegroundTurn {
-    active: Arc<Foreground>,
+struct ForegroundTurn<T> {
+    active: Arc<Foreground<T>>,
     cancel: watch::Receiver<bool>,
-    inhibit: bool,
+    unconfirmed: Option<Arc<T>>,
 }
 
-impl Drop for ForegroundTurn {
+impl<T> Drop for ForegroundTurn<T> {
     fn drop(&mut self) {
-        *self.active.state.lock().unwrap() = if self.inhibit {
-            ForegroundState::StopUnconfirmed
-        } else {
-            ForegroundState::Idle
-        };
+        *self.active.state.lock().unwrap() = self
+            .unconfirmed
+            .take()
+            .map_or(ForegroundState::Idle, ForegroundState::StopUnconfirmed);
         self.active.finished.notify_one();
     }
 }
 
-impl ForegroundTurn {
-    fn begin(active: Arc<Foreground>, session: SessionId) -> agent_client_protocol::Result<Self> {
-        let cancel = {
+impl<T: Turn> ForegroundTurn<T> {
+    fn begin(
+        active: Arc<Foreground<T>>,
+        session: SessionId,
+    ) -> agent_client_protocol::Result<Self> {
+        let (cancel, unconfirmed) = {
             let mut active = active.state.lock().unwrap();
-            if !matches!(*active, ForegroundState::Idle) {
-                return Err(Error::invalid_params().data(json!({"reason":"agent_busy"})));
-            }
+            let unconfirmed = match &*active {
+                ForegroundState::Idle => None,
+                ForegroundState::StopUnconfirmed(turn) => Some(turn.clone()),
+                ForegroundState::Running(..) => return Err(agent_busy()),
+            };
             let (send, recv) = watch::channel(false);
             *active = ForegroundState::Running(session, send);
-            recv
+            (recv, unconfirmed)
         };
         Ok(Self {
             active,
             cancel,
-            inhibit: false,
+            unconfirmed,
         })
     }
+
+    async fn confirm_previous_stop(&mut self) -> agent_client_protocol::Result<()> {
+        if let Some(turn) = &self.unconfirmed
+            && !turn.cancel().await.as_ref().is_ok_and(stop_confirmed)
+        {
+            return Err(agent_busy());
+        }
+        self.unconfirmed = None;
+        Ok(())
+    }
+}
+
+fn agent_busy() -> Error {
+    Error::invalid_params().data(json!({"reason":"agent_busy"}))
 }
 
 pub async fn serve_stdio(host: Arc<impl SessionHost>) -> agent_client_protocol::Result<()> {
@@ -290,7 +305,10 @@ pub async fn serve(
 ) -> agent_client_protocol::Result<()> {
     let initialized = Arc::new(AtomicBool::new(false));
     let sessions = Arc::new(Mutex::new(HashMap::<SessionId, Arc<_>>::new()));
-    let active = Arc::new(Foreground::default());
+    let active = Arc::new(Foreground {
+        state: Mutex::new(ForegroundState::Idle),
+        finished: Notify::new(),
+    });
     let open_host = host.clone();
     let open_sessions = sessions.clone();
     let open_initialized = initialized.clone();
@@ -357,6 +375,7 @@ pub async fn serve(
                 connection.spawn(async move {
                     let mut foreground = foreground;
                     let result = prompt(&*host, session, request, &peer, &mut foreground).await;
+                    drop(foreground);
                     if peer.is_incoming_closed() {
                         return Ok(());
                     }
@@ -383,8 +402,11 @@ pub async fn serve(
             loop {
                 let incoming_closed = connection.is_incoming_closed();
                 match *close_active.state.lock().unwrap() {
-                    ForegroundState::StopUnconfirmed => return Ok(()),
-                    ForegroundState::Idle if incoming_closed => return Ok(()),
+                    ForegroundState::StopUnconfirmed(_) | ForegroundState::Idle
+                        if incoming_closed =>
+                    {
+                        return Ok(());
+                    }
                     _ => {}
                 }
                 tokio::select! {
@@ -401,7 +423,7 @@ async fn prompt<H: SessionHost>(
     session: Arc<H::Session>,
     request: PromptRequest,
     connection: &ConnectionTo<Client>,
-    foreground: &mut ForegroundTurn,
+    foreground: &mut ForegroundTurn<H::Turn>,
 ) -> agent_client_protocol::Result<PromptResponse> {
     let mut text = String::new();
     for block in request.prompt {
@@ -410,6 +432,7 @@ async fn prompt<H: SessionHost>(
             _ => return Err(Error::invalid_params().data(json!({"reason":"text_prompts_only"}))),
         }
     }
+    foreground.confirm_previous_stop().await?;
     let observations = Arc::new(ObservationStream::new(256));
     let mut events = observations.subscribe();
     let (reviews, mut review_requests) = mpsc::channel(1);
@@ -424,7 +447,8 @@ async fn prompt<H: SessionHost>(
         )
         .await
         .map_err(runtime_error)?;
-    foreground.inhibit = true;
+    let turn = Arc::new(turn);
+    foreground.unconfirmed = Some(turn.clone());
     let mut projection = Projection::new(connection, &request.session_id);
 
     let stop = DispatchStop::default();
@@ -438,7 +462,7 @@ async fn prompt<H: SessionHost>(
             &request.session_id,
             turn.run(),
         );
-        let updates = forward(&turn, &mut projection, &mut events);
+        let updates = forward(turn.as_ref(), &mut projection, &mut events);
         tokio::pin!(cancelled, review, updates);
         tokio::select! {
             biased;
@@ -464,27 +488,34 @@ async fn prompt<H: SessionHost>(
                     .and_then(RunRecord::cancellation_status)
             })
             .max_by_key(|status| *status == CancellationStatus::StopConfirmed);
-        foreground.inhibit = status != Some(CancellationStatus::StopConfirmed)
-            && [cancelled, finished]
+        if status == Some(CancellationStatus::StopConfirmed)
+            || [cancelled, finished]
                 .iter()
-                .all(|result| !result.as_ref().is_ok_and(stop_confirmed));
+                .any(|result| result.as_ref().is_ok_and(stop_confirmed))
+        {
+            foreground.unconfirmed = None;
+        }
         if !connection.is_incoming_closed() {
-            projection.flush(&turn, &mut events).await?;
+            projection.flush(turn.as_ref(), &mut events).await?;
         }
         return Ok(cancelled_response(status));
     };
     let record = match driven {
         Ok(record) if matches!(record.state, RunState::Terminal(_)) => record,
         other => {
-            foreground.inhibit = !turn.cancel().await.as_ref().is_ok_and(stop_confirmed);
-            projection.flush(&turn, &mut events).await?;
+            if turn.cancel().await.as_ref().is_ok_and(stop_confirmed) {
+                foreground.unconfirmed = None;
+            }
+            projection.flush(turn.as_ref(), &mut events).await?;
             return Err(other
                 .err()
                 .map_or_else(Error::internal_error, runtime_error));
         }
     };
-    foreground.inhibit = !stop_confirmed(&record);
-    projection.flush(&turn, &mut events).await?;
+    if stop_confirmed(&record) {
+        foreground.unconfirmed = None;
+    }
+    projection.flush(turn.as_ref(), &mut events).await?;
     match record.state {
         RunState::Terminal(Terminal::Succeeded) => {
             if let Some(output) = record.output {

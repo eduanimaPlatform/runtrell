@@ -94,7 +94,11 @@ impl Turn for RuntimeTurn {
     }
 
     async fn cancel(&self) -> Result<RunRecord> {
-        Box::pin(self.0.cancel()).await
+        let mut record = Box::pin(self.0.cancel()).await?;
+        if self.1 && self.0.0.clock.now() == 0 {
+            record.stop = Progress::Unknown;
+        }
+        Ok(record)
     }
     async fn snapshot(&self) -> Result<Vec<Event>> {
         self.0.snapshot().await
@@ -191,7 +195,7 @@ impl SessionHost for Host {
         };
         Ok(RuntimeTurn(
             (Arc::new(runtime), claim),
-            matches!(self.tool, ToolSetup::Unconfirmed(_)),
+            matches!(self.tool, ToolSetup::Unconfirmed(_)) && self.clock.now() == 0,
         ))
     }
 }
@@ -295,17 +299,6 @@ impl Transcript {
             assert_eq!(message["method"], "session/update", "{message}");
             updates.push(message["params"]["update"].clone());
         }
-    }
-
-    async fn expect_closed(&mut self) {
-        let mut trailing = String::new();
-        assert_eq!(
-            tokio::time::timeout(TIMEOUT, self.0.read_line(&mut trailing))
-                .await
-                .expect("the server must close the connection")
-                .unwrap(),
-            0,
-        );
     }
 }
 
@@ -744,7 +737,10 @@ async fn acp_cancellation_of_mcp_send_does_not_claim_physical_stop() {
         true
     );
     assert_eq!(done["result"]["_meta"]["runtrell/stopConfirmed"], false);
-    client.expect_closed().await;
+    client.prompt(4, &session).await;
+    let (_, blocked) = client.until_response(4).await;
+    assert_eq!(blocked["error"]["data"]["reason"], "agent_busy");
+    assert_eq!(host.runs.lock().unwrap().len(), 1);
     let ops = operations(&host, 0).await;
     assert_eq!(
         ops.iter()
@@ -873,14 +869,24 @@ async fn verify_acp_retry(cancel: bool) {
 }
 
 #[tokio::test]
-async fn regression_acp_closes_connection_after_unconfirmed_terminal() {
+async fn acp_blocks_prompts_until_the_previous_stop_is_confirmed() {
     let tool = RegisteredTool::new(BusinessTool::new("fixture"));
-    let (_, mut client, agent) = start(ToolSetup::Unconfirmed(tool), false).await;
+    let (host, mut client, agent) = start(ToolSetup::Unconfirmed(tool), false).await;
     let session = client.session(2).await;
     client.prompt(3, &session).await;
     let (_, response) = client.until_response(3).await;
     assert_eq!(response["error"]["data"]["reason"], "run_did_not_complete");
-    client.expect_closed().await;
+    let next_session = client.session(4).await;
+    client.prompt(5, &next_session).await;
+    let (_, blocked) = client.until_response(5).await;
+    assert_eq!(blocked["error"]["data"]["reason"], "agent_busy");
+    assert_eq!(host.runs.lock().unwrap().len(), 1);
+
+    host.clock.set(1);
+    client.prompt(6, &next_session).await;
+    let (_, resumed) = client.until_response(6).await;
+    assert_eq!(resumed["result"]["stopReason"], "end_turn");
+    assert_eq!(host.runs.lock().unwrap().len(), 2);
     close(client, agent).await;
 }
 
