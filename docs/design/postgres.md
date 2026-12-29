@@ -204,13 +204,13 @@ and owner-authorized settlement retain their existing lifecycle.
 ## Connecting to an existing schema and required privileges
 
 `connect(pool, schema, capacity)` verifies schema version 13 and matching
-capacity in `schema_config`. It checks for the required tables and columns
-through the PostgreSQL catalog. A missing required table or column returns
-`NotFound`. Initialize version 13 in a fresh schema.
+capacity in `schema_config`. It checks for the required tables, columns, and
+service wait routines through the PostgreSQL catalog. Missing required objects
+return `NotFound`. Initialize version 13 in a fresh schema.
 
 | Condition | Result |
 |---|---|
-| Schema, table, or `schema_config` row is missing | `NotFound` |
+| A required schema object or `schema_config` row is missing | `NotFound` |
 | Missing schema `USAGE` or `schema_config` `SELECT` | `PermissionDenied` |
 | Version differs from 13 | `Unsupported("postgres schema")` |
 | Supplied capacity differs from stored capacity | `Conflict` |
@@ -222,6 +222,40 @@ through the PostgreSQL catalog. A missing required table or column returns
 - `SELECT` on `<schema>.schema_config`
 
 Subsequent operations require privileges on their tables. For example, `get` needs `SELECT` on `runs`, mutations need the applicable `INSERT` and `UPDATE`, and permit acquisition needs `SELECT`, `INSERT`, and `UPDATE` on `capacity_slots` because tenant and Run permits are seeded on demand. Grant the operator role only permissions required for its commands. `tests/connect.rs` checks on real PostgreSQL that after owner initialization a dedicated LOGIN role without CREATE, ALTER, or ownership can connect, that schema configuration, capacity, and DDL are unaffected, and that mismatches are rejected.
+
+### Service wait privileges
+
+Apply migration 0012 as the schema owner before attaching the service. An
+`AFTER UPDATE` trigger clears capacity wait fields on the Run's first terminal
+transition, in the same transaction and for the same tenant and Run. This
+covers cancellation and deadline expiry, including an unleased Run.
+The API authorizes the tenant, principal and request source before cancellation.
+An API that only admits, reads and cancels service Runs needs no direct
+`UPDATE` on `service_runs` or `EXECUTE` on either wait function.
+
+The SQL below illustrates the service queue grants. Substitute your initialized
+schema and existing logins. As with the other runtime tables, use dedicated
+logins without schema ownership or inherited broader privileges.
+
+```sql
+GRANT USAGE ON SCHEMA runtime TO runtime_api, runtime_worker;
+GRANT SELECT ON runtime.service_runs TO runtime_api, runtime_worker;
+GRANT INSERT (tenant, run_id, source, ready_at) ON runtime.service_runs
+    TO runtime_api, runtime_worker;
+GRANT USAGE ON SEQUENCE runtime.service_runs_position_seq TO runtime_api, runtime_worker;
+GRANT UPDATE (last_claim, takeovers, ready_at, yield_revision, capacity_scopes, capacity_deadline)
+    ON runtime.service_runs TO runtime_worker;
+GRANT EXECUTE ON FUNCTION runtime.set_service_capacity_wait(
+    text, text, text, numeric, numeric, jsonb, numeric
+) TO runtime_worker;
+```
+
+Revoke old table-level and column-level `UPDATE` grants on `service_runs` from
+the API login and its inherited roles before using this split. Grant the
+separate Run, queue, event and budget privileges required by the host's
+operations. Workers write scheduling fields during claim and handoff. The
+wait function locks the Run and checks tenant, Run ID, worker, generation,
+lease and eligibility before recording or clearing wait fields.
 
 ## Schema and query scope
 

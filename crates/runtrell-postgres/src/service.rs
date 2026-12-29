@@ -145,12 +145,25 @@ impl PgStore {
         now: u64,
     ) -> Result<()> {
         let mut tx = self.execution_write().await?;
-        let current: Option<bool> = sqlx::query_scalar(&format!(
-            "SELECT true FROM {0}.runs r JOIN {0}.service_runs s
-             ON (r.tenant,r.id)=(s.tenant,s.run_id)
-             WHERE r.tenant=$1 AND r.id=$2 AND r.owner_worker=$3
-               AND r.owner_generation=$4::text::numeric AND r.lease_until>$5::text::numeric
-             FOR UPDATE OF r",
+        let scopes = self
+            .slot_scopes(kind, &claim.run.tenant, &claim.run.id, provider_quota_group)
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        self.set_capacity_wait(&mut tx, claim, now, Some(json!(scopes)), deadline)
+            .await?;
+        self.commit(tx).await
+    }
+
+    pub(crate) async fn set_capacity_wait(
+        &self,
+        conn: &mut PgConnection,
+        claim: &Claim,
+        now: u64,
+        scopes: Option<Value>,
+        deadline: Option<u64>,
+    ) -> Result<()> {
+        sqlx::query(&format!(
+            "SELECT {}.set_service_capacity_wait($1,$2,$3,$4::text::numeric,$5::text::numeric,$6,$7::text::numeric)",
             self.schema,
         ))
         .bind(&claim.run.tenant)
@@ -158,44 +171,11 @@ impl PgStore {
         .bind(&claim.worker)
         .bind(claim.generation.to_string())
         .bind(now.to_string())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| storage("service capacity fence", e))?;
-        if current.is_some() {
-            let scopes = self
-                .slot_scopes(kind, &claim.run.tenant, &claim.run.id, provider_quota_group)
-                .into_iter()
-                .collect::<std::collections::BTreeMap<_, _>>();
-            sqlx::query(&format!(
-                "UPDATE {}.service_runs SET capacity_scopes=$3, capacity_deadline=$4::text::numeric WHERE tenant=$1 AND run_id=$2",
-                self.schema,
-            ))
-            .bind(&claim.run.tenant)
-            .bind(&claim.run.id)
-            .bind(json!(scopes))
-            .bind(deadline.map(|at| at.to_string()))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| storage("service capacity wait", e))?;
-        }
-        self.commit(tx).await
-    }
-
-    pub(crate) async fn clear_capacity_wait(
-        &self,
-        conn: &mut PgConnection,
-        run: &RunHandle,
-    ) -> Result<()> {
-        sqlx::query(&format!(
-            "UPDATE {}.service_runs SET capacity_scopes=NULL, capacity_deadline=NULL
-             WHERE tenant=$1 AND run_id=$2 AND capacity_scopes IS NOT NULL",
-            self.schema,
-        ))
-        .bind(&run.tenant)
-        .bind(&run.id)
+        .bind(scopes)
+        .bind(deadline.map(|at| at.to_string()))
         .execute(conn)
         .await
-        .map_err(|e| storage("service capacity acquired", e))?;
+        .map_err(|e| storage("service capacity wait", e))?;
         Ok(())
     }
 

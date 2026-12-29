@@ -876,7 +876,7 @@ impl PgStore {
     ) -> Result<()> {
         let mut capacity_wait = None;
         let result = self
-            .tx(Scope::Attempt(&c.run, id, approval.is_some()), |s| {
+            .tx(Scope::Send(c, id, approval.is_some(), now), |s| {
                 let run = fence(s, c, now, true)?;
                 let op = s.operations.get(id).ok_or(Error::NotFound)?;
                 let limit = op

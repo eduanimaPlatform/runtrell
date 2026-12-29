@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.13.0-rc.24
+
+- Apply PostgreSQL migration 0012 with the schema owner. Terminal transitions
+  clear service capacity waits within the Run transaction, and worker wait
+  changes check the current lease. The execution API can withdraw direct
+  `UPDATE` privileges on `service_runs`.
+- Make the bubblewrap root read-only while keeping the Workspace and temporary
+  directory writable.
+- Exercise Python result lookup and reclamation under Linux isolation and
+  record their timings. Give the Linux lifecycle fixtures five seconds for
+  cold resource acquisition.
+- Preserve separately measured cost when the token count overflows during
+  reservation closure.
+
 ## 0.13.0-rc.23
 
 - Add `RunStore::terminate_at_reservation` for Runs whose execution definition

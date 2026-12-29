@@ -32,6 +32,7 @@ pub fn names(suite: &str, feature: &str) -> Result<Vec<&'static str>, Box<dyn Er
     };
     if suite == "linux" && feature == "python" {
         names.push("linux_python_workspace_output_is_saved_before_cleanup");
+        names.push("linux_python_execution_tool_looks_up_and_reclaims");
     }
     names.sort();
     Ok(names)
@@ -126,7 +127,9 @@ mod tests {
     #[test]
     fn expected_inventory_depends_on_feature() {
         assert_eq!(names("linux", "default").unwrap().len(), 9);
-        assert_eq!(names("linux", "python").unwrap().len(), 10);
+        let python = names("linux", "python").unwrap();
+        assert_eq!(python.len(), 11);
+        assert!(python.contains(&"linux_python_execution_tool_looks_up_and_reclaims"));
         for feature in ["default", "python"] {
             assert!(
                 names("linux", feature)

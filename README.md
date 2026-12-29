@@ -93,8 +93,10 @@ runtime and changes nothing: one read-only transaction, no DDL, no write to
 `schema_config` or capacity. It needs only `USAGE` on the schema and `SELECT` on
 `schema_config`, and fails with `NotFound` (missing schema/table/config),
 `PermissionDenied`, `Unsupported` (other schema version) or `Conflict` (different
-capacity). Operations on the returned store need the privileges of the tables
-they touch; see [docs/design/postgres.md](docs/design/postgres.md).
+capacity). Rerun initialization to apply migration 0012 before attaching an
+existing schema with `PgStore::connect`. The API login can admit and cancel
+service Runs without `UPDATE` on `service_runs`. See the
+[PostgreSQL grant example](docs/design/postgres.md#service-wait-privileges).
 
 ## Execution service
 
@@ -364,8 +366,9 @@ and [requirement status](docs/design/requirements-trace.md).
 no private-service secrets and cancellation of older runs for the same ref.
 Linux contract jobs use a disposable PostgreSQL 18 service and exercise both
 Python feature settings, public examples, trace generation, pinned Rig source
-hashes and package inventory. Separate isolation jobs require every expected
-test name to finish `ok`: Linux default 6 / Python 7, macOS Seatbelt 1.
+hashes and package inventory. The isolation jobs verify named passes for
+9 default and 11 Python Linux integration tests, 3 Linux acquisition-crash
+tests per feature setting, and 2 macOS Seatbelt tests.
 
 The Linux administrative supervisor runs through `sudo` to prepare/use the
 cgroup subtree and bounded tmpfs. The payload requires a new user namespace,

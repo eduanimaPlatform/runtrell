@@ -14,7 +14,7 @@ See the [initial build record](initial-build.md) for commands and counts. The ma
 ## rt-3h: Unconfirmed Linux stops and concurrent execution
 
 - `stop_timeout_is_durable_and_later_recovery_confirms_only_cpu_pid` simulates a cgroup with regular files and checks the 30 ms timeout, durable Unknown/STOP_UNCONFIRMED, absent release receipts, reread by another client, recorded I/O errors, and CPU/PID-only release once the group is empty. The former one-second wait failed the bound. It also runs on macOS.
-- `linux_stop_unconfirmed_is_durable_and_recoverable` injects a join-barrier conflict after payload admission and requires a durable Unknown that a second client can stop and destroy. It runs in the real Linux isolation suite. xtask lists nine default or ten Python integration cases, plus the separate three rt-4b acquisition-crash cases.
+- `linux_stop_unconfirmed_is_durable_and_recoverable` injects a join-barrier conflict after payload admission and requires a durable Unknown that a second client can stop and destroy. It runs in the real Linux isolation suite. xtask lists nine default or eleven Python integration cases, plus the separate three rt-4b acquisition-crash cases. The Python execution tool fixture records lookup and reclamation timings on a real backend.
 - `linux_concurrent_runs_reclaim_independently` exercises eight concurrent payloads, a ten-second stop bound, and full release. It reports acquire, start, stop, and destroy timings. Timeout diagnostics show the last state, failure, and released resources.
 - Unconfirmed stop must become Unknown. Stop, cleanup, reservations, ownership, and atomic settlement remain part of the assertions. Linux execution evidence is necessary to establish performance and intermittent-failure improvements.
 

@@ -290,6 +290,13 @@ impl PgStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| storage("PgStore::initialize", e))?;
+        sqlx::raw_sql(
+            &include_str!("../migrations/0012_service_capacity_wait.sql")
+                .replace("{{schema}}", &store.schema),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| storage("PgStore::initialize", e))?;
         let config = capacity_value(&store.capacity);
         sqlx::query(&format!("INSERT INTO {}.schema_config(singleton,version,capacity) VALUES(true,{SCHEMA_VERSION},$1) ON CONFLICT DO NOTHING", store.schema))
             .bind(&config).execute(&mut *tx).await.map_err(|e| storage("PgStore::initialize", e))?;
@@ -422,6 +429,23 @@ impl PgStore {
         .await
         .map_err(|e| storage("PgStore::connect", e))?;
         if !has_late_result_rejection {
+            return Err(Error::NotFound);
+        }
+        let has_service_wait_guards: bool = sqlx::query_scalar(
+            "SELECT to_regprocedure($1) IS NOT NULL AND EXISTS (
+                SELECT FROM pg_trigger WHERE tgrelid = to_regclass($2)
+                AND tgname = 'clear_terminal_service_wait' AND tgenabled IN ('O','A')
+            )",
+        )
+        .bind(format!(
+            "{}.set_service_capacity_wait(text,text,text,numeric,numeric,jsonb,numeric)",
+            store.schema
+        ))
+        .bind(format!("{}.runs", store.schema))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(connect_error)?;
+        if !has_service_wait_guards {
             return Err(Error::NotFound);
         }
         if saved != capacity_value(&store.capacity) {

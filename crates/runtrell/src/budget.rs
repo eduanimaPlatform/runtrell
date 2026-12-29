@@ -527,9 +527,9 @@ impl Operation {
                         .unwrap_or(0)
                         .checked_add(usage.output.unwrap_or(0))
                         .unwrap_or(0);
-                    if usage.issue != Some(UsageIssue::ArithmeticOverflow) {
-                        reported.micro_usd = usage.micro_usd.unwrap_or(0);
-                    }
+                    // An overflowing token total does not invalidate a
+                    // separately measured, representable cost.
+                    reported.micro_usd = usage.micro_usd.unwrap_or(0);
                 }
                 for (key, value) in &usage.quantities {
                     let used = quantities.entry(key.clone()).or_default();

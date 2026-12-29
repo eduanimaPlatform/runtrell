@@ -105,7 +105,7 @@ impl Drop for SharedDirectory {
 
 impl Drop for Container {
     fn drop(&mut self) {
-        let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
+        let _ = Command::new("docker").args(["rm", "-fv", &self.0]).output();
     }
 }
 

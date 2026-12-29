@@ -122,7 +122,7 @@ async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
         ),
         (
             "escape",
-            "printf forbidden > /usr/runtrell-forbidden-write",
+            "if (printf forbidden > /usr/runtrell-forbidden-write); then exit 0; fi; printf denied; exit 1",
             true,
         ),
     ];
@@ -161,6 +161,12 @@ async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
             let o = b.lookup(&c).await.unwrap().unwrap();
             if o.state == ExecutionState::Stopped {
                 assert_eq!(o.failure.is_some(), failure, "{id}: {o:?}");
+                if id == "escape" {
+                    assert_eq!(
+                        o.result.as_ref().unwrap()["stdout"],
+                        serde_json::json!(b"denied")
+                    );
+                }
                 break;
             }
             assert!(started.elapsed().as_secs() < 3, "stop bound exceeded");
