@@ -24,6 +24,19 @@ fn context(id: &str) -> ToolContext {
         account_binding: "test".into(),
     }
 }
+async fn execution_store(c: &mut ToolContext) -> memory::MemoryStore {
+    let store = memory::MemoryStore::default();
+    let tenant = &c.claim.run.tenant;
+    let account = store
+        .create_account(tenant, Amount::new(1000, 1000), None)
+        .await
+        .unwrap();
+    c.claim.run = store
+        .start(RunSpec::new(tenant, "recovery", account, "test"))
+        .await
+        .unwrap();
+    store
+}
 fn backend(root: &std::path::Path) -> LinuxBackend {
     assert_eq!(
         std::env::var("RUNTRELL_LINUX_TEST").as_deref(),
@@ -113,7 +126,7 @@ async fn destroyed(b: &LinuxBackend, c: &ToolContext) {
 async fn assert_busy_reclaim_preserves_resources(
     backend: &LinuxBackend,
     context: &ToolContext,
-    ledger: &MemoryExecutionLedger,
+    ledger: &impl ExecutionLedger,
     stopped: Observation,
 ) {
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -251,9 +264,10 @@ async fn linux_limits_and_boundaries() {
 async fn linux_cancel_descendants_and_recover_without_registry() {
     let root = root();
     let b = backend(root.path());
-    let c = context("recover");
+    let mut c = context("recover");
     let r = request("sleep 30 & echo ready > child-started; wait");
-    let ledger = MemoryExecutionLedger::default();
+    let store = execution_store(&mut c).await;
+    let ledger = store.execution_ledger();
     ledger
         .insert(ExecutionRecord::intent(&c, r.clone()))
         .await
@@ -324,9 +338,10 @@ async fn linux_cancel_descendants_and_recover_without_registry() {
 #[tokio::test]
 #[ignore = "requires privileged Linux test environment; spawns and terminates a separate supervisor process"]
 async fn linux_backend_process_crash() {
-    let c = context("process-crash");
+    let mut c = context("process-crash");
     let r = request("sleep 30 & echo ready > child-started; wait");
     if let Ok(path) = std::env::var("RUNTRELL_CRASH_CHILD_DIR") {
+        c.claim.run.id = std::env::var("RUNTRELL_CRASH_CHILD_RUN").unwrap();
         let b = backend(std::path::Path::new(&path));
         let e = b.acquire(&c, &r).await.unwrap();
         b.start(&c, &e).await.unwrap();
@@ -334,7 +349,8 @@ async fn linux_backend_process_crash() {
         std::process::exit(23); // no destructors: OS closes the control lock
     }
     let root = root();
-    let ledger = MemoryExecutionLedger::default();
+    let store = execution_store(&mut c).await;
+    let ledger = store.execution_ledger();
     ledger
         .insert(ExecutionRecord::intent(&c, r.clone()))
         .await
@@ -342,6 +358,7 @@ async fn linux_backend_process_crash() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "linux_backend_process_crash"])
         .env("RUNTRELL_CRASH_CHILD_DIR", root.path())
+        .env("RUNTRELL_CRASH_CHILD_RUN", &c.claim.run.id)
         // Keep nested libtest progress separate from the parent's named result.
         .output()
         .unwrap();

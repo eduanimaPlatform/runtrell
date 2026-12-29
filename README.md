@@ -172,7 +172,7 @@ selected tools and default settings, which later calls can overwrite.
 | `validate` | `ValidationTool` | TargetValidator, evidence store, pinned Run |
 | `image.generate/edit`, `svg.generate` | `ImageTool` + `ToolSet::image` | ImagePort, stores, Access/grants, Policy, RunStore, Clock, reservation and limits |
 | Large output envelope | `StoredOutputTool`, per selected tool | Artifact store, Access, inline size, retention/time |
-| `execute` | `ExecutionTool` | Control store, Workspace/Artifact store, execution ledger/backend, Policy/Clock, executable/argument policies, enforced limits, reservation and preview size |
+| `execute` | `ExecutionTool` | Execution store shared with Runtime, Workspace/Artifact store, execution backend, Policy/Clock, executable/argument policies, enforced limits, reservation and preview size |
 
 Hosts select and connect these implementations; custom `Tool` implementations
 are only needed for application-specific operations. Business prompts, schemas,

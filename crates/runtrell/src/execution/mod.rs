@@ -17,7 +17,7 @@ mod process;
 pub use linux::{LinuxBackend, LinuxCpuBandwidth, LinuxInventory, LinuxUsage};
 #[cfg(feature = "python")]
 pub mod python;
-pub use controller::{freeze_workspace, merge_copy, merge_process_copy, request_cancel};
+pub use controller::{freeze_workspace, merge_copy, merge_process_copy};
 pub use process::ProcessBackend;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,6 +408,34 @@ impl ExecutionRecord {
     pub fn reclaimed(&self) -> bool {
         self.resources.values().all(|r| r.released)
     }
+
+    /// Close only the cost obligation, in the transaction that charges the
+    /// attempt's reservation. Preserve the backend observation as reported.
+    #[doc(hidden)]
+    pub fn settle_cost_at_reservation(&mut self) -> Result<()> {
+        if self
+            .resources
+            .iter()
+            .any(|(kind, entry)| *kind != Resource::ExternalCost && !entry.released)
+        {
+            return Err(Error::Pending("execution not reclaimed".into()));
+        }
+        if self
+            .observation
+            .as_ref()
+            .is_some_and(|o| o.cost_micro_usd.is_some())
+        {
+            return Err(Error::Pending("operation settlement".into()));
+        }
+        let cost = self
+            .resources
+            .get_mut(&Resource::ExternalCost)
+            .ok_or(Error::Conflict)?;
+        self.revision = self.revision.checked_add(1).ok_or(Error::Conflict)?;
+        cost.released = true;
+        Ok(())
+    }
+
     pub fn observe(&mut self, mut o: Observation) {
         if let Some(old) = &self.observation {
             fn rank(s: ExecutionState) -> u8 {
@@ -454,8 +482,20 @@ impl ExecutionRecord {
         self.observation = Some(o);
     }
 }
-/// A durable host can implement this without changing any existing control-store trait.
+/// Control store with an execution ledger used by its own settlement and purge checks.
+pub trait ExecutionStore: ControlStore {
+    fn execution_ledger(&self) -> impl ExecutionLedger + '_;
+}
+
+/// Execution receipts for the owning Run store.
 /// CAS must preserve cancel and receipts. Never delete unknown acquisitions.
+///
+/// Memory execution records are owned by a Run store:
+///
+/// ```compile_fail
+/// use runtrell::execution::MemoryExecutionLedger;
+/// let _ = MemoryExecutionLedger::default();
+/// ```
 pub trait ExecutionLedger: Send + Sync {
     fn insert(
         &self,
@@ -473,49 +513,70 @@ pub trait ExecutionLedger: Send + Sync {
     ) -> impl std::future::Future<Output = Result<ExecutionRecord>> + Send;
     fn pending(&self) -> impl std::future::Future<Output = Result<Vec<ExecutionRecord>>> + Send;
 }
-#[derive(Clone, Default)]
-pub struct MemoryExecutionLedger(Arc<Mutex<BTreeMap<String, ExecutionRecord>>>);
+
 fn key(owner: &RunHandle, id: &str) -> String {
     digest(&json!([owner, id]))
 }
-impl ExecutionLedger for MemoryExecutionLedger {
-    async fn insert(&self, r: ExecutionRecord) -> Result<ExecutionRecord> {
+
+#[derive(Clone, Default)]
+pub(crate) struct ExecutionRecords(BTreeMap<RunHandle, BTreeMap<String, ExecutionRecord>>);
+
+impl ExecutionRecords {
+    pub(crate) fn insert(&mut self, r: ExecutionRecord) -> Result<ExecutionRecord> {
         r.validate_intent()?;
-        let mut rows = self.0.lock().map_err(|_| Error::Storage)?;
-        let old = rows
-            .entry(key(&r.owner, &r.context_operation))
+        let old = self
+            .0
+            .entry(r.owner.clone())
+            .or_default()
+            .entry(r.context_operation.clone())
             .or_insert_with(|| r.clone());
         if old.request != r.request {
             return Err(Error::Conflict);
         }
         Ok(old.clone())
     }
-    async fn get(&self, owner: &RunHandle, id: &str) -> Result<ExecutionRecord> {
+    pub(crate) fn get(&self, owner: &RunHandle, id: &str) -> Result<ExecutionRecord> {
         self.0
-            .lock()
-            .map_err(|_| Error::Storage)?
-            .get(&key(owner, id))
+            .get(owner)
+            .and_then(|rows| rows.get(id))
             .cloned()
             .ok_or(Error::NotFound)
     }
-    async fn cas(&self, expected: u64, r: ExecutionRecord) -> Result<ExecutionRecord> {
-        let mut rows = self.0.lock().map_err(|_| Error::Storage)?;
-        let old = rows
-            .get_mut(&key(&r.owner, &r.context_operation))
+    pub(crate) fn cas(&mut self, expected: u64, r: ExecutionRecord) -> Result<ExecutionRecord> {
+        let old = self
+            .0
+            .get_mut(&r.owner)
+            .and_then(|rows| rows.get_mut(&r.context_operation))
             .ok_or(Error::NotFound)?;
         let r = old.advance(expected, r)?;
         *old = r.clone();
         Ok(r)
     }
-    async fn pending(&self) -> Result<Vec<ExecutionRecord>> {
-        Ok(self
-            .0
-            .lock()
-            .map_err(|_| Error::Storage)?
+    pub(crate) fn pending(&self) -> Vec<ExecutionRecord> {
+        self.0
             .values()
+            .flat_map(BTreeMap::values)
             .filter(|r| !r.reclaimed())
             .cloned()
-            .collect())
+            .collect()
+    }
+
+    pub(crate) fn has_unreclaimed(&self, owner: &RunHandle) -> bool {
+        self.0
+            .get(owner)
+            .is_some_and(|rows| rows.values().any(|r| !r.reclaimed()))
+    }
+
+    pub(crate) fn settle_cost_at_reservation(&mut self, owner: &RunHandle, id: &str) -> Result<()> {
+        self.0
+            .get_mut(owner)
+            .and_then(|rows| rows.get_mut(id))
+            .ok_or_else(|| Error::Pending("execution not reclaimed".into()))?
+            .settle_cost_at_reservation()
+    }
+
+    pub(crate) fn purge(&mut self, owner: &RunHandle) {
+        self.0.remove(owner);
     }
 }
 

@@ -991,6 +991,11 @@ async fn unreclaimed_execution_blocks_purge_without_blocking_termination() {
     assert!(!terminal.transcript_purged());
     assert_eq!(terminal.spec.input, "run body");
     assert_eq!(
+        store.terminate_at_reservation(&claim, 100).await,
+        Err(Error::Pending("execution not reclaimed".into()))
+    );
+    assert_eq!(RunStore::get(&store, &run).await.unwrap(), terminal);
+    assert_eq!(
         ExecutionLedger::get(&store, &run, &context.operation)
             .await
             .unwrap(),

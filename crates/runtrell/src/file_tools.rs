@@ -585,6 +585,9 @@ impl<T: Tool, S: StandardToolStore> Tool for StoredOutputTool<T, S> {
     async fn quote(&self, run: &RunRecord, input: &Value) -> Result<Amount> {
         self.inner.quote(run, input).await
     }
+    fn matches_control_store(&self, store: *const ()) -> bool {
+        self.inner.matches_control_store(store)
+    }
     fn operation_kind(&self) -> OperationKind {
         self.inner.operation_kind()
     }

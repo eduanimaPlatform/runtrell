@@ -190,14 +190,13 @@ async fn stops_after_revocation(
     });
     let output = json!({"stdout":[],"stderr":[],"exit":0,"files":{"result":[42]}});
     *backend.backend.output.lock().unwrap() = Some(output.clone());
-    let ledger = MemoryExecutionLedger::default();
+    let ledger = store.execution_ledger();
     let policy = ExecutionPolicy::default();
     let clock = TestClock::default();
     let tool = ExecutionTool::new(
         store.clone(),
         workspace.clone(),
         access.clone(),
-        ledger.clone(),
         RecordedBackend(backend.clone()),
         (policy.clone(), clock.clone()),
         ExecutionToolConfig {
@@ -225,7 +224,6 @@ async fn stops_after_revocation(
 
     let run_execution = |claim: Claim| {
         let runtime = &runtime;
-        let ledger = &ledger;
         let backend = RecordedBackend(backend.clone());
         async move {
             if direct {
@@ -235,7 +233,6 @@ async fn stops_after_revocation(
                         "direct",
                         ExecutionRequest::process("fake", vec![]),
                         Amount::new(0, 5),
-                        ledger,
                         &backend,
                     )
                     .await
@@ -275,12 +272,7 @@ async fn stops_after_revocation(
             match management {
                 Some("cancel") if direct => {
                     runtime
-                        .cancel_backend(
-                            &successor,
-                            "direct",
-                            &ledger,
-                            &RecordedBackend(backend.clone()),
-                        )
+                        .cancel_backend(&successor, "direct", &RecordedBackend(backend.clone()))
                         .await
                 }
                 Some("cancel") => runtime

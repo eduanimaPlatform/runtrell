@@ -141,8 +141,19 @@ Persisted complete results are recovered through the original attempt before a
 provider lookup. The store fences observations at write time and checks the
 current owner again at settlement. Conflicting complete observations are refused.
 Incomplete observations retain reservations; late results from stale owners
-require independent host verification and are never automatically adopted. After
-settlement, result is authoritative and temporary observation copies are cleared.
+require independent host verification and are never automatically adopted. Ordinary
+settlement makes the result authoritative and clears temporary observation copies.
+
+For terminal Runs with confirmed stop and cleanup,
+`RunStore::terminate_at_reservation` can close a released send with incomplete
+usage once the pinned `recovery_until` is reached or when no window was pinned.
+An attempt with sufficient saved evidence or an unreviewed late result stays
+reserved for ordinary settlement. The store releases the original reservation
+and charges the maximum of the reservation and each observation's valid,
+representable usage for tokens, cost, and named quantities. It compares
+observations of the same attempt without adding them together. The attempt
+retains its partial receipt, observations, and recorded result. Late evidence
+follows the ordinary late-result rules and cannot change the posted charge.
 
 ## Shared provider allowances
 
@@ -185,8 +196,11 @@ released. Local timeout alone cannot release a sent attempt's reservation.
 
 The extension settles once when the result confirms the same resource ID and
 requested expiry with measured incremental usage. Its settled receipt can serve
-as the source for the next extension. Unknown receipts keep the incremental
-reservation. OpenAI Responses background polling retrieves an already reserved
+as the source for the next extension. An unresolved released extension can
+close under the same reservation closure rules when terminal stop and cleanup
+confirm that the resource has been reclaimed, including any extension.
+This charge supplies no lease receipt for a subsequent extension.
+OpenAI Responses background polling retrieves an already reserved
 response, and needs no extension. OpenAI container retrieval refreshes
 `last_active_at`, so it cannot use the read-only background polling path.
 The bundled provider adapters currently have no verified mutable cache,

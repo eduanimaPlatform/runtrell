@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Execution receipts do not imply Run success, settlement or physical rediscovery.
 use crate::*;
-use runtrell::execution::{ExecutionLedger, ExecutionRecord};
+use runtrell::execution::{ExecutionLedger, ExecutionRecord, ExecutionStore};
 
 pub(crate) const WRITE_SETTINGS: &str = "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'";
 
@@ -82,7 +82,46 @@ impl PgStore {
             .fetch_optional(conn).await.map_err(|e| storage("PgStore::execution_row", e))?.ok_or(Error::NotFound)?;
         decode(value)
     }
+
+    async fn save_execution(&self, conn: &mut PgConnection, next: &ExecutionRecord) -> Result<()> {
+        sqlx::query(&format!("UPDATE {}.executions SET revision=$4::text::numeric,cancel_requested=$5,observation=$6,resources=$7,reclaimed=$8 WHERE tenant=$1 AND run_id=$2 AND context_operation=$3", self.schema))
+            .bind(&next.owner.tenant).bind(&next.owner.id).bind(&next.context_operation)
+            .bind(next.revision.to_string()).bind(next.cancel_requested)
+            .bind(next.observation.as_ref().map(serde_json::to_value).transpose().map_err(|e| storage("PgStore::save_execution", e))?)
+            .bind(serde_json::to_value(&next.resources).map_err(|e| storage("PgStore::save_execution", e))?).bind(next.reclaimed())
+            .execute(conn)
+            .await
+            .map_err(|e| storage("PgStore::save_execution", e))?;
+        Ok(())
+    }
+
+    /// The scoped settlement transaction already holds the owning Run lock.
+    pub(crate) async fn settle_execution_cost_at_reservation(
+        &self,
+        conn: &mut PgConnection,
+        run: &RunHandle,
+        operation: &str,
+    ) -> Result<()> {
+        let mut record = self
+            .execution_row(conn, run, operation, true)
+            .await
+            .map_err(|e| {
+                if e == Error::NotFound {
+                    Error::Pending("execution not reclaimed".into())
+                } else {
+                    e
+                }
+            })?;
+        record.settle_cost_at_reservation()?;
+        self.save_execution(conn, &record).await
+    }
 }
+impl ExecutionStore for PgStore {
+    fn execution_ledger(&self) -> impl ExecutionLedger + '_ {
+        self.clone()
+    }
+}
+
 impl ExecutionLedger for PgStore {
     async fn insert(&self, record: ExecutionRecord) -> Result<ExecutionRecord> {
         record.validate_intent()?;
@@ -121,12 +160,7 @@ impl ExecutionLedger for PgStore {
             .execution_row(&mut tx, &record.owner, &record.context_operation, true)
             .await?;
         let next = saved.advance(expected, record)?;
-        sqlx::query(&format!("UPDATE {}.executions SET revision=$4::text::numeric,cancel_requested=$5,observation=$6,resources=$7,reclaimed=$8 WHERE tenant=$1 AND run_id=$2 AND context_operation=$3", self.schema))
-            .bind(&next.owner.tenant).bind(&next.owner.id).bind(&next.context_operation)
-            .bind(next.revision.to_string()).bind(next.cancel_requested)
-            .bind(next.observation.as_ref().map(serde_json::to_value).transpose().map_err(|e| storage("PgStore::cas", e))?)
-            .bind(serde_json::to_value(&next.resources).map_err(|e| storage("PgStore::cas", e))?).bind(next.reclaimed())
-            .execute(&mut *tx).await.map_err(|e| storage("PgStore::cas", e))?;
+        self.save_execution(&mut tx, &next).await?;
         self.commit(tx).await?;
         Ok(next)
     }

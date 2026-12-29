@@ -4,7 +4,7 @@ use crate::{
 };
 use runtrell::{
     assembly::RegisteredTool,
-    execution::{ExecutionLedger, ExecutionRequest, MemoryExecutionLedger},
+    execution::{ExecutionLedger, ExecutionRequest, ExecutionStore},
     mcp::McpClient,
     memory::MemoryStore,
     *,
@@ -142,10 +142,10 @@ pub async fn unattended_interaction_refusals(
     let mut setup = ExecutionRequest::process("fixture-setup", vec![]);
     setup.setup = true;
     setup.interactive = true;
-    let ledger = MemoryExecutionLedger::default();
+    let ledger = store.execution_ledger();
     let backend = FakeExecutionBackend::default();
     assert!(matches!(
-        rt.execute_backend(&claim, "setup", setup, Amount::default(), &ledger, &backend)
+        rt.execute_backend(&claim, "setup", setup, Amount::default(), &backend)
             .await,
         Err(Error::Unsupported(_))
     ));

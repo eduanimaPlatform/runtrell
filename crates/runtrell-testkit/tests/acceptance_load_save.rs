@@ -241,7 +241,7 @@ async fn cancellation_enforces_stop_deadline_while_execution_output_save_is_bloc
     backend.fail_cleanup.store(true, Ordering::SeqCst);
     *backend.output.lock().unwrap() =
         Some(json!({"stdout": [], "stderr": [], "exit": 0, "files": {"out": b"result".to_vec()}}));
-    let ledger = MemoryExecutionLedger::default();
+    let ledger = store.execution_ledger();
     let clock = TestClock::default();
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Semaphore::new(0));
@@ -253,7 +253,6 @@ async fn cancellation_enforces_stop_deadline_while_execution_output_save_is_bloc
             release: release.clone(),
         },
         access.clone(),
-        ledger.clone(),
         BlockedStop {
             inner: backend,
             operation: Mutex::new(None),

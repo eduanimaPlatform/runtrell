@@ -208,19 +208,12 @@ fn revocation_during_acquire_stops_the_bound_environment() {
             finalizer: base.finalizer,
         };
         rt.policy.stop_enabled.store(true, Ordering::SeqCst);
-        let ledger = MemoryExecutionLedger::default();
         let backend = BoundaryBackend::new("original", BackendEvent::Running);
         backend.acquire_waiting.store(true, Ordering::SeqCst);
         let mut request = ExecutionRequest::process("fixture-only", vec![]);
         request.limits.isolation = Isolation::Untrusted;
-        let mut acquire = pin!(rt.execute_backend(
-            &claim,
-            "code",
-            request,
-            Amount::new(0, 5),
-            &ledger,
-            &backend,
-        ));
+        let mut acquire =
+            pin!(rt.execute_backend(&claim, "code", request, Amount::new(0, 5), &backend,));
         assert!(
             acquire
                 .as_mut()
@@ -260,14 +253,14 @@ fn changed_sandbox_binding_cannot_replace_a_revoked_retained_process() {
             finalizer: base.finalizer,
             policy: ExecutionPolicy::default(),
         };
-        let ledger = MemoryExecutionLedger::default();
+        let ledger = store.execution_ledger();
         let original = BoundaryBackend::new("original", BackendEvent::Running);
         let replacement = BoundaryBackend::new("replacement", BackendEvent::Running);
         let mut request = ExecutionRequest::process("fixture-only", vec![]);
         request.limits.isolation = Isolation::Untrusted;
         let reserve = Amount::new(0, 5);
         assert!(matches!(
-            rt.execute_backend(&claim, "code", request.clone(), reserve, &ledger, &original)
+            rt.execute_backend(&claim, "code", request.clone(), reserve, &original)
                 .await
                 .unwrap(),
             ExternalResult::Accepted { .. }
@@ -291,30 +284,16 @@ fn changed_sandbox_binding_cannot_replace_a_revoked_retained_process() {
         rt.clock.set(101);
         rt.policy.revoked.store(true, Ordering::SeqCst);
         assert_eq!(
-            rt.execute_backend(
-                &successor,
-                "code",
-                request.clone(),
-                reserve,
-                &ledger,
-                &replacement
-            )
-            .await,
+            rt.execute_backend(&successor, "code", request.clone(), reserve, &replacement)
+                .await,
             Err(Error::Conflict)
         );
         assert_eq!(replacement.acquisitions.load(Ordering::SeqCst), 0);
         assert!(replacement.stopped.lock().unwrap().is_empty());
         let lookups = original.lookups.load(Ordering::SeqCst);
         assert_eq!(
-            rt.execute_backend(
-                &successor,
-                "code",
-                request.clone(),
-                reserve,
-                &ledger,
-                &original
-            )
-            .await,
+            rt.execute_backend(&successor, "code", request.clone(), reserve, &original)
+                .await,
             Err(Error::PermissionDenied)
         );
         assert!(original.stopped.lock().unwrap().is_empty());
@@ -327,13 +306,13 @@ fn changed_sandbox_binding_cannot_replace_a_revoked_retained_process() {
         );
         rt.policy.stop_enabled.store(true, Ordering::SeqCst);
         assert!(
-            rt.execute_backend(&claim, "code", request.clone(), reserve, &ledger, &original)
+            rt.execute_backend(&claim, "code", request.clone(), reserve, &original)
                 .await
                 .is_err()
         );
         assert!(original.stopped.lock().unwrap().is_empty());
         assert_eq!(
-            rt.execute_backend(&successor, "code", request, reserve, &ledger, &original)
+            rt.execute_backend(&successor, "code", request, reserve, &original)
                 .await,
             Err(Error::PermissionDenied)
         );
@@ -377,7 +356,7 @@ fn isolated_execution_distinguishes_failure_and_uncertainty_without_fallback() {
             let (claim, account) = claimed(&store, key).await;
             let rt = runtime(store.clone(), FakeModel::default(), vec![]);
             let backend = BoundaryBackend::new("isolated", event);
-            let ledger = MemoryExecutionLedger::default();
+            let ledger = store.execution_ledger();
             let marker = std::env::temp_dir().join(format!(
                 "runtrell-isolation-fallback-{}-{key}",
                 std::process::id()
@@ -395,7 +374,7 @@ fn isolated_execution_distinguishes_failure_and_uncertainty_without_fallback() {
             request.limits.isolation = Isolation::Untrusted;
             let reserve = Amount::new(0, 5);
             let first = rt
-                .execute_backend(&claim, "code", request.clone(), reserve, &ledger, &backend)
+                .execute_backend(&claim, "code", request.clone(), reserve, &backend)
                 .await
                 .unwrap();
             if let Some(expected_code) = confirmed_failure {
@@ -413,7 +392,7 @@ fn isolated_execution_distinguishes_failure_and_uncertainty_without_fallback() {
                 );
                 assert_eq!(store.account(&account).await.unwrap().reserved, reserve);
                 let recovered = rt
-                    .execute_backend(&claim, "code", request, reserve, &ledger, &backend)
+                    .execute_backend(&claim, "code", request, reserve, &backend)
                     .await;
                 match event {
                     BackendEvent::Disconnected => assert_eq!(recovered, Err(Error::UsageUnknown)),

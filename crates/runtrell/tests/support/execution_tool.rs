@@ -54,12 +54,11 @@ pub async fn exercise(backend: impl ExecutionBackend + Clone, limits: ExecutionL
         .write(&access, "hidden", None, b"private")
         .await
         .unwrap();
-    let ledger = MemoryExecutionLedger::default();
+    let ledger = control.execution_ledger();
     let tool = ExecutionTool::new(
         control.clone(),
         workspace.clone(),
         access.clone(),
-        ledger.clone(),
         backend.clone(),
         (Allow, WallClock),
         ExecutionToolConfig {

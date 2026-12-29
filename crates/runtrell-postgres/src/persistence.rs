@@ -8,6 +8,10 @@ pub(crate) const SETTLEMENT_DUE: &str =
     "COALESCE((r.settlement_retry->>'next_at')::numeric <= $1::text::numeric, true)";
 
 const ATTEMPT_COLUMNS: &str = "id,run,request,state,result,control_result,usage_receipt,settled,unknown_usage,send_generation,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id";
+const CHILD_PENDING: &str = "COALESCE(erasure='pending',false) OR NOT (state ? 'Terminal')
+    OR stop #>> '{}' NOT IN ('NotRequired','Confirmed')
+    OR cleanup #>> '{}' NOT IN ('NotRequired','Confirmed')
+    OR settlement #>> '{}' NOT IN ('NotRequired','Confirmed')";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
@@ -21,6 +25,7 @@ pub(crate) enum Mode {
     Claim,
     Tree,
     Close,
+    SettleClose,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Scope<'a> {
@@ -242,6 +247,22 @@ impl PgStore {
         let mut state = Box::pin(self.load(conn, scope, true)).await?;
         let mut before = state.clone();
         let (value, allowance) = f(&mut state)?;
+        if let Scope::Run(run, Mode::SettleClose) = scope {
+            for op in state.operations.values().filter(|op| {
+                op.request.kind == OperationKind::Sandbox
+                    && op.state == OperationState::Unknown
+                    && op.settled
+                    && !before.operations[&op.id].settled
+            }) {
+                Box::pin(self.settle_execution_cost_at_reservation(conn, run, &op.id)).await?;
+            }
+            if self.has_unreclaimed_executions(conn, run).await? {
+                return Err(Error::Pending("execution not reclaimed".into()));
+            }
+            if state.phase_children_pending {
+                return Err(Error::Pending("child Run cleanup".into()));
+            }
+        }
         if let Some(charge) = allowance {
             let included = self.consume_allowance_in(conn, &charge.debit, true).await?;
             charge.check_included(included)?;
@@ -307,16 +328,19 @@ impl PgStore {
     pub(crate) fn attempt_projection(&self, alias: &str) -> String {
         // Shadowed bodies are only needed by SQL when comparing stored values.
         let control = format!("{alias}.control_result <> 'null'::jsonb");
+        // A reservation closure retains the evidence even with a control result.
+        let hide_evidence =
+            format!(r#"{control} AND {alias}.settled AND {alias}.state <> '"Unknown"'::jsonb"#);
         let fields = ATTEMPT_COLUMNS
             .split(',')
             .map(|column| {
                 let value = match column {
                     "result" => format!("CASE WHEN {control} THEN NULL ELSE {alias}.{column} END"),
-                    "unsettled_result" => format!(
-                        "CASE WHEN {control} AND {alias}.settled THEN NULL ELSE {alias}.{column} END"
-                    ),
+                    "unsettled_result" => {
+                        format!("CASE WHEN {hide_evidence} THEN NULL ELSE {alias}.{column} END")
+                    }
                     "usage_observations" => format!(
-                        "CASE WHEN {control} AND {alias}.settled THEN '[]'::jsonb ELSE {alias}.{column} END"
+                        "CASE WHEN {hide_evidence} THEN '[]'::jsonb ELSE {alias}.{column} END"
                     ),
                     _ => format!("{alias}.{column}"),
                 };
@@ -405,12 +429,7 @@ impl PgStore {
                 FROM {schema}.runs r JOIN descendants d
                     ON r.parent_tenant=d.tenant AND r.parent_id=d.id
             )
-            SELECT EXISTS (
-                SELECT FROM descendants WHERE erasure='pending' OR NOT (state ? 'Terminal')
-                OR stop #>> '{{}}' NOT IN ('NotRequired','Confirmed')
-                OR cleanup #>> '{{}}' NOT IN ('NotRequired','Confirmed')
-                OR settlement #>> '{{}}' NOT IN ('NotRequired','Confirmed')
-            )",
+            SELECT EXISTS (SELECT FROM descendants WHERE {CHILD_PENDING})",
             schema = self.schema,
         ))
         .bind(&h.tenant)
@@ -419,6 +438,41 @@ impl PgStore {
         .await
         .map_err(|e| storage("PgStore::phase_children_pending", e))
     }
+
+    async fn load_settlement_children(
+        &self,
+        conn: &mut PgConnection,
+        run: &RunHandle,
+        state: &mut Ledger,
+    ) -> Result<()> {
+        // Lock parent before children, and the whole tree before budget accounts.
+        // Child admission takes the parent lock; cleanup and settlement take the
+        // child's lock before they can change readiness or touch the accounts.
+        let query = format!(
+            "SELECT handle, {CHILD_PENDING} FROM {}.runs
+             WHERE parent_tenant=$1 AND parent_id=$2 ORDER BY tenant,id FOR UPDATE",
+            self.schema,
+        );
+        let mut parents = VecDeque::from([run.clone()]);
+        while let Some(parent) = parents.pop_front() {
+            let children: Vec<(Value, bool)> = sqlx::query_as(&query)
+                .bind(&parent.tenant)
+                .bind(&parent.id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| storage("PgStore::load_settlement_children", e))?;
+            for (handle, pending) in children {
+                let child: RunHandle = decode(handle)?;
+                state.phase_children_pending |= pending;
+                if parent == *run && !pending {
+                    state.ready_settlement_children.insert(child.clone());
+                }
+                parents.push_back(child);
+            }
+        }
+        Ok(())
+    }
+
     async fn load_child(
         &self,
         conn: &mut PgConnection,
@@ -640,7 +694,10 @@ impl PgStore {
                 }
             }
             Scope::Run(h, mode) => {
-                if !matches!(mode, Mode::Bare | Mode::Claim | Mode::Tree | Mode::Close) {
+                if !matches!(
+                    mode,
+                    Mode::Bare | Mode::Claim | Mode::Tree | Mode::Close | Mode::SettleClose
+                ) {
                     // Session precedes Run locks. Run identity/session membership are immutable.
                     let session: Option<Option<String>> = sqlx::query_scalar(&format!(
                         "SELECT session_id FROM {}.runs WHERE tenant=$1 AND id=$2",
@@ -692,8 +749,10 @@ impl PgStore {
                     }
                 }
                 if let Some(r) = s.runs.get(&key(h)).cloned() {
-                    if !matches!(mode, Mode::Bare | Mode::Claim | Mode::Tree | Mode::Close)
-                        && let Some(id) = &r.spec.session
+                    if !matches!(
+                        mode,
+                        Mode::Bare | Mode::Claim | Mode::Tree | Mode::Close | Mode::SettleClose
+                    ) && let Some(id) = &r.spec.session
                     {
                         // Only one active predecessor is needed to enforce the input order.
                         for v in self.rows(conn,"runs","tenant=$1 AND session_id=$2 AND sequence < $3::numeric AND NOT (state ? 'Terminal') ORDER BY sequence LIMIT 1", &[&h.tenant,id,&r.sequence.to_string()],false).await? {
@@ -706,6 +765,24 @@ impl PgStore {
                     if r.phase.is_some() && matches!(mode, Mode::Finalize | Mode::Phase) {
                         s.phase_children_pending =
                             Box::pin(self.phase_children_pending(conn, h)).await?;
+                    }
+                    if matches!(mode, Mode::SettleClose) {
+                        Box::pin(self.load_settlement_children(conn, h, &mut s)).await?;
+                        // Late-result writes and rejections acquire the same Run lock.
+                        s.unreviewed_late_attempts = sqlx::query_scalar(&format!(
+                            "SELECT a.id FROM {schema}.attempts a
+                             WHERE a.tenant=$1 AND a.run_id=$2 AND NOT a.settled
+                             AND EXISTS (SELECT FROM {schema}.late_results l
+                                         WHERE l.operation=a.id AND NOT l.rejected)",
+                            schema = self.schema,
+                        ))
+                        .bind(&h.tenant)
+                        .bind(&h.id)
+                        .fetch_all(&mut *conn)
+                        .await
+                        .map_err(|e| storage("PgStore::load", e))?
+                        .into_iter()
+                        .collect();
                     }
                 }
                 let handles: Vec<_> = if tree {
@@ -722,10 +799,15 @@ impl PgStore {
                             | Mode::Finalize
                             | Mode::Phase
                             | Mode::Close
+                            | Mode::SettleClose
                             | Mode::Claim
                     ) {
                         let mut args = vec![at.tenant.as_str(), at.id.as_str()];
                         let filter = match selection {
+                            Selection::All if matches!(mode, Mode::SettleClose) => {
+                                r#"tenant=$1 AND run_id=$2 AND
+                                    (NOT settled OR (state='"Unknown"'::jsonb AND send_count>0))"#
+                            }
                             Selection::All
                                 if matches!(mode, Mode::Tree | Mode::Close | Mode::Claim) =>
                             {
@@ -764,7 +846,12 @@ impl PgStore {
                     if selected_slot.is_some()
                         || matches!(
                             mode,
-                            Mode::Claim | Mode::Work | Mode::Phase | Mode::Tree | Mode::Close
+                            Mode::Claim
+                                | Mode::Work
+                                | Mode::Phase
+                                | Mode::Tree
+                                | Mode::Close
+                                | Mode::SettleClose
                         )
                     {
                         if let Some(k) = &selected_slot {
@@ -786,7 +873,10 @@ impl PgStore {
                             }
                         }
                     }
-                    if matches!(mode, Mode::Claim | Mode::Tree | Mode::Close | Mode::Phase) {
+                    if matches!(
+                        mode,
+                        Mode::Claim | Mode::Tree | Mode::Close | Mode::Phase | Mode::SettleClose
+                    ) {
                         for v in self
                             .rows(conn, "queue_entries", "key=$1", &[&key(&at)], false)
                             .await?
@@ -804,6 +894,7 @@ impl PgStore {
                         | Mode::Claim
                         | Mode::Tree
                         | Mode::Close
+                        | Mode::SettleClose
                 ) && let Some(run) = s.runs.get(&key(h))
                 {
                     let account = run.spec.account.clone();
@@ -842,6 +933,14 @@ impl PgStore {
                                 s.operations
                                     .values()
                                     .filter(|op| op.before_body())
+                                    .flat_map(|op| op.budget_accounts.iter().cloned()),
+                            );
+                        }
+                        _ if matches!(mode, Mode::SettleClose) => {
+                            stored.extend(
+                                s.operations
+                                    .values()
+                                    .filter(|op| !op.settled)
                                     .flat_map(|op| op.budget_accounts.iter().cloned()),
                             );
                         }

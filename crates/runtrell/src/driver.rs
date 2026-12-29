@@ -25,7 +25,7 @@ const PENDING_PHASE_COMPLETION: &str = "pending_phase_completion";
 // scheduling and persistence. The run deadline still caps dispatch.
 const MODEL_OUTCOME_RETRY_WINDOW_MS: u64 = 120_000;
 
-fn child_result(handle: &RunHandle) -> ExternalResult {
+pub(crate) fn child_result(handle: &RunHandle) -> ExternalResult {
     ExternalResult::Applied {
         physical_evidence: None,
         output: serde_json::to_value(handle).unwrap(),
@@ -281,6 +281,7 @@ impl<
                             && op.request.scope.as_ref() == Some(&file_tools::catalog_digest(&d))
                     })
                     .ok_or(Error::Conflict)?;
+                self.check_tool_store(tool)?;
                 tool.cancel(&ctx, op.request.input.clone()).await?
             } else if op.request.kind == OperationKind::ChildRun {
                 let child = {
@@ -655,6 +656,7 @@ impl<
                             && op.request.scope.as_ref() == Some(&file_tools::catalog_digest(&d))
                     })
                     .ok_or(Error::Conflict)?;
+                self.check_tool_store(tool)?;
                 let descriptor = tool.descriptor();
                 if let Err(error) =
                     self.policy
@@ -3192,6 +3194,14 @@ impl<
         Ok(cp)
     }
 
+    fn check_tool_store(&self, tool: &T) -> Result<()> {
+        if tool.matches_control_store(Arc::as_ptr(&self.store).cast()) {
+            Ok(())
+        } else {
+            Err(Error::Conflict)
+        }
+    }
+
     async fn request_revoked_tool_stop(
         &self,
         claim: &Claim,
@@ -3264,6 +3274,7 @@ impl<
                 .iter()
                 .find(|t| t.descriptor().name == name)
                 .ok_or_else(|| Error::Unsupported(name.clone()))?;
+            self.check_tool_store(tool)?;
             let descriptor = tool.descriptor();
             let current = bx(|| self.store.check(c, self.clock.now(), true)).await?;
             if !current.allows_phase_tool(&descriptor.name) {

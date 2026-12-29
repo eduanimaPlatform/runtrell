@@ -41,8 +41,7 @@ impl StandardTool {
                 "ArtifactStore",
                 "Access",
                 "ExecutionBackend",
-                "ExecutionLedger",
-                "ControlStore",
+                "ExecutionStore",
                 "Policy",
                 "Clock",
                 "ExecutionToolConfig",
@@ -105,6 +104,9 @@ impl Tool for ConfiguredTool {
             amount.tokens.max(self.descriptor.reserve.tokens),
             amount.micro_usd.max(self.descriptor.reserve.micro_usd),
         ))
+    }
+    fn matches_control_store(&self, store: *const ()) -> bool {
+        self.inner.matches_control_store(store)
     }
     fn operation_kind(&self) -> OperationKind {
         self.inner.operation_kind()
@@ -214,15 +216,14 @@ impl<S: StandardToolStore + Clone + 'static> ToolSet<S> {
         self
     }
     pub fn execution<
-        Cs: ControlStore + 'static,
+        Cs: execution::ExecutionStore + 'static,
         W: StandardToolStore + 'static,
-        L: execution::ExecutionLedger + 'static,
         B: ExecutionBackend + 'static,
         P: Policy + 'static,
         C: Clock + 'static,
     >(
         mut self,
-        tool: execution::ExecutionTool<Cs, W, L, B, P, C>,
+        tool: execution::ExecutionTool<Cs, W, B, P, C>,
     ) -> Self {
         self.diagnostics
             .insert(StandardTool::Execution, tool.diagnostics());
