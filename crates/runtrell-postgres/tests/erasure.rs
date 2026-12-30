@@ -1129,7 +1129,10 @@ async fn erasure_role_accepts_attempt_settled_at_reservation() {
         "CREATE ROLE {role};
          GRANT USAGE ON SCHEMA {schema} TO {role};
          GRANT SELECT ON {schema}.schema_config, {schema}.attempt_accounts TO {role};
-         GRANT SELECT, UPDATE ON {schema}.runs, {schema}.attempts, {schema}.capacity_slots TO {role};
+         GRANT SELECT ON {schema}.runs TO {role};
+         GRANT UPDATE (id) ON {schema}.runs TO {role};
+         GRANT EXECUTE ON FUNCTION {schema}.erase_run(text, text, jsonb) TO {role};
+         GRANT SELECT, UPDATE ON {schema}.attempts, {schema}.capacity_slots TO {role};
          GRANT SELECT, DELETE ON {schema}.late_results, {schema}.executions, {schema}.slots, {schema}.queue_entries TO {role};
          GRANT UPDATE (key) ON {schema}.slots TO {role};
          GRANT SELECT, UPDATE (receipt) ON {schema}.owner_receipts TO {role};

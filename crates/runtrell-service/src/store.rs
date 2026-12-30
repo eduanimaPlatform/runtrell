@@ -21,25 +21,16 @@ pub struct Store {
 const SCHEMA: &str = include_str!("schema.sql");
 
 impl Store {
-    /// Install the admission schema alongside the runtime schema before serving traffic.
-    pub async fn initialize(
-        pool: PgPool,
-        schema: &str,
-        capacity: Capacity,
-    ) -> Result<Self, Failure> {
-        let runtime =
-            PgStore::initialize_with_schema(pool.clone(), schema, capacity, SCHEMA).await?;
-        let schema = format!("\"{schema}\"");
-        Ok(Self {
-            pool,
-            runtime,
-            schema,
-        })
+    /// Install the admission schema alongside the runtime schema as its owner.
+    pub async fn initialize(pool: PgPool, schema: &str, capacity: Capacity) -> Result<(), Failure> {
+        PgStore::initialize_with_schema(pool, schema, capacity, SCHEMA).await?;
+        Ok(())
     }
 
-    /// Open an already initialized admission and runtime schema.
+    /// Open an already initialized schema with a restricted admission login.
     pub async fn connect(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self, Failure> {
         let runtime = PgStore::connect_with_schema(pool.clone(), schema, capacity, SCHEMA).await?;
+        runtime.verify_admission_privileges().await?;
         let schema = format!("\"{schema}\"");
         sqlx::query(&format!(
             "SELECT 1 FROM {schema}.service_admissions LIMIT 0"
@@ -123,15 +114,6 @@ impl Store {
         .bind(&handle.id)
         .execute(&mut *transaction)
         .await?;
-        sqlx::query(&format!(
-            "INSERT INTO {schema}.service_events
-             SELECT tenant, id, 1, {schema}.service_snapshot(state, cancel, stop, cleanup, settlement)
-             FROM {schema}.runs WHERE tenant=$1 AND id=$2"
-        ))
-        .bind(&handle.tenant)
-        .bind(&handle.id)
-        .execute(&mut *transaction)
-        .await?;
         transaction.commit().await?;
         Ok(RunRef { run_id: handle.id })
     }
@@ -195,8 +177,12 @@ impl Store {
              ), bounds AS (
                 SELECT min(sequence) AS first, max(sequence) AS last FROM retained
              )
-             SELECT first, last, event.run_id, event.sequence, event.snapshot,
-                    CASE WHEN r.state->'Terminal' ? 'Succeeded' THEN r.completion END AS completion
+             SELECT first, last, event.run_id, event.sequence,
+                    COALESCE(event.snapshot, {schema}.service_snapshot(
+                        r.state, r.cancel, r.stop, r.cleanup, r.settlement
+                    )) AS snapshot,
+                    CASE WHEN event.snapshot IS NULL AND r.state->'Terminal' ? 'Succeeded'
+                         THEN r.completion END AS completion
              FROM bounds
              LEFT JOIN {schema}.runs r ON r.tenant=$1 AND r.id=$2
              LEFT JOIN LATERAL (

@@ -110,10 +110,15 @@ async fn service_scopes_shared_input_body_budget_and_replay_to_the_authenticated
         .unwrap();
     let capacity = Capacity::default();
     let schema = "execution_service_boundary";
-    let service_store = Store::initialize(pool.clone(), schema, capacity.clone())
+    Store::initialize(pool.clone(), schema, capacity.clone())
         .await
         .unwrap();
-    let control = Arc::new(PgStore::connect(pool, schema, capacity).await.unwrap());
+    let service_store = create_admission_fixture(&pool, schema, capacity.clone()).await;
+    let control = Arc::new(
+        PgStore::connect(pool.clone(), schema, capacity)
+            .await
+            .unwrap(),
+    );
 
     let callers = [
         ("primary", "tenant", "tenant/principal/source"),
@@ -320,4 +325,5 @@ async fn service_scopes_shared_input_body_budget_and_replay_to_the_authenticated
         Amount::new(1, 1)
     );
     server.abort();
+    drop_admission_fixture(&pool, schema).await;
 }

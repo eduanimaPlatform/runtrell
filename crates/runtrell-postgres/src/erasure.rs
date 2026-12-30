@@ -224,10 +224,13 @@ impl PgStore {
             }
             let h = &record.handle;
             let spec = scrub_spec(&record.spec);
-            let state = RunState::Terminal(Terminal::Cancelled("erased".into()));
-            sqlx::query(&format!("UPDATE {}.runs SET erasure='pending',spec=$3,request_spec=$3,owner=NULL,state=$4,checkpoint=NULL,transcript_purge=NULL,phase=NULL,cancel=NULL,delivery=$5,output=NULL,receipt=NULL,completion=NULL WHERE tenant=$1 AND id=$2",self.schema))
-                .bind(&h.tenant).bind(&h.id).bind(json!(spec)).bind(json!(state)).bind(json!(Delivery::None))
-                .execute(&mut *tx).await.map_err(|e| storage("PgStore::erase_run", e))?;
+            sqlx::query(&format!("SELECT {}.erase_run($1,$2,$3)", self.schema))
+                .bind(&h.tenant)
+                .bind(&h.id)
+                .bind(json!(spec))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| storage("PgStore::erase_run", e))?;
             self.redact_owner_payloads(&mut tx, h).await?;
             let attempts: Vec<Value> = sqlx::query_scalar(&format!(
                 "SELECT {} FROM {}.attempts a WHERE tenant=$1 AND run_id=$2 ORDER BY id FOR UPDATE",
@@ -337,15 +340,12 @@ impl PgStore {
         }
         for (record, marker) in final_rows {
             if marker.as_deref() == Some("pending") {
-                sqlx::query(&format!(
-                    "UPDATE {}.runs SET erasure='done' WHERE tenant=$1 AND id=$2",
-                    self.schema
-                ))
-                .bind(&record.handle.tenant)
-                .bind(&record.handle.id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| storage("PgStore::erase_run", e))?;
+                sqlx::query(&format!("SELECT {}.erase_run($1,$2,NULL)", self.schema))
+                    .bind(&record.handle.tenant)
+                    .bind(&record.handle.id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| storage("PgStore::erase_run", e))?;
             }
         }
         self.commit(tx).await

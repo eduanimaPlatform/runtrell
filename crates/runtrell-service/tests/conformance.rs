@@ -367,6 +367,67 @@ async fn assert_error(
     assert_eq!(retry.is_some(), detail.retry_after.is_some());
 }
 
+async fn admission_pool(owner: &sqlx::PgPool, role: &str) -> sqlx::PgPool {
+    let authorization = format!("SET SESSION AUTHORIZATION {role}");
+    runtrell_postgres::pool_options()
+        .after_connect(move |conn, _| {
+            let authorization = authorization.clone();
+            Box::pin(async move {
+                sqlx::query(&authorization).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*owner.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+async fn grant_admission(pool: &sqlx::PgPool, schema: &str, role: &str) {
+    sqlx::raw_sql(&format!(
+        "GRANT USAGE ON SCHEMA {schema} TO {role};
+         GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role};
+         GRANT UPDATE (id) ON {schema}.runs TO {role};
+         GRANT EXECUTE ON FUNCTION {schema}.admit_run(jsonb),
+             {schema}.cancel_run(text, text, text, boolean, jsonb),
+             {schema}.erase_run(text, text, jsonb) TO {role};
+         GRANT INSERT, UPDATE ON {schema}.sessions, {schema}.budget_accounts,
+             {schema}.attempts TO {role};
+         GRANT INSERT ON {schema}.queue_tenants, {schema}.queue_entries,
+             {schema}.capacity_slots, {schema}.service_admissions TO {role};
+         GRANT INSERT (tenant, run_id, source, ready_at) ON {schema}.service_runs TO {role};
+         GRANT DELETE ON {schema}.executions, {schema}.late_results,
+             {schema}.slots, {schema}.queue_entries TO {role};
+         GRANT UPDATE (result) ON {schema}.late_results TO {role};
+         GRANT UPDATE (receipt) ON {schema}.owner_receipts TO {role};
+         GRANT UPDATE (key) ON {schema}.slots TO {role};
+         GRANT UPDATE (holder) ON {schema}.capacity_slots TO {role};
+         GRANT USAGE ON SEQUENCE {schema}.queue_entries_position_seq, {schema}.service_runs_position_seq TO {role};"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn create_admission_fixture(pool: &sqlx::PgPool, schema: &str, capacity: Capacity) -> Store {
+    let role = format!("{schema}_login");
+    sqlx::query(&format!("CREATE ROLE {role} LOGIN"))
+        .execute(pool)
+        .await
+        .unwrap();
+    grant_admission(pool, schema, &role).await;
+    Store::connect(admission_pool(pool, &role).await, schema, capacity)
+        .await
+        .unwrap()
+}
+
+async fn drop_admission_fixture(pool: &sqlx::PgPool, schema: &str) {
+    let role = format!("{schema}_login");
+    sqlx::raw_sql(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "subprocess fixture launched by durable_dual_transport_conformance"]
 async fn admission_response_loss_child() {
@@ -380,9 +441,13 @@ async fn admission_response_loss_child() {
         tenant_queue: 1,
         ..Capacity::default()
     };
-    let store = Store::connect(pool, "execution_service_conformance", capacity)
-        .await
-        .unwrap();
+    let store = Store::connect(
+        admission_pool(&pool, "service_replay_login").await,
+        "execution_service_conformance",
+        capacity,
+    )
+    .await
+    .unwrap();
     let policy = FixturePolicy {
         account: std::env::var("RUNTRELL_TEST_ADMISSION_ACCOUNT").unwrap(),
     };
@@ -406,7 +471,7 @@ async fn durable_dual_transport_conformance() {
         tenant_queue: 1,
         ..Capacity::default()
     };
-    let store = Store::initialize(pool.clone(), schema, capacity.clone())
+    Store::initialize(pool.clone(), schema, capacity.clone())
         .await
         .unwrap();
     let runtime = PgStore::connect(pool.clone(), schema, capacity.clone())
@@ -425,7 +490,11 @@ async fn durable_dual_transport_conformance() {
             .await
             .unwrap(),
     };
-    drop(store);
+    sqlx::query("CREATE ROLE service_replay_login LOGIN")
+        .execute(&pool)
+        .await
+        .unwrap();
+    grant_admission(&pool, schema, "service_replay_login").await;
     let request = submission("key", "first");
 
     // The child exits after committing and before exposing the response body.
@@ -436,10 +505,7 @@ async fn durable_dual_transport_conformance() {
         .unwrap();
     assert_eq!(child.code(), Some(23));
     let reopened = Store::connect(
-        runtrell_postgres::pool_options()
-            .connect(&url)
-            .await
-            .unwrap(),
+        admission_pool(&pool, "service_replay_login").await,
         schema,
         capacity,
     )
@@ -944,6 +1010,25 @@ async fn durable_dual_transport_conformance() {
         .await
     );
 
+    let watch = WatchRequest {
+        run_id: next.run_id,
+        after_sequence: successful.latest_sequence - 1,
+    };
+    let data = runtrell::data::DataStore::memory(runtrell::data::StoragePolicy::default());
+    runtime
+        .erase_run(&next_handle, &data, 10_003)
+        .await
+        .unwrap();
+    let mut replay = client
+        .watch(grpc(watch, "primary"))
+        .await
+        .unwrap()
+        .into_inner();
+    let status = replay.message().await.unwrap().unwrap().status.unwrap();
+    assert_eq!(status.phase, Phase::Canceled as i32);
+    assert!(status.completion_id.is_empty());
+    drop(replay);
+
     let racing = client
         .submit(grpc(submission("racing", "first"), "primary"))
         .await
@@ -1033,6 +1118,10 @@ async fn durable_dual_transport_conformance() {
         .unwrap();
     drop(resumed);
     server.abort();
+    sqlx::raw_sql("DROP OWNED BY service_replay_login; DROP ROLE service_replay_login")
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 type FixtureRuntime = runtrell::Runtime<
@@ -1115,9 +1204,10 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
         .unwrap();
     let schema = "execution_service_worker";
     let capacity = Capacity::default();
-    let store = Store::initialize(pool, schema, capacity.clone())
+    Store::initialize(pool.clone(), schema, capacity.clone())
         .await
         .unwrap();
+    let store = create_admission_fixture(&pool, schema, capacity.clone()).await;
     let runtime = PgStore::connect(handler_pool.clone(), schema, capacity.clone())
         .await
         .unwrap();
@@ -1386,6 +1476,7 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
         completion_id
     );
     server.abort();
+    drop_admission_fixture(&pool, schema).await;
 }
 
 #[tokio::test]
@@ -1398,10 +1489,13 @@ async fn business_key_is_independent_of_service_receipts_and_embedded_admission(
         .unwrap();
     let schema = "execution_service_business_key";
     let capacity = Capacity::default();
-    let store = Store::initialize(pool.clone(), schema, capacity.clone())
+    Store::initialize(pool.clone(), schema, capacity.clone())
         .await
         .unwrap();
-    let runtime = PgStore::connect(pool, schema, capacity).await.unwrap();
+    let store = create_admission_fixture(&pool, schema, capacity.clone()).await;
+    let runtime = PgStore::connect(pool.clone(), schema, capacity)
+        .await
+        .unwrap();
     let account = runtime
         .create_account("tenant", Amount::default(), None)
         .await
@@ -1486,6 +1580,7 @@ async fn business_key_is_independent_of_service_receipts_and_embedded_admission(
         Some(embedded)
     );
     server.abort();
+    drop_admission_fixture(&pool, schema).await;
 }
 
 #[path = "conformance/acceptance_boundary.rs"]
@@ -1500,10 +1595,11 @@ async fn storage_byte_limit_is_visible_as_terminal_failure() {
         .await
         .unwrap();
     let schema = "execution_service_storage_byte_limit";
-    let store = Store::initialize(pool.clone(), schema, Capacity::default())
+    Store::initialize(pool.clone(), schema, Capacity::default())
         .await
         .unwrap();
-    let runtime = PgStore::connect(pool, schema, Capacity::default())
+    let store = create_admission_fixture(&pool, schema, Capacity::default()).await;
+    let runtime = PgStore::connect(pool.clone(), schema, Capacity::default())
         .await
         .unwrap();
     let account = runtime
@@ -1547,6 +1643,7 @@ async fn storage_byte_limit_is_visible_as_terminal_failure() {
             .retry_after
             .is_none()
     );
+    drop_admission_fixture(&pool, schema).await;
 }
 
 #[tokio::test]
@@ -1597,9 +1694,8 @@ async fn failed_service_ddl_rolls_back_runtime_initialization() {
     PgStore::initialize(pool.clone(), schema, Capacity::default())
         .await
         .unwrap();
-    Store::connect(pool, schema, Capacity::default())
-        .await
-        .unwrap();
+    create_admission_fixture(&pool, schema, Capacity::default()).await;
+    drop_admission_fixture(&pool, schema).await;
 }
 
 #[tokio::test]
@@ -1647,9 +1743,10 @@ async fn service_event_sequence_uses_postgresql_addition() {
         .unwrap();
     let schema = "runtime_event_sequence";
     let capacity = Capacity::default();
-    let store = Store::initialize(pool.clone(), schema, capacity.clone())
+    Store::initialize(pool.clone(), schema, capacity.clone())
         .await
         .unwrap();
+    let store = create_admission_fixture(&pool, schema, capacity.clone()).await;
     let runtime = PgStore::connect(pool.clone(), schema, capacity)
         .await
         .unwrap();
@@ -1692,6 +1789,8 @@ async fn service_event_sequence_uses_postgresql_addition() {
     .await
     .unwrap();
     assert_eq!(sequences, [1, 2]);
+    tx.rollback().await.unwrap();
+    drop_admission_fixture(&pool, schema).await;
 }
 
 #[tokio::test]
@@ -1742,38 +1841,70 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         .await
         .unwrap();
     sqlx::raw_sql(
-        "CREATE ROLE execution_api LOGIN NOINHERIT;
-         CREATE ROLE execution_worker LOGIN NOINHERIT;
-         GRANT USAGE ON SCHEMA admission_login_contract TO execution_api, execution_worker;
-         GRANT SELECT ON ALL TABLES IN SCHEMA admission_login_contract TO execution_api, execution_worker;
-         GRANT INSERT, UPDATE ON admission_login_contract.runs TO execution_api, execution_worker;
-         GRANT INSERT, UPDATE ON admission_login_contract.sessions, admission_login_contract.budget_accounts,
-            admission_login_contract.attempts TO execution_api;
-         GRANT INSERT ON admission_login_contract.queue_tenants, admission_login_contract.queue_entries,
-            admission_login_contract.capacity_slots, admission_login_contract.service_admissions TO execution_api;
-         GRANT INSERT (tenant, run_id, source, ready_at) ON admission_login_contract.service_runs TO execution_api;
-         GRANT INSERT, DELETE ON admission_login_contract.service_events TO execution_api, execution_worker;
-         GRANT DELETE ON admission_login_contract.executions, admission_login_contract.late_results,
-            admission_login_contract.slots, admission_login_contract.queue_entries TO execution_api;
-         GRANT UPDATE (result) ON admission_login_contract.late_results TO execution_api;
-         GRANT UPDATE (receipt) ON admission_login_contract.owner_receipts TO execution_api;
-         GRANT UPDATE (key) ON admission_login_contract.slots TO execution_api;
-         GRANT UPDATE (holder) ON admission_login_contract.capacity_slots TO execution_api;
-         GRANT USAGE ON SEQUENCE admission_login_contract.queue_entries_position_seq TO execution_api;",
+        "CREATE ROLE direct_reception LOGIN;
+         CREATE ROLE inherited_reception LOGIN;
+         CREATE ROLE reception_rights NOLOGIN;
+         CREATE ROLE extra_rights NOLOGIN;
+         CREATE ROLE trusted_dispatch LOGIN;
+         GRANT reception_rights TO inherited_reception;
+         GRANT extra_rights TO inherited_reception WITH INHERIT FALSE, SET TRUE;
+         GRANT USAGE ON SCHEMA admission_login_contract TO trusted_dispatch, extra_rights;
+         GRANT SELECT, UPDATE ON admission_login_contract.runs TO trusted_dispatch;",
     )
-    .execute(&pool).await.unwrap();
-    let api_pool = runtrell_postgres::pool_options()
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query("SET SESSION AUTHORIZATION execution_api")
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
+    .execute(&pool)
+    .await
+    .unwrap();
+    grant_admission(&pool, schema, "direct_reception").await;
+    grant_admission(&pool, schema, "reception_rights").await;
+    let direct = admission_pool(&pool, "direct_reception").await;
+    let api_pool = admission_pool(&pool, "inherited_reception").await;
+
+    for (privilege, object, grantee, login) in [
+        ("INSERT, UPDATE", "runs", "direct_reception", &direct),
+        ("INSERT (state)", "runs", "direct_reception", &direct),
+        ("UPDATE (state)", "runs", "reception_rights", &api_pool),
+        ("UPDATE (completion)", "runs", "reception_rights", &api_pool),
+        (
+            "INSERT (snapshot)",
+            "service_events",
+            "reception_rights",
+            &api_pool,
+        ),
+        ("DELETE", "service_events", "extra_rights", &api_pool),
+    ] {
+        let object = format!("{schema}.{object}");
+        sqlx::raw_sql(&format!("GRANT {privilege} ON {object} TO {grantee}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let result = Store::connect(login.clone(), schema, capacity.clone()).await;
+        assert!(matches!(result, Err(Failure { kind: Kind::Denied })));
+        sqlx::raw_sql(&format!("REVOKE {privilege} ON {object} FROM {grantee}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        Store::connect(pool.clone(), schema, capacity.clone()).await,
+        Err(Failure { kind: Kind::Denied })
+    ));
+
+    sqlx::query("GRANT UPDATE (id) ON admission_login_contract.runs TO direct_reception")
+        .execute(&pool)
         .await
         .unwrap();
+    let direct_store = Store::connect(direct.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let direct_app = Service::new(
+        direct_store,
+        FixturePolicy {
+            account: account.clone(),
+        },
+    )
+    .http();
+    let direct_run: RunRef =
+        json(http_submit(&direct_app, &submission("direct", "first")).await).await;
     let api_runtime = PgStore::connect(api_pool.clone(), schema, capacity.clone())
         .await
         .unwrap();
@@ -1787,6 +1918,24 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         },
     )
     .http();
+    assert_eq!(
+        json::<RunRef>(http_submit(&app, &submission("direct", "first")).await).await,
+        direct_run
+    );
+    let direct_status: RunStatus = json(
+        http_request(
+            &direct_app,
+            Method::POST,
+            &format!("/v1/runs/{}:cancel", direct_run.run_id),
+            "primary",
+            None,
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(direct_status.phase, Phase::Canceled as i32);
+
     let request = submission("restricted", "first");
     let run: RunRef = json(http_submit(&app, &request).await).await;
     assert_eq!(json::<RunRef>(http_submit(&app, &request).await).await, run);
@@ -1796,32 +1945,17 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
     };
 
     let runs = "admission_login_contract.runs";
-    for (state, completion) in [
-        (
-            serde_json::json!({"Terminal":"Succeeded"}),
-            Some("completion"),
-        ),
-        (serde_json::json!({"Terminal":{"Failed":"fixture"}}), None),
-        (serde_json::json!("Running"), None),
-        (serde_json::json!("Queued"), Some("completion")),
-    ] {
-        let mut transaction = api_pool.begin().await.unwrap();
-        for statement in [
-            format!("UPDATE {runs} SET state=$1, completion=$2 WHERE id=$3"),
-            format!("INSERT INTO {runs} (handle,spec,request_spec,service_root,schema,revision,sequence,generation,state,stop,cleanup,settlement,delivery,completion)
-                     SELECT jsonb_set(handle,'{{id}}',to_jsonb('direct'::text)),spec,request_spec,true,schema,revision,sequence,generation,$1,stop,cleanup,settlement,delivery,$2
-                     FROM {runs} WHERE id=$3"),
-        ] {
-            let mut attempt = sqlx::Acquire::begin(&mut transaction).await.unwrap();
-            let error = sqlx::query(&statement).bind(&state).bind(completion).bind(&run.run_id)
-                .execute(&mut *attempt).await.unwrap_err();
-            let error = error.as_database_error().unwrap();
-            assert_eq!(error.code().as_deref(), Some("42501"));
-            assert!(error.message().contains("admission Run write"));
-            attempt.rollback().await.unwrap();
-        }
-        transaction.rollback().await.unwrap();
-    }
+    let restricted: bool = sqlx::query_scalar(
+        "SELECT NOT has_any_column_privilege('admission_login_contract.runs', 'INSERT')
+            AND NOT has_column_privilege('admission_login_contract.runs', 'state', 'UPDATE')
+            AND NOT has_column_privilege('admission_login_contract.runs', 'completion', 'UPDATE')
+            AND NOT has_any_column_privilege('admission_login_contract.service_events', 'INSERT, UPDATE')
+            AND NOT has_table_privilege('admission_login_contract.service_events', 'DELETE, TRUNCATE')",
+    )
+    .fetch_one(&api_pool)
+    .await
+    .unwrap();
+    assert!(restricted);
 
     let mut child_spec = RunSpec::new("tenant", "child", account, "input");
     child_spec.parent = Some(handle.clone());
@@ -1876,7 +2010,7 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         id: second.run_id,
     };
     let mut transaction = pool.begin().await.unwrap();
-    sqlx::query("SET LOCAL ROLE execution_worker")
+    sqlx::query("SET LOCAL ROLE trusted_dispatch")
         .execute(&mut *transaction)
         .await
         .unwrap();
@@ -1904,9 +2038,12 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
     assert!(completion.is_none());
 
     drop(app);
+    drop(direct_app);
     api_pool.close().await;
+    direct.close().await;
     sqlx::raw_sql(
-        "DROP SCHEMA admission_login_contract CASCADE; DROP ROLE execution_api, execution_worker;",
+        "DROP SCHEMA admission_login_contract CASCADE;
+         DROP ROLE direct_reception, inherited_reception, reception_rights, extra_rights, trusted_dispatch;",
     )
     .execute(&pool)
     .await

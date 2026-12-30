@@ -435,7 +435,7 @@ impl PgStore {
         reason: &str,
         claim: Option<(&Claim, u64)>,
     ) -> Result<()> {
-        self.tx(Scope::Run(h, Mode::Tree), |s| {
+        self.tx(Scope::Cancel(h), |s| {
             if let Some((claim, now)) = claim {
                 fence(s, claim, now, false)?;
             }

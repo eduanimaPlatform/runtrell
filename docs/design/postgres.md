@@ -219,13 +219,19 @@ Runtime columns, defaults and checks cannot depend on user-defined types
 runtime schema are refused. Installed runtime functions use a fixed
 `pg_catalog, pg_temp` search path.
 
-Use separate PostgreSQL roles for admission and execution. The runtime guards
-writes to `runs` by the `execution_api` login, including when it has table
-`INSERT` and `UPDATE` grants. This login can insert initial queued Runs and
-update existing Runs through cancellation and erasure transitions. Keep it
-unprivileged and separate from the schema owner and the worker. A compromised
-admission login with these grants can still cancel or erase Runs. The trusted
-worker role can write execution outcomes.
+Use separate PostgreSQL roles for admission, execution, and schema ownership.
+The admission login can insert initial queued Runs and can cancel or erase
+existing Runs through narrowly scoped functions. The database derives lifecycle
+fields for those operations. The trusted worker role can write execution
+outcomes. A compromised admission login can still cancel or erase Runs. The
+service authenticates and authorizes its callers before invoking those operations.
+
+Open the execution service with `runtrell_service::Store::connect` using the
+admission login. Hosts using `PgStore` for admission call
+`verify_admission_privileges` at startup. The check rejects direct Run and
+journal writes, broad privileges on the installed schema, and privileges
+inherited or accessible through role changes. Use the same restricted login
+for every connection in the pool. Run owner initialization separately.
 
 | Condition | Result |
 |---|---|
@@ -254,9 +260,19 @@ An API that only admits, reads and cancels service Runs needs no direct
 Both `initialize` and `connect` reject `PUBLIC` execution privileges on any
 `SECURITY DEFINER` routine in the runtime schema.
 
-The SQL below illustrates the service queue grants. Substitute your initialized
-schema and existing logins. As with the other runtime tables, use dedicated
-logins without schema ownership or inherited broader privileges.
+The SQL below covers the Run lifecycle and service queue grants. Substitute your
+initialized schema and existing roles. A grant may go directly to the login or
+through an inherited role. With the service extension installed, also grant
+admission `SELECT, INSERT` on `service_admissions` and `SELECT` on
+`service_events`. The installed triggers write the journal for both roles.
+Effective privileges must exclude `INSERT`, `DELETE`, `TRUNCATE`, `TRIGGER`,
+and any other `UPDATE` grant on `runs` for admission. For `service_events`,
+both roles require only `SELECT`. Remove older grants from the admission login,
+`PUBLIC`, and roles the login can inherit or assume.
+
+PostgreSQL requires `UPDATE` on a column for row locking. The generated
+`runs.id` column grants that capability while PostgreSQL derives its value
+from the immutable handle.
 
 The worker login is trusted with every Run in the schema: it takes claims and
 updates `runs` directly. Worker names and generations keep concurrent workers
@@ -265,7 +281,11 @@ separate schemas for workers that must not affect each other's Runs.
 
 ```sql
 GRANT USAGE ON SCHEMA runtime TO runtime_api, runtime_worker;
-GRANT SELECT ON runtime.service_runs TO runtime_api, runtime_worker;
+GRANT SELECT ON runtime.runs, runtime.service_runs TO runtime_api, runtime_worker;
+GRANT UPDATE (id) ON runtime.runs TO runtime_api;
+GRANT EXECUTE ON FUNCTION runtime.admit_run(jsonb),
+    runtime.cancel_run(text, text, text, boolean, jsonb),
+    runtime.erase_run(text, text, jsonb) TO runtime_api, runtime_worker;
 GRANT INSERT (tenant, run_id, source, ready_at) ON runtime.service_runs
     TO runtime_api, runtime_worker;
 GRANT USAGE ON SEQUENCE runtime.service_runs_position_seq TO runtime_api, runtime_worker;
@@ -297,7 +317,7 @@ ORDER BY routine, login;
 
 Revoke old table-level and column-level `UPDATE` grants on `service_runs` from
 the API login and its inherited roles before using this split. Grant the
-separate Run, queue, event and budget privileges required by the host's
+other queue, accounting, and erasure privileges required by the host's
 operations. Workers write scheduling fields during claim and handoff. The
 wait function locks the Run and checks tenant, Run ID, worker, generation,
 lease and eligibility before recording or clearing wait fields.

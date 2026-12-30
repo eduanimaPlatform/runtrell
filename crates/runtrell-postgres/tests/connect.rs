@@ -506,8 +506,10 @@ fn api_cancels_service_run_without_wait_column_update_privileges() {
             "GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}"
         ))
         .await;
+        env.sql(&format!("GRANT UPDATE (id) ON {schema}.runs TO {role}"))
+            .await;
         env.sql(&format!(
-            "GRANT UPDATE (cancel, state, revision, stop, cleanup) ON {schema}.runs TO {role}"
+            "GRANT EXECUTE ON FUNCTION {schema}.cancel_run(text, text, text, boolean, jsonb) TO {role}"
         ))
         .await;
         env.sql(&format!(

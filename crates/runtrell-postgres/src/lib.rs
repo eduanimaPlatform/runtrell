@@ -287,6 +287,30 @@ impl PgStore {
         Ok(store)
     }
 
+    /// Reject an admission login with privileges that can bypass the Run or
+    /// service journal write boundary. Call this at admission host startup.
+    pub async fn verify_admission_privileges(&self) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN READ ONLY")
+            .await
+            .map_err(connect_error)?;
+        sqlx::query("SET LOCAL search_path = pg_catalog, pg_temp")
+            .execute(&mut *tx)
+            .await
+            .map_err(connect_error)?;
+        let can_bypass: bool = sqlx::query_scalar(include_str!("admission_privileges.sql"))
+            .bind(self.schema.trim_matches('"'))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(connect_error)?;
+        tx.rollback().await.map_err(connect_error)?;
+        if can_bypass {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
+    }
+
     /// Inject an actual SQL failure after all staged writes, before COMMIT.
     /// Reads do not consume this process-local test fault.
     pub fn fail_next_write(&self) {

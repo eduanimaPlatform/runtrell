@@ -17,8 +17,14 @@
   Document and media sources reject the old `string` tag.
 - Return the stored completion ID in successful execution-service status
   responses over gRPC and HTTP, even if the result body is unavailable.
-- Limit writes to `runs` by the `execution_api` PostgreSQL login to initial
-  admission, cancellation, and erasure.
+- Grant admission roles only the Run admission, cancellation, and erasure
+  functions and the generated ID privilege needed for row locks. The service
+  rejects logins with broader Run or journal privileges at startup.
+  `Store::initialize` only installs the schema. Open the service with
+  `Store::connect` using its admission login.
+- Record Watch events through database triggers and project terminal events
+  from the stored Run. Match a completion to settlement by tenant, Run ID,
+  and completion ID.
 
 ## 0.13.0-rc.25
 

@@ -15,7 +15,10 @@ CREATE TABLE {{schema}}.service_events (
     tenant text NOT NULL,
     run_id text NOT NULL,
     sequence bigint NOT NULL,
-    snapshot jsonb NOT NULL,
+    -- NULL marks a terminal event projected from the current Run.
+    snapshot jsonb CHECK (
+        snapshot IS NULL OR (snapshot->>'state' IN ('queued', 'running', 'finalizing', 'waiting')) IS TRUE
+    ),
     PRIMARY KEY (tenant, run_id, sequence),
     FOREIGN KEY (tenant, run_id) REFERENCES {{schema}}.service_admissions (tenant, run_id) ON DELETE CASCADE
 );
@@ -40,27 +43,46 @@ CREATE FUNCTION {{schema}}.service_snapshot(
                              'stop', stop, 'cleanup', cleanup, 'settlement', settlement)
 $$;
 CREATE FUNCTION {{schema}}.service_record_event()
-RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
-DECLARE next_sequence bigint;
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    current_run {{schema}}.runs%ROWTYPE;
+    next_sequence bigint;
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM {{schema}}.service_admissions
-        WHERE tenant = NEW.tenant AND run_id = NEW.id
-    ) THEN RETURN NEW;
+    IF TG_OP = 'INSERT' THEN
+        SELECT * INTO STRICT current_run FROM {{schema}}.runs
+        WHERE (tenant, id) = (NEW.tenant, NEW.run_id) FOR NO KEY UPDATE;
+    ELSE
+        current_run := NEW;
+        IF NOT EXISTS (
+            SELECT 1 FROM {{schema}}.service_admissions
+            WHERE (tenant, run_id) = (current_run.tenant, current_run.id)
+        ) THEN RETURN NEW;
+        END IF;
     END IF;
-    -- The parent UPDATE holds the Run row lock, so sequence allocation and
-    -- pruning are serialized with all lifecycle transitions.
+
+    -- The Run row lock serializes recording and pruning with transitions.
     SELECT COALESCE(MAX(sequence), 0) + 1 INTO next_sequence
-      FROM {{schema}}.service_events WHERE tenant = NEW.tenant AND run_id = NEW.id;
+      FROM {{schema}}.service_events
+      WHERE (tenant, run_id) = (current_run.tenant, current_run.id);
     INSERT INTO {{schema}}.service_events VALUES (
-        NEW.tenant, NEW.id, next_sequence,
-        {{schema}}.service_snapshot(NEW.state, NEW.cancel, NEW.stop, NEW.cleanup, NEW.settlement)
+        current_run.tenant, current_run.id, next_sequence,
+        CASE WHEN NOT (current_run.state ? 'Terminal') THEN
+            {{schema}}.service_snapshot(
+                current_run.state, current_run.cancel, current_run.stop, current_run.cleanup, current_run.settlement
+            )
+        END
     );
     DELETE FROM {{schema}}.service_events
-      WHERE tenant = NEW.tenant AND run_id = NEW.id AND sequence <= next_sequence - 256;
+      WHERE (tenant, run_id) = (current_run.tenant, current_run.id)
+        AND sequence <= next_sequence - 256;
     RETURN NEW;
 END
 $$;
+REVOKE ALL ON FUNCTION {{schema}}.service_record_event() FROM PUBLIC;
+
+CREATE TRIGGER service_record_admission AFTER INSERT ON {{schema}}.service_admissions
+FOR EACH ROW EXECUTE FUNCTION {{schema}}.service_record_event();
+
 CREATE TRIGGER service_record_event AFTER UPDATE ON {{schema}}.runs
 FOR EACH ROW WHEN (
     (OLD.state, OLD.cancel, OLD.stop, OLD.cleanup, OLD.settlement)

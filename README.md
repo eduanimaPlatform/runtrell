@@ -101,7 +101,9 @@ admit and cancel service Runs without `UPDATE` on `service_runs`. See the
 ## Execution service
 
 Provision an empty PostgreSQL schema with
-`runtrell_service::Store::initialize`. Mount both transports from a single
+`runtrell_service::Store::initialize`. Then open
+`runtrell_service::Store::connect` using the restricted admission login.
+Mount both transports from a single
 `runtrell_service::Service` with a host policy that authenticates callers,
 derives runtime specifications from verified submission bodies and authorizes artifact references.
 

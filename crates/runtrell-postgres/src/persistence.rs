@@ -30,6 +30,7 @@ pub(crate) enum Mode {
 #[derive(Clone, Copy)]
 pub(crate) enum Scope<'a> {
     Run(&'a RunHandle, Mode),
+    Cancel(&'a RunHandle),
     Start(&'a RunSpec),
     ServiceStart(&'a RunSpec),
     Child(&'a RunHandle, &'a str, &'a RunSpec),
@@ -271,7 +272,7 @@ impl PgStore {
             charge.check_included(included)?;
         }
         Box::pin(self.prepare_unsuccessful_purge(conn, &mut before, &mut state)).await?;
-        Box::pin(self.save(conn, &before, &state)).await?;
+        Box::pin(self.save(conn, &before, &state, matches!(scope, Scope::Cancel(_)))).await?;
         if let Scope::Send(claim, id, _, now) = scope
             && !before.slots.contains_key(id)
             && state.slots.contains_key(id)
@@ -595,11 +596,13 @@ impl PgStore {
                 },
                 Some(format!("{}:{}:{}", key(h), request.key, request.attempt)),
             ),
+            Scope::Cancel(h) => (Scope::Run(h, Mode::Tree), Selection::All, None),
             Scope::Logical(h, k) => (Scope::Run(h, Mode::Ops), Selection::Logical(k), None),
             scope => (scope, Selection::All, None),
         };
         match scope {
-            Scope::Attempt(..)
+            Scope::Cancel(..)
+            | Scope::Attempt(..)
             | Scope::Send(..)
             | Scope::Settle(..)
             | Scope::Begin(..)
@@ -1144,7 +1147,13 @@ impl PgStore {
         Ok(())
     }
 
-    async fn save(&self, conn: &mut PgConnection, before: &Ledger, s: &Ledger) -> Result<()> {
+    async fn save(
+        &self,
+        conn: &mut PgConnection,
+        before: &Ledger,
+        s: &Ledger,
+        cancel: bool,
+    ) -> Result<()> {
         if !s.owner_receipts.is_empty() {
             Box::pin(self.save_owner(conn, before, s)).await?;
         }
@@ -1159,20 +1168,41 @@ impl PgStore {
                 };
                 let new = value(s, r)?;
                 if let Some(old) = before.runs.get(k) {
-                    let prior = value(before, old)?;
-                    let columns = COLUMNS
-                        .split(',')
-                        .filter(|column| prior.get(*column) != new.get(*column));
-                    self.update_columns(
-                        conn,
-                        "runs",
-                        columns,
-                        "t.tenant=x.handle->>'tenant' AND t.id=x.handle->>'id'",
-                        &new,
-                    )
-                    .await?;
+                    if cancel {
+                        let purge =
+                            (r.transcript_purged() && !old.transcript_purged()).then_some(&new);
+                        sqlx::query(&format!(
+                            "SELECT {}.cancel_run($1,$2,$3,$4,$5)",
+                            self.schema
+                        ))
+                        .bind(&r.handle.tenant)
+                        .bind(&r.handle.id)
+                        .bind(&r.cancel)
+                        .bind(r.stop == Progress::Pending)
+                        .bind(purge)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| storage("PgStore::cancel_run", e))?;
+                    } else {
+                        let prior = value(before, old)?;
+                        let columns = COLUMNS
+                            .split(',')
+                            .filter(|column| prior.get(*column) != new.get(*column));
+                        self.update_columns(
+                            conn,
+                            "runs",
+                            columns,
+                            "t.tenant=x.handle->>'tenant' AND t.id=x.handle->>'id'",
+                            &new,
+                        )
+                        .await?;
+                    }
                 } else {
-                    self.put(conn, "runs", COLUMNS, "tenant,id", new).await?;
+                    sqlx::query(&format!("SELECT {}.admit_run($1)", self.schema))
+                        .bind(new)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| storage("PgStore::admit_run", e))?;
                 }
                 if r.transcript_purged()
                     && !before.runs.get(k).is_some_and(RunRecord::transcript_purged)
