@@ -1653,37 +1653,17 @@ async fn attempt_transitions_update_only_changed_body_columns() {
 }
 
 #[tokio::test]
-async fn initialization_moves_existing_purge_markers_out_of_checkpoints() {
+async fn reinitialization_preserves_purged_transcript_and_request_index() {
     let (pool, schema, store) = open().await;
     let account = store
         .create_account("t", Amount::new(100, 100), None)
         .await
         .unwrap();
-    let mut spec = RunSpec::new("t", "migration", account, "old body");
+    let mut spec = RunSpec::new("t", "purged", account, "input");
     spec.transcript = TranscriptPolicy::PurgeOnTerminal;
     let run = store.start(spec.clone()).await.unwrap();
     let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
     store.cancel_claim(&claim, "stop", 1).await.unwrap();
-
-    // Put the marker back in the shape written before the additive migration.
-    sqlx::query(&format!(
-        "UPDATE {schema}.runs SET checkpoint=jsonb_build_object(
-          'schema',1,'revision',revision,'cursor',0,'messages','[]'::jsonb,
-          'payload',jsonb_build_object('transcript_purge',transcript_purge)),
-          transcript_purge=NULL WHERE tenant=$1 AND id=$2"
-    ))
-    .bind(&run.tenant)
-    .bind(&run.id)
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    sqlx::query(&format!(
-        "ALTER TABLE {schema}.runs DROP COLUMN transcript_purge"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
 
     for _ in 0..2 {
         let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
@@ -1766,4 +1746,47 @@ async fn initialization_does_not_exclude_attempt_readers() {
         .await
         .unwrap();
     reader.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn initialization_does_not_exclude_attempt_writers() {
+    let (pool, schema, store) = open().await;
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "initialize", account, "input"))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+    let attempt = store
+        .begin(
+            &claim,
+            DispatchRequest::new(
+                "attempt",
+                OperationKind::Tool,
+                "test",
+                json!({}),
+                Amount::new(5, 5),
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+    // Hold the attempt writer's table and row locks across initialization.
+    let mut writer = pool.begin().await.unwrap();
+    let updated = sqlx::query(&format!(
+        "UPDATE {schema}.attempts SET send_worker = send_worker WHERE id = $1"
+    ))
+    .bind(&attempt.id)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+
+    PgStore::initialize(pool.clone(), &schema, Capacity::default())
+        .await
+        .unwrap();
+    writer.rollback().await.unwrap();
 }

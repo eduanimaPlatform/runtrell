@@ -46,11 +46,9 @@ is full. In particular, `runs.transcript_purge`, `attempts.control_result` and
 `attempts.usage_receipt` carry purge and accounting metadata. Keep charging
 retained bodies until they are removed. A rejected admission has no Run to end.
 
-Rerun `Store::initialize` on schema 13 before starting workers with this release.
-It installs the control columns and moves existing transcript purge markers from
-checkpoints into their Run rows. Migration `0011_late_result_rejection.sql`
-marks existing observations as awaiting review. `PgStore::connect` checks the
-required columns and rejects a schema missing any of them.
+Provision an empty schema to install the storage control columns and
+the late-result rejection status. `PgStore::connect` checks the required
+columns and rejects a schema missing any of them.
 
 ## Service capacity waits
 
@@ -67,8 +65,8 @@ replay. Lookup-only requests wake on the other applicable limits or permit
 availability. An attempt timeout starts when the reservation is made and
 applies to send-slot acquisition for that attempt.
 
-Rerun initialization to add this field before connecting workers. Permit
-allocation remains atomic and fences still check the claim generation.
+Fresh initialization installs the capacity fields. Permit allocation remains
+atomic and fences still check the claim generation.
 Admission and permit releases send PostgreSQL
 notifications on commit. Workers use a dedicated listener connection and
 recheck the durable queue on a timer. The notification connection needs
@@ -86,11 +84,9 @@ of the original attempt.
 
 ## Owner commands
 
-`initialize` applies `0001.sql`, then the additive `0002_owner_receipts.sql` and
-`0003_erasure.sql` in its
-schema-initialization transaction. An owner
-must initialize this extension before deploying the new adapter; read-only
-`connect` requires `owner_receipts` and the Run `erasure` column and never installs them.
+Fresh initialization applies `0001.sql`, `0002_owner_receipts.sql` and
+`0003_erasure.sql` in the same transaction. Read-only `connect` requires
+`owner_receipts` and the Run `erasure` column.
 
 ## Run erasure
 
@@ -178,7 +174,8 @@ For example, a `tracing_subscriber::filter::Targets` filter can set `sqlx` to `L
 Provision database schema version 13 in an empty schema. The Run and checkpoint wire schema remains version 1.
 
 Call `PgStore::initialize` with a schema owner role to apply migrations, store
-the capacity configuration and seed shared permits in one transaction. To
+the capacity configuration and seed shared permits in one transaction. Once
+the schema version is recorded, initialization skips migration DDL. To
 change capacity on an existing schema of the same version, stop processes
 using the old configuration and call `initialize` with the new settings. Then
 attach all processes with the new settings. Held permits count against the new
@@ -225,7 +222,7 @@ Subsequent operations require privileges on their tables. For example, `get` nee
 
 ### Service wait privileges
 
-Apply migration 0012 as the schema owner before attaching the service. An
+Fresh schema initialization installs migration 0012. An
 `AFTER UPDATE` trigger clears capacity wait fields on the Run's first terminal
 transition, in the same transaction and for the same tenant and Run. This
 covers cancellation and deadline expiry, including an unleased Run.
@@ -279,7 +276,7 @@ lease and eligibility before recording or clearing wait fields.
 | queue_entries | Stable key, insertion sequence, tenant, priority, and deadline. Indexes for tenant/priority/order and deadline |
 | queue_tenants / queue_policy | Tenant candidates, last tenant, and consecutive priority selections. Used for dispatch ordering |
 | late_results | Observations keyed by attempt, stale generation, worker, and digest, with time, result, and rejection status |
-| attempts.recovery | `settle_recovered` audit evidence, including prior usage, pricing, new usage, amount, and time. JSONB or NULL. `initialize` adds the column if absent and only locks for the addition |
+| attempts.recovery | `settle_recovered` audit evidence, including prior usage, pricing, new usage, amount, and time. JSONB or NULL |
 | attempts.superseded_by_outcome_retry | Separates settlement of an unknown attempt from selection of the logical result. |
 
 Unreleased attempts carry their reservation generation and fixed preparation

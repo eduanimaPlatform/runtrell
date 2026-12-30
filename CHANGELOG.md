@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- PostgreSQL initialization skips migration DDL once the schema version is
+  recorded. Provision an empty schema to install the current layout.
+
 ## 0.13.0-rc.25
 
 - Exhaust token-limited accounts when valid token usage overflows during
