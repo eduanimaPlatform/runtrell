@@ -1480,3 +1480,83 @@ async fn storage_byte_limit_is_visible_as_terminal_failure() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn failed_service_ddl_rolls_back_runtime_initialization() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
+        .expect("use the disposable PostgreSQL test runner");
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.reject_admission_ddl() RETURNS event_trigger
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             IF EXISTS (SELECT FROM pg_event_trigger_ddl_commands()
+                        WHERE classid = 'pg_class'::regclass
+                          AND objid = to_regclass('atomic_initialization.service_admissions')) THEN
+                 RAISE EXCEPTION 'injected admission DDL failure';
+             END IF;
+         END $$;
+         CREATE EVENT TRIGGER reject_admission_ddl ON ddl_command_end
+         WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION public.reject_admission_ddl()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let schema = "atomic_initialization";
+    let result = Store::initialize(pool.clone(), schema, Capacity::default()).await;
+    sqlx::raw_sql(
+        "DROP EVENT TRIGGER reject_admission_ddl; DROP FUNCTION public.reject_admission_ddl()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    let exists: bool = sqlx::query_scalar("SELECT to_regnamespace($1) IS NOT NULL")
+        .bind(schema)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !exists,
+        "runtime schema survived failed service initialization"
+    );
+    Store::initialize(pool.clone(), schema, Capacity::default())
+        .await
+        .unwrap();
+    PgStore::initialize(pool.clone(), schema, Capacity::default())
+        .await
+        .unwrap();
+    Store::connect(pool, schema, Capacity::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn service_connect_requires_an_installed_service_definition() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
+        .expect("use the disposable PostgreSQL test runner");
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = "runtime_only";
+    PgStore::initialize(pool.clone(), schema, Capacity::default())
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE runtime_only.service_admissions (unrelated int);
+         CREATE TABLE runtime_only.service_events (unrelated int)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(
+        Store::connect(pool, schema, Capacity::default())
+            .await
+            .is_err()
+    );
+}

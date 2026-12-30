@@ -364,7 +364,7 @@ async fn connect_requires_owner_receipts_and_preserves_sql_immutability() {
         PgStore::connect(e.pool.clone(), &e.schema, Capacity::default())
             .await
             .err(),
-        Some(Error::NotFound)
+        Some(Error::Unsupported("postgres schema".into()))
     );
     sqlx::query(&format!(
         "ALTER TABLE {}.hidden_receipts RENAME TO owner_receipts",

@@ -209,7 +209,7 @@ fn connect_requires_settlement_columns() {
                 PgStore::connect(pool.clone(), &schema, Capacity::default())
                     .await
                     .err(),
-                Some(Error::NotFound)
+                Some(Error::Unsupported("postgres schema".into()))
             );
             sqlx::query(&format!(
                 "ALTER TABLE \"{schema}\".{table} RENAME COLUMN missing_column TO {column}"

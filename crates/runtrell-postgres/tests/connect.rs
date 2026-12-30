@@ -325,7 +325,7 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         );
         assert_eq!(env.snapshot().await, versioned);
         env.sql(&format!(
-            "ALTER TABLE \"{schema}\".runs DROP COLUMN service_root CASCADE"
+            "ALTER TABLE \"{schema}\".runs RENAME COLUMN service_root TO missing_service_root"
         ))
         .await;
         let old_schema = env.snapshot().await;
@@ -337,17 +337,22 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         );
         assert_eq!(env.snapshot().await, old_schema);
         env.sql(&format!(
-            "ALTER TABLE \"{schema}\".runs ADD COLUMN service_root boolean NOT NULL DEFAULT false"
+            "UPDATE \"{schema}\".schema_config SET version = 13"
+        ))
+        .await;
+
+        env.sql(&format!(
+            "ALTER TABLE \"{schema}\".runs RENAME COLUMN missing_service_root TO service_root"
         ))
         .await;
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 13"
+            "ALTER TABLE \"{schema}\".schema_config ADD CONSTRAINT schema_config_version_check CHECK (version = 13)"
         ))
         .await;
 
         // 5. A required column is absent.
         env.sql(&format!(
-            "ALTER TABLE \"{schema}\".service_runs DROP COLUMN capacity_scopes"
+            "ALTER TABLE \"{schema}\".service_runs RENAME COLUMN capacity_scopes TO missing_capacity_scopes"
         ))
         .await;
         let partial = env.snapshot().await;
@@ -355,11 +360,11 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
             PgStore::connect(pool.clone(), &schema, capacity(7))
                 .await
                 .err(),
-            Some(Error::NotFound)
+            Some(Error::Unsupported("postgres schema".into()))
         );
         assert_eq!(env.snapshot().await, partial);
         env.sql(&format!(
-            "ALTER TABLE \"{schema}\".service_runs ADD COLUMN capacity_scopes jsonb"
+            "ALTER TABLE \"{schema}\".service_runs RENAME COLUMN missing_capacity_scopes TO capacity_scopes"
         ))
         .await;
 
@@ -371,11 +376,21 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
             PgStore::connect(pool.clone(), &schema, capacity(7))
                 .await
                 .err(),
-            Some(Error::NotFound)
+            Some(Error::Unsupported("postgres schema".into()))
         );
         assert_eq!(env.snapshot().await, partial);
 
-        // 7. The config row is absent.
+        // 7. The config row is absent in an otherwise valid installation.
+        env.sql(&format!("DROP SCHEMA \"{schema}\" CASCADE")).await;
+        PgStore::initialize(env.admin.clone(), &schema, capacity(7))
+            .await
+            .unwrap();
+        env.sql(&format!("GRANT USAGE ON SCHEMA \"{schema}\" TO {role}"))
+            .await;
+        env.sql(&format!(
+            "GRANT SELECT ON \"{schema}\".schema_config TO {role}"
+        ))
+        .await;
         env.sql(&format!("DELETE FROM \"{schema}\".schema_config"))
             .await;
         let empty = env.snapshot().await;
@@ -439,6 +454,10 @@ fn incompatible_runtime_startup_preserves_the_queued_run() {
             "UPDATE \"{schema}\".schema_config SET version = 13"
         ))
         .await;
+        env.sql(&format!(
+            "ALTER TABLE \"{schema}\".schema_config ADD CONSTRAINT schema_config_version_check CHECK (version = 13)"
+        ))
+        .await;
         let restored = PgStore::connect(env.admin.clone(), schema, capacity(7))
             .await
             .unwrap();
@@ -475,7 +494,7 @@ fn connect_requires_storage_control_columns() {
             assert!(
                 matches!(
                     PgStore::connect(env.admin.clone(), &env.schema, capacity(7)).await,
-                    Err(Error::NotFound)
+                    Err(Error::Unsupported(_))
                 ),
                 "connect accepted a schema without {table}.{column}"
             );
@@ -651,6 +670,95 @@ fn wait_changes_require_the_current_service_claim() {
         park(next, 16, Some(25)).await;
         assert_eq!(deadline().await, None);
         pool.close().await;
+        env
+    });
+}
+
+#[test]
+fn schema_definition_drift_is_refused() {
+    for change in [
+        "DROP TRIGGER clear_terminal_service_wait ON {schema}.runs",
+        "DROP TABLE {schema}.executions",
+        "ALTER TABLE {schema}.runs ALTER COLUMN service_root SET DEFAULT false",
+        "CREATE OR REPLACE FUNCTION {schema}.clear_terminal_service_wait()
+         RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+         AS $$ BEGIN RETURN NEW; END $$",
+    ] {
+        run(|env| async move {
+            let schema = &env.schema;
+            PgStore::initialize(env.admin.clone(), schema, capacity(7))
+                .await
+                .unwrap();
+            env.sql(&change.replace("{schema}", schema)).await;
+            let before = env.snapshot().await;
+            assert_eq!(
+                PgStore::initialize(env.admin.clone(), schema, capacity(9))
+                    .await
+                    .err(),
+                Some(Error::Unsupported("postgres schema".into())),
+                "initialize accepted: {change}"
+            );
+            assert_eq!(
+                PgStore::connect(env.admin.clone(), schema, capacity(7))
+                    .await
+                    .err(),
+                Some(Error::Unsupported("postgres schema".into())),
+                "connect accepted: {change}"
+            );
+            assert_eq!(env.snapshot().await, before);
+            env
+        });
+    }
+}
+
+#[test]
+fn initialize_requires_the_schema_owner_even_for_a_superuser() {
+    run(|mut env| async move {
+        let (role, pool) = env.login_role().await;
+        let schema = &env.schema;
+        env.sql(&format!("CREATE SCHEMA {schema} AUTHORIZATION {role}"))
+            .await;
+        assert_eq!(
+            PgStore::initialize(env.admin.clone(), schema, capacity(7))
+                .await
+                .err(),
+            Some(Error::PermissionDenied)
+        );
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_class WHERE relnamespace = to_regnamespace($1)",
+        )
+        .bind(schema)
+        .fetch_one(&env.admin)
+        .await
+        .unwrap();
+        assert_eq!(tables, 0);
+
+        PgStore::initialize(pool.clone(), schema, capacity(7))
+            .await
+            .unwrap();
+        assert_eq!(
+            PgStore::initialize(env.admin.clone(), schema, capacity(7))
+                .await
+                .err(),
+            Some(Error::PermissionDenied)
+        );
+        pool.close().await;
+        env
+    });
+}
+
+#[test]
+fn concurrent_initializers_share_one_schema() {
+    run(|env| async move {
+        let (first, second) = tokio::join!(
+            PgStore::initialize(env.admin.clone(), &env.schema, capacity(7)),
+            PgStore::initialize(env.admin.clone(), &env.schema, capacity(7)),
+        );
+        first.unwrap();
+        second.unwrap();
+        PgStore::connect(env.admin.clone(), &env.schema, capacity(7))
+            .await
+            .unwrap();
         env
     });
 }

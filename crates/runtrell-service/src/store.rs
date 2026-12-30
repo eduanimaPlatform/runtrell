@@ -18,6 +18,11 @@ pub struct Store {
     schema: String,
 }
 
+const MIGRATIONS: &[&str] = &[
+    include_str!("storage.sql"),
+    include_str!("storage_byte_limit.sql"),
+];
+
 impl Store {
     /// Install the admission schema alongside the runtime schema before serving traffic.
     pub async fn initialize(
@@ -25,17 +30,9 @@ impl Store {
         schema: &str,
         capacity: Capacity,
     ) -> Result<Self, Failure> {
-        let runtime = PgStore::initialize(pool.clone(), schema, capacity).await?;
-        // PgStore has already validated the identifier.
+        let runtime =
+            PgStore::initialize_with_migrations(pool.clone(), schema, capacity, MIGRATIONS).await?;
         let schema = format!("\"{schema}\"");
-        let mut transaction = pool.begin().await?;
-        sqlx::raw_sql(&include_str!("storage.sql").replace("{{schema}}", &schema))
-            .execute(&mut *transaction)
-            .await?;
-        sqlx::raw_sql(&include_str!("storage_byte_limit.sql").replace("{{schema}}", &schema))
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await?;
         Ok(Self {
             pool,
             runtime,
@@ -45,7 +42,8 @@ impl Store {
 
     /// Open an already initialized admission and runtime schema.
     pub async fn connect(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self, Failure> {
-        let runtime = PgStore::connect(pool.clone(), schema, capacity).await?;
+        let runtime =
+            PgStore::connect_with_migrations(pool.clone(), schema, capacity, MIGRATIONS).await?;
         let schema = format!("\"{schema}\"");
         sqlx::query(&format!(
             "SELECT 1 FROM {schema}.service_admissions LIMIT 0"

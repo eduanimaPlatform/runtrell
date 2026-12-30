@@ -174,10 +174,14 @@ For example, a `tracing_subscriber::filter::Targets` filter can set `sqlx` to `L
 Provision database schema version 13 in an empty schema. The Run and checkpoint wire schema remains version 1.
 
 Call `PgStore::initialize` with a schema owner role to apply migrations, store
-the capacity configuration and seed shared permits in one transaction. Once
-the schema version is recorded, initialization skips migration DDL. To
-change capacity on an existing schema of the same version, stop processes
-using the old configuration and call `initialize` with the new settings. Then
+the capacity configuration and seed shared permits in one transaction. The
+transaction also records the fingerprint of the installed catalog definition
+in the `schema_config` table comment. Service initialization includes
+admission and event DDL in that transaction. On an existing installation,
+initialization verifies the definition and schema ownership before updating
+capacity, without replaying migrations. To change capacity on an existing
+installation, stop processes using the old configuration and call
+`initialize` with the new settings. Then
 attach all processes with the new settings. Held permits count against the new
 limit until released by their normal lifecycle. Parked capacity waits are
 eligible to retry with the new settings.
@@ -201,15 +205,19 @@ and owner-authorized settlement retain their existing lifecycle.
 ## Connecting to an existing schema and required privileges
 
 `connect(pool, schema, capacity)` verifies schema version 13 and matching
-capacity in `schema_config`. It checks for the required tables, columns, and
-service wait routines through the PostgreSQL catalog. Missing required objects
-return `NotFound`. Initialize version 13 in a fresh schema.
+capacity in `schema_config`. It compares the catalog definition with the
+fingerprint recorded during initialization. The comparison covers relation,
+column, constraint, index, view, routine and trigger definitions. Hosts can
+grant access and add independent host tables after installation without
+changing the fingerprint. Changes to runtime objects, such as triggers on
+runtime tables, are checked. An installation without the recorded definition
+requires a fresh schema.
 
 | Condition | Result |
 |---|---|
-| A required schema object or `schema_config` row is missing | `NotFound` |
+| The schema, `schema_config` table or config row is missing | `NotFound` |
 | Missing schema `USAGE` or `schema_config` `SELECT` | `PermissionDenied` |
-| Version differs from 13 | `Unsupported("postgres schema")` |
+| Version differs from 13, or the recorded definition is absent or differs | `Unsupported("postgres schema")` |
 | Supplied capacity differs from stored capacity | `Conflict` |
 | Invalid schema identifier or permit-backed capacity above `bigint` | `Invalid` before SQL execution |
 

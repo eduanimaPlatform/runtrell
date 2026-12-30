@@ -83,19 +83,21 @@ provides the refined counters and evidence basis. See the
 
 `PgStore::initialize(pool, schema, capacity)` is the explicit initializer: it
 creates the schema and tables, writes `schema_config` and seeds shared capacity
-permits. Use a role that may create and alter the schema. To change capacity on
-an existing schema, stop the processes using the previous settings, rerun
-`initialize` and attach with the new settings. Existing permits count against
-the new limits until released.
+permits. Use the schema owner role and an empty schema, or let the role create
+the schema. To change capacity on an existing installation, stop processes
+using the previous settings, rerun `initialize` and attach with the new
+settings. Initialization verifies the installed definition before changing
+capacity. Existing permits count against the new limits until released.
 
 `PgStore::connect(pool, schema, capacity)` attaches to an already initialized
 runtime and changes nothing: one read-only transaction, no DDL, no write to
 `schema_config` or capacity. It needs only `USAGE` on the schema and `SELECT` on
-`schema_config`, and fails with `NotFound` (missing schema/table/config),
-`PermissionDenied`, `Unsupported` (other schema version) or `Conflict` (different
-capacity). Rerun initialization to apply migration 0012 before attaching an
-existing schema with `PgStore::connect`. The API login can admit and cancel
-service Runs without `UPDATE` on `service_runs`. See the
+`schema_config`, and fails with `NotFound` (missing schema or config),
+`PermissionDenied`, `Unsupported` (different version or schema definition), or
+`Conflict` (different capacity). To replace an earlier installation, choose an
+unused schema name and initialize it as the owner before pointing clients at
+it. Fresh initialization installs all bundled migrations. The API login can
+admit and cancel service Runs without `UPDATE` on `service_runs`. See the
 [PostgreSQL grant example](docs/design/postgres.md#service-wait-privileges).
 
 ## Execution service
