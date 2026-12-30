@@ -110,7 +110,16 @@ impl From<Kind> for Failure {
 
 impl From<sqlx::Error> for Failure {
     fn from(error: sqlx::Error) -> Self {
-        runtrell_postgres::storage_error("runtrell_service::sqlx", error).into()
+        match error
+            .as_database_error()
+            .and_then(|db| db.code())
+            .as_deref()
+        {
+            Some("22023") => Kind::Invalid.into(),
+            Some("23505") => Kind::Conflict.into(),
+            Some("42501") => Kind::Denied.into(),
+            _ => runtrell_postgres::storage_error("runtrell_service::sqlx", error).into(),
+        }
     }
 }
 
@@ -320,10 +329,10 @@ impl<P: Policy> Service<P> {
     }
 
     async fn cancel(&self, headers: &HeaderMap, reference: RunRef) -> Result<RunStatus, Failure> {
-        let (_, handle, _) = self
+        let (caller, handle, _) = self
             .owned(headers, Action::Cancel, &reference.run_id)
             .await?;
-        self.store.cancel(&handle).await?;
+        self.store.cancel(&caller, &handle).await?;
         self.store.status(&handle).await
     }
 

@@ -88,3 +88,162 @@ FOR EACH ROW WHEN (
     (OLD.state, OLD.cancel, OLD.stop, OLD.cleanup, OLD.settlement)
     IS DISTINCT FROM (NEW.state, NEW.cancel, NEW.stop, NEW.cleanup, NEW.settlement)
 ) EXECUTE FUNCTION {{schema}}.service_record_event();
+
+-- Receipt lookup, capacity accounting, Run creation and dispatch registration
+-- are one transaction. Only this function can create a service receipt.
+CREATE FUNCTION {{schema}}.admit_run(
+    request_spec jsonb, effective_spec jsonb, fingerprint text, phase_digest text,
+    source text, idempotency_key text, specification_digest text, input_revision text, ready_at numeric
+) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    target_tenant text := request_spec->>'tenant';
+    target_principal text := request_spec->>'principal';
+    previous {{schema}}.service_admissions%ROWTYPE;
+    run_id text;
+BEGIN
+    IF NULLIF(target_tenant, '') IS NULL OR target_principal IS NULL
+       OR NULLIF(source, '') IS NULL OR NULLIF(idempotency_key, '') IS NULL
+       OR NULLIF(specification_digest, '') IS NULL OR NULLIF(input_revision, '') IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'invalid service admission';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended(
+        jsonb_build_array('{{schema}}', target_tenant, target_principal, source, idempotency_key)::text, 0));
+    SELECT a.* INTO previous FROM {{schema}}.service_admissions a
+    WHERE (a.tenant, a.principal, a.request_source, a.idempotency_key) =
+          (target_tenant, target_principal, source, admit_run.idempotency_key);
+    IF FOUND THEN
+        IF previous.specification_digest <> admit_run.specification_digest THEN
+            RAISE EXCEPTION USING ERRCODE = '23505', MESSAGE = 'conflicting service admission';
+        END IF;
+        RETURN previous.run_id;
+    END IF;
+    run_id := {{schema}}.create_service_run(request_spec, effective_spec, fingerprint, phase_digest, source, ready_at);
+    INSERT INTO {{schema}}.service_admissions
+        (tenant, principal, request_source, idempotency_key, specification_digest, input_revision, run_id)
+    VALUES (target_tenant, target_principal, source, idempotency_key, specification_digest, input_revision, run_id);
+    RETURN run_id;
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.admit_run(jsonb, jsonb, text, text, text, text, text, text, numeric) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.owns_service_run(
+    target_tenant text, target_id text, owner_principal text, owner_source text
+) RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT EXISTS (SELECT FROM {{schema}}.service_admissions
+                   WHERE (tenant, run_id, principal, request_source) =
+                         (target_tenant, target_id, owner_principal, owner_source))
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.owns_service_run(text, text, text, text) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.request_service_erasure(
+    target_tenant text, target_id text, owner_principal text, owner_source text
+) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF NOT {{schema}}.owns_service_run(target_tenant, target_id, owner_principal, owner_source) THEN
+        RAISE EXCEPTION USING ERRCODE = 'RT002', MESSAGE = 'Run not found';
+    END IF;
+    PERFORM {{schema}}.request_run_erasure(target_tenant, target_id);
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.request_service_erasure(text, text, text, text) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.clear_run_spec_transcript(spec jsonb) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT CASE WHEN spec ? 'phases' THEN jsonb_set(clean, '{phases}', (
+        SELECT jsonb_agg(jsonb_set(phase, '{completion,output_schema}', 'null') ORDER BY ordinal)
+        FROM jsonb_array_elements(spec->'phases') WITH ORDINALITY AS items(phase, ordinal)
+    )) ELSE clean END
+    FROM (SELECT jsonb_set(jsonb_set(spec || '{"input":"","images":[]}', '{continuation,instruction}', '""'),
+                          '{completion,output_schema}', 'null') AS clean) scrubbed
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.clear_run_spec_transcript(jsonb) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.cancel_run(
+    target_tenant text, target_id text, owner_principal text, owner_source text
+) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    targets jsonb;
+    current_run {{schema}}.runs%ROWTYPE;
+    current_handle jsonb;
+    work_pending boolean;
+    purge_now boolean;
+    progress jsonb;
+BEGIN
+    IF NOT {{schema}}.owns_service_run(target_tenant, target_id, owner_principal, owner_source) THEN
+        RAISE EXCEPTION USING ERRCODE = 'RT002', MESSAGE = 'Run not found';
+    END IF;
+    targets := {{schema}}.lock_run_tree(target_tenant, target_id);
+    IF EXISTS (SELECT FROM {{schema}}.runs WHERE (tenant,id) = (target_tenant,target_id) AND state ? 'Terminal') THEN
+        RETURN;
+    END IF;
+    FOR current_handle IN SELECT value FROM jsonb_array_elements(targets) LOOP
+        SELECT * INTO STRICT current_run FROM {{schema}}.runs
+        WHERE (tenant,id) = (current_handle->>'tenant',current_handle->>'id');
+        IF current_run.state ? 'Terminal' THEN
+            CONTINUE;
+        END IF;
+        PERFORM FROM {{schema}}.attempts
+        WHERE (tenant,run_id) = (current_run.tenant,current_run.id) ORDER BY id FOR NO KEY UPDATE;
+        -- A pre-dispatch intent with no settlement evidence needs no stop.
+        -- Uncertain evidence stays pending for the worker to reconcile.
+        SELECT EXISTS (
+            SELECT FROM {{schema}}.attempts a
+            WHERE (a.tenant,a.run_id) = (current_run.tenant,current_run.id) AND NOT a.settled
+              AND NOT COALESCE(
+                  NOT a.retired AND a.request->>'kind' <> 'ChildRun'
+                  AND COALESCE(a.unsettled_result, 'null') = 'null'
+                  AND (a.state = '"Intent"' OR (a.state = '"Sent"' AND COALESCE(a.body_admission, 'null') <> 'null')),
+                  false
+              )
+        ) OR EXISTS (
+            SELECT FROM {{schema}}.executions e
+            WHERE (e.tenant,e.run_id) = (current_run.tenant,current_run.id) AND NOT e.reclaimed
+        ) INTO work_pending;
+
+        UPDATE {{schema}}.attempts a SET approvals = CASE
+            WHEN a.approvals->-1->'decision' = 'null'
+                THEN jsonb_set(a.approvals, '{-1,decision}', '"Cancelled"')
+            ELSE jsonb_set(a.approvals, '{-1,invalidated}', 'true')
+        END
+        WHERE (a.tenant,a.run_id) = (current_run.tenant,current_run.id) AND NOT a.settled
+          AND (a.approvals->-1->'request'->>'send_count')::bigint = a.send_count
+          AND a.approvals->-1->'decision' IN ('null', '"AllowOnce"');
+
+        -- If copies of the transcript may exist, the worker performs their
+        -- scrub under the ordinary cleanup and settlement fences.
+        purge_now := current_run.spec->>'transcript' IN ('purge_on_failure', 'purge_on_terminal')
+            AND NOT work_pending AND current_run.transcript_purge IS NULL
+            AND current_run.settlement IN ('"NotRequired"', '"Confirmed"')
+            AND COALESCE(current_run.phase->'seals', '[]') = '[]'
+            AND NOT EXISTS (SELECT FROM {{schema}}.attempts a
+                            WHERE (a.tenant,a.run_id) = (current_run.tenant,current_run.id))
+            AND NOT EXISTS (SELECT FROM {{schema}}.executions e
+                            WHERE (e.tenant,e.run_id) = (current_run.tenant,current_run.id))
+            AND NOT EXISTS (SELECT FROM {{schema}}.runs child
+                            WHERE (child.parent_tenant,child.parent_id) = (current_run.tenant,current_run.id));
+        progress := CASE WHEN work_pending THEN '"Pending"'::jsonb ELSE '"NotRequired"'::jsonb END;
+        UPDATE {{schema}}.runs SET
+            state = '{"Terminal":{"Cancelled":"client_canceled"}}', cancel = 'client_canceled',
+            stop = progress, cleanup = CASE
+                WHEN NOT purge_now AND current_run.transcript_purge IS NULL
+                    AND current_run.spec->>'transcript' IN ('purge_on_failure', 'purge_on_terminal')
+                    AND current_run.phase->'seals'->-1->'purged_at' IS DISTINCT FROM 'null'::jsonb
+                    THEN '"Pending"'::jsonb ELSE progress END,
+            revision = revision + 1,
+            spec = CASE WHEN purge_now THEN {{schema}}.clear_run_spec_transcript(spec) ELSE spec END,
+            request_spec = CASE WHEN purge_now THEN {{schema}}.clear_run_spec_transcript(request_spec) ELSE request_spec END,
+            checkpoint = CASE WHEN NOT purge_now THEN checkpoint END,
+            output = CASE WHEN NOT purge_now THEN output END,
+            receipt = CASE WHEN NOT purge_now THEN receipt END,
+            transcript_purge = CASE WHEN purge_now THEN
+                jsonb_build_object('request', request_fingerprint, 'completion', NULL, 'at', NULL)
+                ELSE transcript_purge END
+        WHERE (tenant,id) = (current_run.tenant,current_run.id);
+        DELETE FROM {{schema}}.queue_entries WHERE key = current_run.tenant || ':' || current_run.id;
+        UPDATE {{schema}}.capacity_slots SET holder = NULL
+        WHERE holder = 'queue:' || current_run.tenant || ':' || current_run.id;
+    END LOOP;
+    PERFORM pg_notify('runtrell_service_ready', '{{schema}}');
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.cancel_run(text, text, text, text) FROM PUBLIC;

@@ -492,7 +492,7 @@ fn connect_requires_storage_control_columns() {
 }
 
 #[test]
-fn api_cancels_service_run_without_wait_column_update_privileges() {
+fn embedded_runtime_cancels_service_run_without_wait_column_update_privileges() {
     run(|mut env| async move {
         let settings = Capacity::default();
         let owner = PgStore::initialize(env.admin.clone(), &env.schema, settings.clone())
@@ -506,10 +506,8 @@ fn api_cancels_service_run_without_wait_column_update_privileges() {
             "GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role}"
         ))
         .await;
-        env.sql(&format!("GRANT UPDATE (id) ON {schema}.runs TO {role}"))
-            .await;
         env.sql(&format!(
-            "GRANT EXECUTE ON FUNCTION {schema}.cancel_run(text, text, text, boolean, jsonb) TO {role}"
+            "GRANT UPDATE (state,cancel,stop,cleanup,revision) ON {schema}.runs TO {role}"
         ))
         .await;
         env.sql(&format!(

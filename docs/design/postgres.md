@@ -260,67 +260,153 @@ An API that only admits, reads and cancels service Runs needs no direct
 Both `initialize` and `connect` reject `PUBLIC` execution privileges on any
 `SECURITY DEFINER` routine in the runtime schema.
 
-The SQL below covers the Run lifecycle and service queue grants. Substitute your
-initialized schema and existing roles. A grant may go directly to the login or
-through an inherited role. With the service extension installed, also grant
-admission `SELECT, INSERT` on `service_admissions` and `SELECT` on
-`service_events`. The installed triggers write the journal for both roles.
-Effective privileges must exclude `INSERT`, `DELETE`, `TRUNCATE`, `TRIGGER`,
-and any other `UPDATE` grant on `runs` for admission. For `service_events`,
-both roles require only `SELECT`. Remove older grants from the admission login,
-`PUBLIC`, and roles the login can inherit or assume.
+### Execution-service database roles
 
-PostgreSQL requires `UPDATE` on a column for row locking. The generated
-`runs.id` column grants that capability while PostgreSQL derives its value
-from the immutable handle.
+Initialize the schema as its owner. Use separate logins for admission, workers
+and the payload executor. Grants can go directly to a login or through
+membership. The admission service rejects write access to runtime tables and
+unexpected access to privileged functions, including grants usable through
+inheritance or `SET ROLE`. Revoke previous grants before applying this matrix.
 
-The worker login is trusted with every Run in the schema: it takes claims and
-updates `runs` directly. Worker names and generations keep concurrent workers
-apart; they are not a security boundary between holders of that login. Use
-separate schemas for workers that must not affect each other's Runs.
+`admit_run` derives the tenant and principal from the authenticated service's
+specification. It issues the Run ID and records the registration, queue entries
+and initial event atomically. Replays with the same tenant, principal, source,
+key and digest return the original ID, including at capacity. The database
+serializes new admissions and applies global, tenant and principal limits.
+A holder of the admission login can cause real submissions, cancellations and
+erasure requests on behalf of a Run owner. The service authenticates that owner.
+
+`cancel_run` checks the registered tenant, Run, principal and source. It locks
+the Run tree and its attempt records before deriving cleanup requirements.
+`request_service_erasure` checks the same ownership binding and stores the
+terminal Run tree in `run_erasure_requests`. A trusted worker calls
+`PgStore::stage_erasure` to fence the tree and scrub the SQL copies. A payload
+executor calls `PgStore::erase_staged_payloads` with the root and all external
+payload backends. It reads the saved list, deletes the payloads and passes the
+same list to `finish_run_erasure`. The payload executor is trusted to report real
+deletion. Retry an incomplete request with the same root. The erasure marker
+becomes `pending` when SQL scrubbing is staged and `done` after payload deletion.
+
+Workers are trusted to write execution and accounting state within the schema.
+Worker IDs and generations distinguish concurrent claims. Use separate schemas
+for workers that must be isolated from each other.
+
+#### Table, view and sequence privileges
+
+The owner has all object privileges. `-` denotes no privilege.
+Abbreviations are S (SELECT), I (INSERT), U (UPDATE), D (DELETE) and
+USAGE (sequence usage). Parentheses restrict a grant to the listed columns.
+
+| Object | Admission | Worker | Payload executor | Owner |
+|---|---|---|---|---|
+| schema_config | S | S | S | all |
+| runs | S | S,I(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge request_fingerprint),U(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge) | - | all |
+| sessions | - | S,I,U | - | all |
+| budget_accounts | - | S,I,U | - | all |
+| attempts | - | S,I,U | - | all |
+| attempt_accounts | - | S,I,D | - | all |
+| budget_entries | - | S | - | all |
+| slots | - | S,I,U,D | - | all |
+| queue_tenants | - | S,I,U | - | all |
+| queue_entries | - | S,I,U,D | - | all |
+| queue_entries_position_seq | - | USAGE | - | all |
+| capacity_slots | - | S,I,U(holder) | - | all |
+| late_results | - | S,I,U,D | - | all |
+| queue_policy | - | S,U | - | all |
+| executions | - | S,I,U,D | - | all |
+| owner_receipts | - | S,I,U(receipt) | - | all |
+| allowance_periods | - | S,I,U(consumed) | - | all |
+| allowance_receipts | - | S,I | - | all |
+| service_runs | - | S,I(tenant run_id source ready_at),U(last_claim takeovers ready_at yield_revision capacity_scopes capacity_deadline) | - | all |
+| service_runs_position_seq | - | USAGE | - | all |
+| service_admission_gate | - | - | - | all |
+| run_erasure_requests | - | S | - | all |
+| service_admissions | S | - | - | all |
+| service_events | S | - | - | all |
+
+#### Function execute privileges
+
+The owner can execute all functions. The projection and receipt-redaction
+helpers and the receipt immutability trigger have public execution access.
+PostgreSQL invokes trigger functions through installed triggers.
+
+| Function | Admission | Worker | Payload executor | Owner |
+|---|---|---|---|---|
+| erase_svg_reported | yes | yes | yes | yes |
+| erase_receipt_payload | yes | yes | yes | yes |
+| immutable_owner_receipt | yes | yes | yes | yes |
+| set_service_capacity_wait | - | yes | - | yes |
+| clear_terminal_service_wait | - | - | - | yes |
+| create_service_run | - | - | - | yes |
+| lock_run_tree | - | - | - | yes |
+| request_run_erasure | - | - | - | yes |
+| lock_erasure_targets | - | yes | - | yes |
+| stage_run_erasure | - | yes | - | yes |
+| ready_erasure_targets | - | - | yes | yes |
+| finish_run_erasure | - | - | yes | yes |
+| service_snapshot | yes | yes | yes | yes |
+| service_record_event | - | - | - | yes |
+| admit_run | yes | - | - | yes |
+| owns_service_run | - | - | - | yes |
+| request_service_erasure | yes | - | - | yes |
+| clear_run_spec_transcript | - | - | - | yes |
+| cancel_run | yes | - | - | yes |
+
+#### Admission grants
 
 ```sql
-GRANT USAGE ON SCHEMA runtime TO runtime_api, runtime_worker;
-GRANT SELECT ON runtime.runs, runtime.service_runs TO runtime_api, runtime_worker;
-GRANT UPDATE (id) ON runtime.runs TO runtime_api;
-GRANT EXECUTE ON FUNCTION runtime.admit_run(jsonb),
-    runtime.cancel_run(text, text, text, boolean, jsonb),
-    runtime.erase_run(text, text, jsonb) TO runtime_api, runtime_worker;
-GRANT INSERT (tenant, run_id, source, ready_at) ON runtime.service_runs
-    TO runtime_api, runtime_worker;
-GRANT USAGE ON SEQUENCE runtime.service_runs_position_seq TO runtime_api, runtime_worker;
-GRANT UPDATE (last_claim, takeovers, ready_at, yield_revision, capacity_scopes, capacity_deadline)
+GRANT USAGE ON SCHEMA runtime TO runtime_api;
+GRANT SELECT ON runtime.schema_config, runtime.runs, runtime.service_admissions,
+    runtime.service_events TO runtime_api;
+GRANT EXECUTE ON FUNCTION
+    runtime.admit_run(jsonb,jsonb,text,text,text,text,text,text,numeric),
+    runtime.cancel_run(text,text,text,text),
+    runtime.request_service_erasure(text,text,text,text) TO runtime_api;
+```
+
+#### Worker grants
+
+```sql
+GRANT USAGE ON SCHEMA runtime TO runtime_worker;
+GRANT SELECT ON runtime.schema_config, runtime.budget_entries TO runtime_worker;
+GRANT SELECT,
+    INSERT (handle, spec, request_spec, service_root, schema, revision, sequence, owner,
+        generation, state, checkpoint, cancel, stop, cleanup, settlement, settlement_retry,
+        delivery, output, receipt, completion, phase, transcript_purge, request_fingerprint),
+    UPDATE (handle, spec, request_spec, service_root, schema, revision, sequence, owner,
+        generation, state, checkpoint, cancel, stop, cleanup, settlement, settlement_retry,
+        delivery, output, receipt, completion, phase, transcript_purge)
+    ON runtime.runs TO runtime_worker;
+GRANT SELECT, INSERT, UPDATE ON runtime.sessions, runtime.budget_accounts,
+    runtime.attempts, runtime.queue_tenants TO runtime_worker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON runtime.slots, runtime.queue_entries,
+    runtime.late_results, runtime.executions TO runtime_worker;
+GRANT SELECT, INSERT, DELETE ON runtime.attempt_accounts TO runtime_worker;
+GRANT SELECT, UPDATE ON runtime.queue_policy TO runtime_worker;
+GRANT SELECT, INSERT, UPDATE (holder) ON runtime.capacity_slots TO runtime_worker;
+GRANT SELECT, INSERT, UPDATE (receipt) ON runtime.owner_receipts TO runtime_worker;
+GRANT SELECT, INSERT, UPDATE (consumed) ON runtime.allowance_periods TO runtime_worker;
+GRANT SELECT, INSERT ON runtime.allowance_receipts TO runtime_worker;
+GRANT SELECT, INSERT (tenant, run_id, source, ready_at),
+    UPDATE (last_claim, takeovers, ready_at, yield_revision, capacity_scopes, capacity_deadline)
     ON runtime.service_runs TO runtime_worker;
-GRANT EXECUTE ON FUNCTION runtime.set_service_capacity_wait(
-    text, text, text, numeric, numeric, jsonb, numeric
-) TO runtime_worker;
+GRANT USAGE ON SEQUENCE runtime.queue_entries_position_seq, runtime.service_runs_position_seq
+    TO runtime_worker;
+GRANT EXECUTE ON FUNCTION runtime.set_service_capacity_wait(text,text,text,numeric,numeric,jsonb,numeric)
+    TO runtime_worker;
+GRANT SELECT ON runtime.run_erasure_requests TO runtime_worker;
+GRANT EXECUTE ON FUNCTION runtime.lock_erasure_targets(text,text),
+    runtime.stage_run_erasure(text,text,jsonb) TO runtime_worker;
 ```
 
-To verify the host's grants, run the following query as an administrator and
-compare the returned login roles with the intended callers and administrators
-for each routine. The query includes inherited grants and grants usable
-through `SET ROLE`.
+#### Payload executor grants
 
 ```sql
-SELECT p.oid::regprocedure AS routine, r.rolname AS login
-FROM pg_proc AS p
-JOIN pg_namespace AS n ON n.oid = p.pronamespace
-CROSS JOIN pg_roles AS r
-WHERE n.nspname = 'runtime' AND p.prosecdef AND r.rolcanlogin
-  AND EXISTS (
-      SELECT FROM pg_roles AS caller
-      WHERE (caller.oid = r.oid OR pg_has_role(r.oid, caller.oid, 'SET'))
-        AND has_function_privilege(caller.oid, p.oid, 'EXECUTE')
-  )
-ORDER BY routine, login;
+GRANT USAGE ON SCHEMA runtime TO runtime_eraser;
+GRANT SELECT ON runtime.schema_config TO runtime_eraser;
+GRANT EXECUTE ON FUNCTION runtime.ready_erasure_targets(text,text),
+    runtime.finish_run_erasure(text,text,jsonb) TO runtime_eraser;
 ```
-
-Revoke old table-level and column-level `UPDATE` grants on `service_runs` from
-the API login and its inherited roles before using this split. Grant the
-other queue, accounting, and erasure privileges required by the host's
-operations. Workers write scheduling fields during claim and handoff. The
-wait function locks the Run and checks tenant, Run ID, worker, generation,
-lease and eligibility before recording or clearing wait fields.
 
 ## Schema and query scope
 

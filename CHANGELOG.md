@@ -17,11 +17,12 @@
   Document and media sources reject the old `string` tag.
 - Return the stored completion ID in successful execution-service status
   responses over gRPC and HTTP, even if the result body is unavailable.
-- Grant admission roles only the Run admission, cancellation, and erasure
-  functions and the generated ID privilege needed for row locks. The service
-  rejects logins with broader Run or journal privileges at startup.
-  `Store::initialize` only installs the schema. Open the service with
-  `Store::connect` using its admission login.
+- Create execution-service Runs and idempotency receipts atomically under the
+  database admission limits. Cancellation checks the recorded owner and
+  derives stop and cleanup requirements from locked work records.
+- Grant the admission login direct reads and execution of the three service
+  entry points. A worker stages SQL erasure and a separate payload executor
+  records completion for the saved Run tree after deleting external payloads.
 - Record Watch events through database triggers and project terminal events
   from the stored Run. Match a completion to settlement by tenant, Run ID,
   and completion ID.

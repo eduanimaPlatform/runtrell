@@ -23,25 +23,24 @@ SELECT EXISTS (
        )
        OR EXISTS (
            SELECT FROM pg_catalog.pg_class c
-           WHERE c.relnamespace = n.oid AND c.relname IN ('runs', 'service_events', 'service_admissions')
+           WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
              AND (pg_catalog.pg_has_role(r.oid, c.relowner, 'USAGE')
                OR pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE, TRUNCATE, TRIGGER')
-               OR (c.relname <> 'service_admissions' AND pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT'))
-               OR EXISTS (
-                   SELECT FROM pg_catalog.pg_attribute a
-                   WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-                     -- PostgreSQL requires UPDATE on one column for SELECT FOR UPDATE.
-                     -- The generated Run ID cannot be assigned a value.
-                     AND (c.relname <> 'runs' OR a.attname <> 'id' OR a.attgenerated = '')
-                     AND pg_catalog.has_column_privilege(r.oid, c.oid, a.attnum, 'UPDATE')
-               )
-             )
+               OR pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT, UPDATE, REFERENCES'))
+       )
+       OR EXISTS (
+           SELECT FROM pg_catalog.pg_class c
+           WHERE c.relnamespace = n.oid
+             AND CASE WHEN c.relkind = 'S' THEN
+                 pg_catalog.has_sequence_privilege(r.oid, c.oid, 'USAGE, UPDATE')
+             ELSE false END
        )
        OR EXISTS (
            SELECT FROM pg_catalog.pg_proc p
-           WHERE p.pronamespace = n.oid AND p.prosecdef
+           WHERE p.pronamespace = n.oid
              AND (pg_catalog.pg_has_role(r.oid, p.proowner, 'USAGE')
-               OR (p.proname NOT IN ('admit_run', 'cancel_run', 'erase_run')
+               OR (p.proname NOT IN ('admit_run', 'cancel_run', 'request_service_erasure',
+                    'service_snapshot', 'erase_svg_reported', 'erase_receipt_payload', 'immutable_owner_receipt')
                  AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE')))
        )
 )

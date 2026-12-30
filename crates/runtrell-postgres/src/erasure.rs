@@ -112,29 +112,47 @@ impl PgStore {
         }
     }
 
-    /// Erase a terminal run tree. The caller authorizes the handle and supplies
-    /// every run-owned payload backend through `payloads`.
+    /// Erase a terminal Run tree in an embedded host that owns both SQL and
+    /// external payloads. The host authorizes the root and supplies every backend.
     pub async fn erase_run<P: RunPayloadStore>(
         &self,
         run: &RunHandle,
         payloads: &P,
         now: u64,
     ) -> Result<()> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| storage("PgStore::erase_run", e))?;
-        sqlx::Executor::execute(&mut *tx, "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'")
-            .await.map_err(|e| storage("PgStore::erase_run", e))?;
-        let rows = self.lock_tree(&mut tx, run).await?;
+        let mut tx = self.execution_write().await?;
+        sqlx::query(&format!(
+            "SELECT {}.request_run_erasure($1,$2)",
+            self.schema
+        ))
+        .bind(&run.tenant)
+        .bind(&run.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| storage("PgStore::request_run_erasure", e))?;
+        self.stage_erasure_in(&mut tx, run, now).await?;
+        self.commit(tx).await?;
+        self.erase_staged_payloads(run, payloads).await
+    }
+
+    /// Fence a requested Run tree and scrub its SQL copies as the trusted worker.
+    pub async fn stage_erasure(&self, run: &RunHandle, now: u64) -> Result<()> {
+        let mut tx = self.execution_write().await?;
+        self.stage_erasure_in(&mut tx, run, now).await?;
+        self.commit(tx).await
+    }
+
+    async fn stage_erasure_in(
+        &self,
+        tx: &mut PgConnection,
+        run: &RunHandle,
+        now: u64,
+    ) -> Result<()> {
+        let rows = self.lock_tree(tx, run).await?;
         if rows
             .iter()
             .all(|(_, marker)| marker.as_deref() == Some("done"))
         {
-            tx.rollback()
-                .await
-                .map_err(|e| storage("PgStore::erase_run", e))?;
             return Ok(());
         }
         // The first attempt must validate the entire tree before changing any row.
@@ -224,14 +242,17 @@ impl PgStore {
             }
             let h = &record.handle;
             let spec = scrub_spec(&record.spec);
-            sqlx::query(&format!("SELECT {}.erase_run($1,$2,$3)", self.schema))
-                .bind(&h.tenant)
-                .bind(&h.id)
-                .bind(json!(spec))
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| storage("PgStore::erase_run", e))?;
-            self.redact_owner_payloads(&mut tx, h).await?;
+            sqlx::query(&format!(
+                "SELECT {}.stage_run_erasure($1,$2,$3)",
+                self.schema
+            ))
+            .bind(&h.tenant)
+            .bind(&h.id)
+            .bind(json!(spec))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| storage("PgStore::erase_run", e))?;
+            self.redact_owner_payloads(tx, h).await?;
             let attempts: Vec<Value> = sqlx::query_scalar(&format!(
                 "SELECT {} FROM {}.attempts a WHERE tenant=$1 AND run_id=$2 ORDER BY id FOR UPDATE",
                 self.attempt_projection("a"),
@@ -283,7 +304,7 @@ impl PgStore {
                     }
                 }
                 self.update_attempt(
-                    &mut tx,
+                    tx,
                     "request,result,usage_observations,recovery,control_result,usage_receipt,send_worker,unsettled_result,lookup_failure,accepted_external_id,approvals".split(','),
                     encode_operation(&op)?,
                 )
@@ -315,39 +336,45 @@ impl PgStore {
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| storage("PgStore::erase_run", e))?;
-                self.free(&mut tx, &format!("slot:{key}")).await?;
+                self.free(tx, &format!("slot:{key}")).await?;
             }
-            self.remove_queue(&mut tx, &engine::key(h)).await?;
+            self.remove_queue(tx, &engine::key(h)).await?;
         }
-        self.commit(tx).await?;
+        Ok(())
+    }
 
-        for (record, _) in &rows {
-            payloads.erase_payloads(&record.handle).await?;
+    /// Delete the saved payload targets and confirm erasure as the payload executor.
+    pub async fn erase_staged_payloads<P: RunPayloadStore>(
+        &self,
+        run: &RunHandle,
+        payloads: &P,
+    ) -> Result<()> {
+        let targets: Option<Value> = sqlx::query_scalar(&format!(
+            "SELECT {}.ready_erasure_targets($1,$2)",
+            self.schema
+        ))
+        .bind(&run.tenant)
+        .bind(&run.id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| storage("PgStore::ready_erasure_targets", e))?;
+        let Some(targets) = targets else {
+            return Ok(());
+        };
+        for target in decode::<Vec<RunHandle>>(targets.clone())? {
+            payloads.erase_payloads(&target).await?;
         }
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| storage("PgStore::erase_run", e))?;
-        sqlx::Executor::execute(&mut *tx, "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'")
-            .await.map_err(|e| storage("PgStore::erase_run", e))?;
-        // Re-lock the retained tree before finalizing; parent locks fence child admission.
-        let final_rows = self.lock_tree(&mut tx, run).await?;
-        if final_rows.iter().any(|(_, marker)| marker.is_none()) {
-            return Err(Error::Pending(
-                "run tree changed during payload erasure".into(),
-            ));
-        }
-        for (record, marker) in final_rows {
-            if marker.as_deref() == Some("pending") {
-                sqlx::query(&format!("SELECT {}.erase_run($1,$2,NULL)", self.schema))
-                    .bind(&record.handle.tenant)
-                    .bind(&record.handle.id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| storage("PgStore::erase_run", e))?;
-            }
-        }
+        let mut tx = self.execution_write().await?;
+        sqlx::query(&format!(
+            "SELECT {}.finish_run_erasure($1,$2,$3)",
+            self.schema
+        ))
+        .bind(&run.tenant)
+        .bind(&run.id)
+        .bind(targets)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| storage("PgStore::finish_run_erasure", e))?;
         self.commit(tx).await
     }
 
@@ -356,32 +383,22 @@ impl PgStore {
         conn: &mut PgConnection,
         root: &RunHandle,
     ) -> Result<Vec<(RunRecord, Option<String>)>> {
-        let mut pending = VecDeque::from([root.clone()]);
-        let mut rows = Vec::new();
-        while let Some(h) = pending.pop_front() {
-            let value: Value = sqlx::query_scalar(&format!(
-                "SELECT to_jsonb(r) FROM {}.runs r WHERE tenant=$1 AND id=$2 FOR UPDATE",
-                self.schema
-            ))
-            .bind(&h.tenant)
-            .bind(&h.id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| storage("PgStore::lock_tree", e))?
-            .ok_or(Error::NotFound)?;
-            let marker: Option<String> = decode(value["erasure"].clone())?;
-            let record: RunRecord = decode(value)?;
-            let children: Vec<Value> = sqlx::query_scalar(&format!(
-                "SELECT handle FROM {}.runs WHERE parent_tenant=$1 AND parent_id=$2 ORDER BY tenant,id", self.schema
-            ))
-            .bind(&h.tenant).bind(&h.id)
-            .fetch_all(&mut *conn).await.map_err(|e| storage("PgStore::lock_tree", e))?;
-            for child in children {
-                pending.push_back(decode(child)?);
-            }
-            rows.push((record, marker));
-        }
-        Ok(rows)
+        let values: Vec<Value> = sqlx::query_scalar(&format!(
+            "SELECT {}.lock_erasure_targets($1,$2)",
+            self.schema
+        ))
+        .bind(&root.tenant)
+        .bind(&root.id)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| storage("PgStore::lock_erasure_targets", e))?;
+        values
+            .into_iter()
+            .map(|value| {
+                let marker = decode(value["erasure"].clone())?;
+                Ok((decode(value)?, marker))
+            })
+            .collect()
     }
 }
 

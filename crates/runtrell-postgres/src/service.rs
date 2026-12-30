@@ -37,10 +37,8 @@ fn readiness(schema: &str) -> String {
 }
 
 impl PgStore {
-    /// Register a service Run in the host admission transaction, alongside its
-    /// immutable specification and scoped idempotency receipt. Each call stages
-    /// a new root Run; the host must resolve receipt replays before calling this.
-    /// The runtime request key remains part of the immutable specification.
+    /// Stage a root Run in a trusted host transaction. The execution-service
+    /// admission login uses its own durable receipt function.
     pub async fn start_service_in(
         &self,
         outer: &mut Transaction<'_, Postgres>,
@@ -48,55 +46,34 @@ impl PgStore {
         source: &str,
         now: u64,
     ) -> Result<RunHandle> {
-        if source.is_empty() {
-            return Err(Error::Invalid("empty request source".into()));
-        }
         let mut tx = outer
             .begin()
             .await
             .map_err(|e| storage("service admission", e))?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("{}:service-admission", self.schema))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| storage("service admission lock", e))?;
-        let principal = spec.principal.clone();
-        let run = self.start_service_root_in(&mut tx, spec).await?;
-        let (total, tenant, principal_occupancy): (i64, i64, i64) = sqlx::query_as(&format!(
-            "SELECT count(*), count(*) FILTER (WHERE s.tenant=$1),
-                    count(*) FILTER (WHERE s.tenant=$1 AND r.principal=$2)
-             FROM {0}.service_runs s JOIN {0}.runs r ON (r.tenant,r.id)=(s.tenant,s.run_id)
-             WHERE {UNFINISHED}",
+        let mut spec = spec;
+        let requested = json!(spec);
+        let phase = spec.initialize_phases()?;
+        let fingerprint = digest(&requested);
+        let run_id = sqlx::query_scalar(&format!(
+            "SELECT {}.create_service_run($1,$2,$3,$4,$5,$6::text::numeric)",
             self.schema,
         ))
-        .bind(&run.tenant)
-        .bind(principal)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| storage("service occupancy", e))?;
-        if total as usize >= self.capacity.queue
-            || tenant as usize >= self.capacity.tenant_queue
-            || principal_occupancy as usize >= self.capacity.service_principal_queue
-        {
-            return Err(Error::Backpressure);
-        }
-        sqlx::query(&format!(
-            "INSERT INTO {}.service_runs (tenant,run_id,source,ready_at)
-             VALUES ($1,$2,$3,$4::text::numeric)",
-            self.schema,
-        ))
-        .bind(&run.tenant)
-        .bind(&run.id)
+        .bind(&requested)
+        .bind(json!(spec))
+        .bind(&fingerprint)
+        .bind(phase.as_ref().map(|_| fingerprint.as_str()))
         .bind(source)
         .bind(now.to_string())
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| storage("service admission", e))?;
-        self.notify_service_ready(&mut tx).await?;
         tx.commit()
             .await
             .map_err(|e| storage("service admission", e))?;
-        Ok(run)
+        Ok(RunHandle {
+            tenant: spec.tenant,
+            id: run_id,
+        })
     }
 
     pub(crate) async fn register_service_child(

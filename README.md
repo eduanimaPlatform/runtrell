@@ -94,9 +94,9 @@ runtime and changes nothing: one read-only transaction, no DDL, no write to
 `schema_config` or capacity. It needs only `USAGE` on the schema and `SELECT` on
 `schema_config`, and fails with `NotFound` (missing schema or config),
 `PermissionDenied`, `Unsupported` (different schema definition), or
-`Conflict` (different capacity). The API login can
-admit and cancel service Runs without `UPDATE` on `service_runs`. See the
-[PostgreSQL grant example](docs/design/postgres.md#service-wait-privileges).
+`Conflict` (different capacity). Use the
+[PostgreSQL role grants](docs/design/postgres.md#execution-service-database-roles)
+to configure the admission, worker and payload executor logins.
 
 ## Execution service
 

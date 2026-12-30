@@ -52,70 +52,31 @@ impl Store {
         caller: &Caller,
         idempotency_key: &str,
         digest: &str,
-        resolved: Resolved,
+        mut resolved: Resolved,
     ) -> Result<RunRef, Failure> {
-        let schema = &self.schema;
-        let mut transaction = self.pool.begin().await?;
-        let scope = serde_json::to_string(&(
-            &caller.tenant,
-            &caller.principal,
-            &caller.request_source,
-            idempotency_key,
-        ))
-        .map_err(|_| Kind::StorageFailure)?;
-        // Serialize this key before testing capacity. Hash collisions merely
-        // serialize otherwise independent submissions.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(&scope)
-            .execute(&mut *transaction)
-            .await?;
-        let existing = sqlx::query(&format!(
-            "SELECT run_id, specification_digest FROM {schema}.service_admissions
-             WHERE tenant=$1 AND principal=$2 AND request_source=$3 AND idempotency_key=$4"
-        ))
-        .bind(&caller.tenant)
-        .bind(&caller.principal)
-        .bind(&caller.request_source)
-        .bind(idempotency_key)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if let Some(row) = existing {
-            if row.try_get::<String, _>("specification_digest")? != digest {
-                return Err(Kind::Conflict.into());
-            }
-            let run_id = row.try_get("run_id")?;
-            transaction.commit().await?;
-            return Ok(RunRef { run_id });
-        }
+        let requested = serde_json::json!(resolved.spec);
+        let phase = resolved.spec.initialize_phases()?;
+        let fingerprint = runtrell::digest(&requested);
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Kind::StorageFailure)?;
         let now_ms = u64::try_from(elapsed.as_millis()).map_err(|_| Kind::StorageFailure)?;
-        let handle = self
-            .runtime
-            .start_service_in(
-                &mut transaction,
-                resolved.spec,
-                &caller.request_source,
-                now_ms,
-            )
-            .await?;
-        sqlx::query(&format!(
-            "INSERT INTO {schema}.service_admissions
-             (tenant, principal, request_source, idempotency_key, specification_digest, input_revision, run_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7)"
+        let run_id = sqlx::query_scalar(&format!(
+            "SELECT {}.admit_run($1,$2,$3,$4,$5,$6,$7,$8,$9::text::numeric)",
+            self.schema
         ))
-        .bind(&caller.tenant)
-        .bind(&caller.principal)
+        .bind(&requested)
+        .bind(serde_json::json!(resolved.spec))
+        .bind(&fingerprint)
+        .bind(phase.as_ref().map(|_| fingerprint.as_str()))
         .bind(&caller.request_source)
         .bind(idempotency_key)
         .bind(digest)
         .bind(&resolved.input_revision)
-        .bind(&handle.id)
-        .execute(&mut *transaction)
+        .bind(now_ms.to_string())
+        .fetch_one(&self.pool)
         .await?;
-        transaction.commit().await?;
-        Ok(RunRef { run_id: handle.id })
+        Ok(RunRef { run_id })
     }
 
     pub(crate) async fn owned(&self, caller: &Caller, id: &str) -> Result<Admission, Failure> {
@@ -141,11 +102,15 @@ impl Store {
         Ok(self.runtime.get(handle).await?)
     }
 
-    pub(crate) async fn cancel(&self, handle: &RunHandle) -> Result<(), Failure> {
-        match self.runtime.cancel(handle, "client_canceled").await {
-            Ok(()) | Err(runtrell::Error::Closed) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+    pub(crate) async fn cancel(&self, caller: &Caller, handle: &RunHandle) -> Result<(), Failure> {
+        sqlx::query(&format!("SELECT {}.cancel_run($1,$2,$3,$4)", self.schema))
+            .bind(&handle.tenant)
+            .bind(&handle.id)
+            .bind(&caller.principal)
+            .bind(&caller.request_source)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn status(&self, handle: &RunHandle) -> Result<RunStatus, Failure> {

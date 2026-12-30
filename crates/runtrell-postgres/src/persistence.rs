@@ -32,7 +32,6 @@ pub(crate) enum Scope<'a> {
     Run(&'a RunHandle, Mode),
     Cancel(&'a RunHandle),
     Start(&'a RunSpec),
-    ServiceStart(&'a RunSpec),
     Child(&'a RunHandle, &'a str, &'a RunSpec),
     Request(&'a RunSpec),
     Account(Option<&'a str>),
@@ -272,7 +271,7 @@ impl PgStore {
             charge.check_included(included)?;
         }
         Box::pin(self.prepare_unsuccessful_purge(conn, &mut before, &mut state)).await?;
-        Box::pin(self.save(conn, &before, &state, matches!(scope, Scope::Cancel(_)))).await?;
+        Box::pin(self.save(conn, &before, &state)).await?;
         if let Scope::Send(claim, id, _, now) = scope
             && !before.slots.contains_key(id)
             && state.slots.contains_key(id)
@@ -640,12 +639,6 @@ impl PgStore {
                     let r = load_run(&mut s, v)?;
                     s.runs.insert(key(&r.handle), r);
                 }
-            }
-            Scope::ServiceStart(spec) => {
-                self.session(conn, &mut s, &spec.tenant, spec.session.as_deref(), write)
-                    .await?;
-                self.accounts(conn, &mut s, &[&spec.account], &[], false)
-                    .await?;
             }
             Scope::Start(spec) => {
                 // Only duplicate reception of the same identity contends on this lock.
@@ -1092,10 +1085,8 @@ impl PgStore {
     ) -> Result<()> {
         for (key, run) in &mut state.runs {
             if !run.unsuccessful_purge_candidate()
-                || before
-                    .runs
-                    .get(key)
-                    .is_some_and(|old| matches!(old.state, RunState::Terminal(_)))
+                || run.transcript_purged()
+                || before.runs.get(key) == Some(run)
                 || self.phase_children_pending(conn, &run.handle).await?
                 || self.has_unreclaimed_executions(conn, &run.handle).await?
             {
@@ -1147,13 +1138,7 @@ impl PgStore {
         Ok(())
     }
 
-    async fn save(
-        &self,
-        conn: &mut PgConnection,
-        before: &Ledger,
-        s: &Ledger,
-        cancel: bool,
-    ) -> Result<()> {
+    async fn save(&self, conn: &mut PgConnection, before: &Ledger, s: &Ledger) -> Result<()> {
         if !s.owner_receipts.is_empty() {
             Box::pin(self.save_owner(conn, before, s)).await?;
         }
@@ -1168,41 +1153,31 @@ impl PgStore {
                 };
                 let new = value(s, r)?;
                 if let Some(old) = before.runs.get(k) {
-                    if cancel {
-                        let purge =
-                            (r.transcript_purged() && !old.transcript_purged()).then_some(&new);
-                        sqlx::query(&format!(
-                            "SELECT {}.cancel_run($1,$2,$3,$4,$5)",
-                            self.schema
-                        ))
-                        .bind(&r.handle.tenant)
-                        .bind(&r.handle.id)
-                        .bind(&r.cancel)
-                        .bind(r.stop == Progress::Pending)
-                        .bind(purge)
-                        .execute(&mut *conn)
-                        .await
-                        .map_err(|e| storage("PgStore::cancel_run", e))?;
-                    } else {
-                        let prior = value(before, old)?;
-                        let columns = COLUMNS
-                            .split(',')
-                            .filter(|column| prior.get(*column) != new.get(*column));
-                        self.update_columns(
-                            conn,
-                            "runs",
-                            columns,
-                            "t.tenant=x.handle->>'tenant' AND t.id=x.handle->>'id'",
-                            &new,
-                        )
-                        .await?;
-                    }
+                    let prior = value(before, old)?;
+                    let columns = COLUMNS
+                        .split(',')
+                        .filter(|column| prior.get(*column) != new.get(*column));
+                    self.update_columns(
+                        conn,
+                        "runs",
+                        columns,
+                        "t.tenant=x.handle->>'tenant' AND t.id=x.handle->>'id'",
+                        &new,
+                    )
+                    .await?;
                 } else {
-                    sqlx::query(&format!("SELECT {}.admit_run($1)", self.schema))
-                        .bind(new)
-                        .execute(&mut *conn)
-                        .await
-                        .map_err(|e| storage("PgStore::admit_run", e))?;
+                    let columns = format!("{COLUMNS},request_fingerprint");
+                    let mut new = new;
+                    new["request_fingerprint"] = json!(digest(&new["request_spec"]));
+                    sqlx::query(&format!(
+                        "INSERT INTO {schema}.runs ({columns})
+                         SELECT {columns} FROM jsonb_populate_record(NULL::{schema}.runs,$1)",
+                        schema = self.schema
+                    ))
+                    .bind(new)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| storage("PgStore::insert_run", e))?;
                 }
                 if r.transcript_purged()
                     && !before.runs.get(k).is_some_and(RunRecord::transcript_purged)

@@ -112,6 +112,7 @@ use runtrell_service::{
         execution_service_client::ExecutionServiceClient,
     },
 };
+use runtrell_testkit::SendBody;
 use tokio::{
     net::TcpListener,
     task::JoinHandle,
@@ -382,30 +383,130 @@ async fn admission_pool(owner: &sqlx::PgPool, role: &str) -> sqlx::PgPool {
         .unwrap()
 }
 
+const POSTGRES_DESIGN: &str = include_str!("../../../docs/design/postgres.md");
+
+async fn grant_documented_role(
+    pool: &sqlx::PgPool,
+    schema: &str,
+    role: &str,
+    heading: &str,
+    example: &str,
+) {
+    let (_, grants) = POSTGRES_DESIGN.split_once(heading).unwrap();
+    let (_, grants) = grants.split_once("```sql\n").unwrap();
+    let (grants, _) = grants.split_once("```").unwrap();
+    let grants = grants
+        .replace("runtime.", &format!("{schema}."))
+        .replace("SCHEMA runtime ", &format!("SCHEMA {schema} "))
+        .replace(example, role);
+    sqlx::raw_sql(&grants).execute(pool).await.unwrap();
+}
+
 async fn grant_admission(pool: &sqlx::PgPool, schema: &str, role: &str) {
-    sqlx::raw_sql(&format!(
-        "GRANT USAGE ON SCHEMA {schema} TO {role};
-         GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {role};
-         GRANT UPDATE (id) ON {schema}.runs TO {role};
-         GRANT EXECUTE ON FUNCTION {schema}.admit_run(jsonb),
-             {schema}.cancel_run(text, text, text, boolean, jsonb),
-             {schema}.erase_run(text, text, jsonb) TO {role};
-         GRANT INSERT, UPDATE ON {schema}.sessions, {schema}.budget_accounts,
-             {schema}.attempts TO {role};
-         GRANT INSERT ON {schema}.queue_tenants, {schema}.queue_entries,
-             {schema}.capacity_slots, {schema}.service_admissions TO {role};
-         GRANT INSERT (tenant, run_id, source, ready_at) ON {schema}.service_runs TO {role};
-         GRANT DELETE ON {schema}.executions, {schema}.late_results,
-             {schema}.slots, {schema}.queue_entries TO {role};
-         GRANT UPDATE (result) ON {schema}.late_results TO {role};
-         GRANT UPDATE (receipt) ON {schema}.owner_receipts TO {role};
-         GRANT UPDATE (key) ON {schema}.slots TO {role};
-         GRANT UPDATE (holder) ON {schema}.capacity_slots TO {role};
-         GRANT USAGE ON SEQUENCE {schema}.queue_entries_position_seq, {schema}.service_runs_position_seq TO {role};"
-    ))
-    .execute(pool)
+    grant_documented_role(pool, schema, role, "#### Admission grants", "runtime_api").await;
+}
+
+async fn grant_payload_cleanup(pool: &sqlx::PgPool, schema: &str, role: &str) {
+    grant_documented_role(
+        pool,
+        schema,
+        role,
+        "#### Payload executor grants",
+        "runtime_eraser",
+    )
+    .await;
+}
+
+fn privilege_matrix(
+    heading: &str,
+    role_column: usize,
+) -> std::collections::BTreeMap<&'static str, &'static str> {
+    let (_, section) = POSTGRES_DESIGN.split_once(heading).unwrap();
+    section
+        .lines()
+        .skip_while(|line| !line.starts_with('|'))
+        .skip(2)
+        .take_while(|line| line.starts_with('|'))
+        .map(|line| {
+            let mut cells = line.trim_matches('|').split('|').map(str::trim);
+            (cells.next().unwrap(), cells.nth(role_column).unwrap())
+        })
+        .collect()
+}
+
+async fn check_documented_privileges(pool: &sqlx::PgPool, schema: &str, role_column: usize) {
+    let mut expected = privilege_matrix("#### Table, view and sequence privileges", role_column);
+    type RelationPrivileges = (String, String, Vec<String>, Vec<String>, Vec<String>);
+    let objects: Vec<RelationPrivileges> = sqlx::query_as(
+        "SELECT c.relname::text, c.relkind::text,
+            CASE WHEN c.relkind = 'S' THEN ARRAY(
+                SELECT mode FROM unnest(ARRAY['USAGE','SELECT','UPDATE']) mode
+                WHERE has_sequence_privilege(c.oid, mode)
+            ) ELSE ARRAY(
+                SELECT short FROM (VALUES ('SELECT','S'),('INSERT','I'),('UPDATE','U'),
+                       ('DELETE','D'),('TRUNCATE','T'),('REFERENCES','R'),('TRIGGER','G')) modes(mode, short)
+                WHERE has_table_privilege(c.oid, mode)
+            ) END,
+            ARRAY(SELECT a.attname::text FROM pg_attribute a
+                WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND c.relkind <> 'S'
+                AND has_column_privilege(c.oid, a.attnum, 'INSERT') ORDER BY a.attname),
+            ARRAY(SELECT a.attname::text FROM pg_attribute a
+                WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND c.relkind <> 'S'
+                AND has_column_privilege(c.oid, a.attnum, 'UPDATE') ORDER BY a.attname)
+         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+         WHERE n.nspname=$1 AND c.relkind IN ('r','v','S')",
+    ).bind(schema).fetch_all(pool).await.unwrap();
+    for (name, kind, actual, inserts, updates) in objects {
+        let grants = expected
+            .remove(name.as_str())
+            .expect("object missing from privilege matrix");
+        let entries: Vec<_> = grants.split(',').filter(|entry| *entry != "-").collect();
+        let table: Vec<_> = entries
+            .iter()
+            .filter(|entry| !entry.contains('('))
+            .copied()
+            .collect();
+        assert_eq!(table, actual, "{name}");
+        if kind == "S" {
+            continue;
+        }
+        for (mode, columns) in [("I", inserts), ("U", updates)] {
+            if table.contains(&mode) {
+                continue;
+            }
+            let mut allowed: Vec<_> = entries
+                .iter()
+                .find_map(|entry| {
+                    entry
+                        .strip_prefix(mode)?
+                        .strip_prefix('(')?
+                        .strip_suffix(')')
+                })
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect();
+            allowed.sort_unstable();
+            assert_eq!(allowed, columns, "{name} {mode}");
+        }
+    }
+    assert!(expected.is_empty(), "{expected:?}");
+
+    let mut expected = privilege_matrix("#### Function execute privileges", role_column);
+    let routines: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT p.proname::text, has_function_privilege(p.oid, 'EXECUTE')
+         FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1",
+    )
+    .bind(schema)
+    .fetch_all(pool)
     .await
     .unwrap();
+    for (name, allowed) in routines {
+        let grant = expected
+            .remove(name.as_str())
+            .expect("routine missing from privilege matrix");
+        assert_eq!(grant == "yes", allowed, "{name}");
+    }
+    assert!(expected.is_empty(), "{expected:?}");
 }
 
 async fn create_admission_fixture(pool: &sqlx::PgPool, schema: &str, capacity: Capacity) -> Store {
@@ -1829,7 +1930,10 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         .await
         .unwrap();
     let schema = "admission_login_contract";
-    let capacity = Capacity::default();
+    let capacity = Capacity {
+        service_principal_queue: 1,
+        ..Capacity::default()
+    };
     Store::initialize(pool.clone(), schema, capacity.clone())
         .await
         .unwrap();
@@ -1846,10 +1950,10 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
          CREATE ROLE reception_rights NOLOGIN;
          CREATE ROLE extra_rights NOLOGIN;
          CREATE ROLE trusted_dispatch LOGIN;
+         CREATE ROLE payload_cleanup LOGIN;
          GRANT reception_rights TO inherited_reception;
          GRANT extra_rights TO inherited_reception WITH INHERIT FALSE, SET TRUE;
-         GRANT USAGE ON SCHEMA admission_login_contract TO trusted_dispatch, extra_rights;
-         GRANT SELECT, UPDATE ON admission_login_contract.runs TO trusted_dispatch;",
+         GRANT USAGE ON SCHEMA admission_login_contract TO extra_rights;",
     )
     .execute(&pool)
     .await
@@ -1858,6 +1962,32 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
     grant_admission(&pool, schema, "reception_rights").await;
     let direct = admission_pool(&pool, "direct_reception").await;
     let api_pool = admission_pool(&pool, "inherited_reception").await;
+    check_documented_privileges(&direct, schema, 0).await;
+    check_documented_privileges(&api_pool, schema, 0).await;
+    for (heading, predicate) in [
+        ("#### Table, view and sequence privileges", "all"),
+        ("#### Function execute privileges", "yes"),
+    ] {
+        assert!(
+            privilege_matrix(heading, 3)
+                .values()
+                .all(|grant| *grant == predicate)
+        );
+    }
+    let owned: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+            SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname=$1 AND c.relowner<>current_user::regrole
+         ) AND NOT EXISTS (
+            SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+            WHERE n.nspname=$1 AND p.proowner<>current_user::regrole
+         )",
+    )
+    .bind(schema)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(owned);
 
     for (privilege, object, grantee, login) in [
         ("INSERT, UPDATE", "runs", "direct_reception", &direct),
@@ -1871,6 +2001,25 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
             &api_pool,
         ),
         ("DELETE", "service_events", "extra_rights", &api_pool),
+        ("UPDATE (id)", "runs", "direct_reception", &direct),
+        (
+            "INSERT",
+            "service_admissions",
+            "reception_rights",
+            &api_pool,
+        ),
+        (
+            "UPDATE (settled)",
+            "attempts",
+            "reception_rights",
+            &api_pool,
+        ),
+        (
+            "UPDATE (used)",
+            "budget_accounts",
+            "extra_rights",
+            &api_pool,
+        ),
     ] {
         let object = format!("{schema}.{object}");
         sqlx::raw_sql(&format!("GRANT {privilege} ON {object} TO {grantee}"))
@@ -1878,21 +2027,33 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
             .await
             .unwrap();
         let result = Store::connect(login.clone(), schema, capacity.clone()).await;
-        assert!(matches!(result, Err(Failure { kind: Kind::Denied })));
+        assert!(
+            matches!(result, Err(Failure { kind: Kind::Denied })),
+            "{privilege} on {object} for {grantee}: {:?}",
+            result.err()
+        );
         sqlx::raw_sql(&format!("REVOKE {privilege} ON {object} FROM {grantee}"))
             .execute(&pool)
             .await
             .unwrap();
+    }
+    for verb in ["GRANT", "REVOKE"] {
+        let preposition = if verb == "GRANT" { "TO" } else { "FROM" };
+        sqlx::query(&format!(
+            "{verb} EXECUTE ON FUNCTION {schema}.finish_run_erasure(text,text,jsonb) {preposition} extra_rights"
+        )).execute(&pool).await.unwrap();
+        if verb == "GRANT" {
+            assert!(matches!(
+                Store::connect(api_pool.clone(), schema, capacity.clone()).await,
+                Err(Failure { kind: Kind::Denied })
+            ));
+        }
     }
     assert!(matches!(
         Store::connect(pool.clone(), schema, capacity.clone()).await,
         Err(Failure { kind: Kind::Denied })
     ));
 
-    sqlx::query("GRANT UPDATE (id) ON admission_login_contract.runs TO direct_reception")
-        .execute(&pool)
-        .await
-        .unwrap();
     let direct_store = Store::connect(direct.clone(), schema, capacity.clone())
         .await
         .unwrap();
@@ -1903,12 +2064,26 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         },
     )
     .http();
+    // These no-op statements still require write privileges on the named columns.
+    for statement in [
+        "INSERT INTO admission_login_contract.service_admissions SELECT tenant, principal, request_source, idempotency_key, specification_digest, input_revision, run_id FROM admission_login_contract.service_admissions WHERE false",
+        "UPDATE admission_login_contract.service_admissions SET principal=principal WHERE false",
+        "UPDATE admission_login_contract.runs SET id=DEFAULT WHERE false",
+        "UPDATE admission_login_contract.attempts SET settled=settled WHERE false",
+        "UPDATE admission_login_contract.budget_accounts SET used=used WHERE false",
+    ] {
+        for login in [&direct, &api_pool] {
+            let error = sqlx::query(statement).execute(login).await.unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("42501"),
+                "{statement}",
+            );
+        }
+    }
     let direct_run: RunRef =
         json(http_submit(&direct_app, &submission("direct", "first")).await).await;
-    let api_runtime = PgStore::connect(api_pool.clone(), schema, capacity.clone())
-        .await
-        .unwrap();
-    let api_store = Store::connect(api_pool.clone(), schema, capacity)
+    let api_store = Store::connect(api_pool.clone(), schema, capacity.clone())
         .await
         .unwrap();
     let app = Service::new(
@@ -1936,6 +2111,14 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
     .await;
     assert_eq!(direct_status.phase, Phase::Canceled as i32);
 
+    let mut stale = direct
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .unwrap();
+    sqlx::query("SELECT count(*) FROM admission_login_contract.runs")
+        .execute(&mut *stale)
+        .await
+        .unwrap();
     let request = submission("restricted", "first");
     let run: RunRef = json(http_submit(&app, &request).await).await;
     assert_eq!(json::<RunRef>(http_submit(&app, &request).await).await, run);
@@ -1943,6 +2126,63 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         tenant: "tenant".into(),
         id: run.run_id.clone(),
     };
+
+    let operation = "SELECT admission_login_contract.cancel_run($1,$2,$3,$4)";
+    for (tenant, principal, source) in [
+        ("other", "principal", "source"),
+        ("tenant", "other", "source"),
+        ("tenant", "principal", "other"),
+    ] {
+        for login in [&direct, &api_pool] {
+            let error = sqlx::query(operation)
+                .bind(tenant)
+                .bind(&handle.id)
+                .bind(principal)
+                .bind(source)
+                .execute(login)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("RT002")
+            );
+        }
+    }
+    assert_eq!(
+        runtime.get(&handle).await.unwrap().state,
+        runtrell::RunState::Queued
+    );
+
+    let (spec, fingerprint, specification_digest, revision): (serde_json::Value, String, String, String) =
+        sqlx::query_as("SELECT r.request_spec, r.request_fingerprint, a.specification_digest, a.input_revision
+                       FROM admission_login_contract.runs r JOIN admission_login_contract.service_admissions a
+                       ON (r.tenant,r.id)=(a.tenant,a.run_id) WHERE r.id=$1")
+        .bind(&handle.id).fetch_one(&pool).await.unwrap();
+    let admit = |key: &'static str| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT admission_login_contract.admit_run($1,$1,$2,NULL,'source',$3,$4,$5,0)",
+        )
+        .bind(spec.clone())
+        .bind(fingerprint.clone())
+        .bind(key)
+        .bind(specification_digest.clone())
+        .bind(revision.clone())
+    };
+    assert_eq!(
+        admit("restricted").fetch_one(&direct).await.unwrap(),
+        handle.id
+    );
+    let full = admit("overflow").fetch_one(&api_pool).await.unwrap_err();
+    assert_eq!(
+        full.as_database_error().unwrap().code().as_deref(),
+        Some("RT001")
+    );
+    let stale_write = admit("stale").fetch_one(&mut *stale).await.unwrap_err();
+    assert_eq!(
+        stale_write.as_database_error().unwrap().code().as_deref(),
+        Some("40001")
+    );
+    stale.rollback().await.unwrap();
 
     let runs = "admission_login_contract.runs";
     let restricted: bool = sqlx::query_scalar(
@@ -1960,7 +2200,7 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
     let mut child_spec = RunSpec::new("tenant", "child", account, "input");
     child_spec.parent = Some(handle.clone());
     child_spec.transcript = runtrell::TranscriptPolicy::PurgeOnFailure;
-    let child = api_runtime.start(child_spec).await.unwrap();
+    let child = runtime.start(child_spec).await.unwrap();
     let cancel_path = format!("/v1/runs/{}:cancel", run.run_id);
     let canceled: RunStatus = json(
         http_request(
@@ -1997,8 +2237,63 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         .await
     );
     let data = runtrell::data::DataStore::memory(runtrell::data::StoragePolicy::default());
-    api_runtime.erase_run(&handle, &data, 0).await.unwrap();
-    api_runtime.erase_run(&handle, &data, 0).await.unwrap();
+    sqlx::query("SELECT admission_login_contract.request_service_erasure($1,$2,$3,$4)")
+        .bind(&handle.tenant)
+        .bind(&handle.id)
+        .bind("principal")
+        .bind("source")
+        .execute(&api_pool)
+        .await
+        .unwrap();
+    let eraser_pool = admission_pool(&pool, "payload_cleanup").await;
+    grant_payload_cleanup(&pool, schema, "payload_cleanup").await;
+    grant_documented_role(
+        &pool,
+        schema,
+        "trusted_dispatch",
+        "#### Worker grants",
+        "runtime_worker",
+    )
+    .await;
+    let worker_pool = admission_pool(&pool, "trusted_dispatch").await;
+    let worker = PgStore::connect(worker_pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let eraser = PgStore::connect(eraser_pool.clone(), schema, capacity)
+        .await
+        .unwrap();
+    assert!(matches!(
+        eraser.erase_staged_payloads(&handle, &data).await,
+        Err(runtrell::Error::Pending(_))
+    ));
+    worker.stage_erasure(&handle, 0).await.unwrap();
+    check_documented_privileges(&worker_pool, schema, 1).await;
+    check_documented_privileges(&eraser_pool, schema, 2).await;
+    for (login, targets) in [
+        (&direct, None),
+        (&api_pool, None),
+        (&worker_pool, None),
+        (&eraser_pool, None),
+        (&eraser_pool, Some(serde_json::json!([handle]))),
+    ] {
+        let error = sqlx::query("SELECT admission_login_contract.finish_run_erasure($1,$2,$3)")
+            .bind(&handle.tenant)
+            .bind(&handle.id)
+            .bind(targets)
+            .execute(login)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("42501")
+        );
+    }
+    assert_eq!(
+        runtime.erasure_status(&handle).await.unwrap(),
+        Some(runtrell_postgres::RunErasureState::Pending)
+    );
+    eraser.erase_staged_payloads(&handle, &data).await.unwrap();
+    eraser.erase_staged_payloads(&handle, &data).await.unwrap();
     assert_eq!(
         runtime.erasure_status(&handle).await.unwrap(),
         Some(runtrell_postgres::RunErasureState::Done)
@@ -2028,7 +2323,16 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         1
     );
     transaction.commit().await.unwrap();
-    api_runtime.erase_run(&second, &data, 0).await.unwrap();
+    sqlx::query("SELECT admission_login_contract.request_service_erasure($1,$2,$3,$4)")
+        .bind(&second.tenant)
+        .bind(&second.id)
+        .bind("principal")
+        .bind("source")
+        .execute(&api_pool)
+        .await
+        .unwrap();
+    worker.stage_erasure(&second, 0).await.unwrap();
+    eraser.erase_staged_payloads(&second, &data).await.unwrap();
     let completion: Option<String> =
         sqlx::query_scalar(&format!("SELECT completion FROM {runs} WHERE id=$1"))
             .bind(&second.id)
@@ -2037,13 +2341,42 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
             .unwrap();
     assert!(completion.is_none());
 
+    let working: RunRef = json(http_submit(&app, &submission("working", "first")).await).await;
+    let working = RunHandle {
+        tenant: "tenant".into(),
+        id: working.run_id,
+    };
+    let claim = worker.claim(&working, "dispatch", 1, 10).await.unwrap();
+    let dispatch = runtrell::DispatchRequest::new(
+        "tool",
+        runtrell::OperationKind::Tool,
+        "fake",
+        serde_json::json!({}),
+        Amount::new(10, 10),
+    );
+    let attempt = worker.begin(&claim, dispatch, 1).await.unwrap();
+    worker.mark_sent(&claim, &attempt.id, 1).await.unwrap();
+    sqlx::query(operation)
+        .bind(&working.tenant)
+        .bind(&working.id)
+        .bind("principal")
+        .bind("source")
+        .execute(&api_pool)
+        .await
+        .unwrap();
+    let record = runtime.get(&working).await.unwrap();
+    assert_eq!(record.stop, runtrell::Progress::Pending);
+    assert_eq!(record.cleanup, runtrell::Progress::Pending);
+
     drop(app);
     drop(direct_app);
+    eraser_pool.close().await;
+    worker_pool.close().await;
     api_pool.close().await;
     direct.close().await;
     sqlx::raw_sql(
         "DROP SCHEMA admission_login_contract CASCADE;
-         DROP ROLE direct_reception, inherited_reception, reception_rights, extra_rights, trusted_dispatch;",
+         DROP ROLE direct_reception, inherited_reception, reception_rights, extra_rights, trusted_dispatch, payload_cleanup;",
     )
     .execute(&pool)
     .await

@@ -21,6 +21,9 @@ pub fn storage_error<E: StdError + 'static>(operation: &'static str, error: E) -
     tracing::error!(target: "runtrell_postgres::storage", operation, sqlstate, class, %correlation_id, "storage failure");
     match sqlstate.as_str() {
         "53400" => Error::StorageByteLimit,
+        "RT001" => Error::Backpressure,
+        "RT002" => Error::NotFound,
+        "RT003" => Error::Pending("Run erasure".into()),
         _ if is_transient(sqlx, &sqlstate) => Error::TransientStorage,
         _ => Error::Storage,
     }

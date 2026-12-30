@@ -9,6 +9,7 @@ CREATE TABLE {{schema}}.runs (
     id text GENERATED ALWAYS AS (handle->>'id') STORED NOT NULL,
     spec jsonb NOT NULL,
     request_spec jsonb NOT NULL,
+    request_fingerprint text NOT NULL,
     service_root boolean NOT NULL,
     principal text GENERATED ALWAYS AS (spec->>'principal') STORED NOT NULL,
     request_key text GENERATED ALWAYS AS (spec->>'request_key') STORED NOT NULL,
@@ -311,103 +312,268 @@ FOR EACH ROW
 WHEN (NOT (OLD.state ? 'Terminal') AND NEW.state ? 'Terminal')
 EXECUTE FUNCTION {{schema}}.clear_terminal_service_wait();
 
--- Admission can create an initial row. The caller never supplies lifecycle
--- fields, even when it is the owner or a worker using the same entry point.
-CREATE FUNCTION {{schema}}.admit_run(requested jsonb) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+
+CREATE TABLE {{schema}}.service_admission_gate (
+    singleton boolean PRIMARY KEY CHECK (singleton)
+);
+INSERT INTO {{schema}}.service_admission_gate VALUES (true);
+
+-- Internal entry point shared by service receipts and trusted embedded hosts.
+CREATE FUNCTION {{schema}}.create_service_run(
+    requested jsonb, effective jsonb, fingerprint text, phase_digest text, source text, ready_at numeric
+) RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    initial_sequence numeric := (requested->>'sequence')::numeric;
-    session_id text := requested->'spec'->>'session';
+    target_tenant text := requested->>'tenant';
+    target_principal text := requested->>'principal';
+    target_id text := gen_random_uuid()::text;
+    session_id text := requested->>'session';
+    session_key text;
+    next_sequence numeric := 0;
+    limits jsonb;
+    occupancy record;
+    permit record;
+    selected bigint;
+    queue_key text := target_tenant || ':' || target_id;
 BEGIN
-    IF NOT COALESCE(
-        (session_id IS NULL AND initial_sequence = 0) OR (session_id IS NOT NULL AND initial_sequence > 0),
-        false
-    ) THEN
-        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'invalid Run admission sequence';
+    IF NULLIF(target_tenant, '') IS NULL OR target_principal IS NULL
+       OR NULLIF(requested->>'request_key', '') IS NULL OR NULLIF(source, '') IS NULL
+       OR requested->>'parent' IS NOT NULL
+       OR (requested - 'completion') IS DISTINCT FROM (effective - 'completion')
+       OR NOT COALESCE((requested->'scheduling'->>'weight')::numeric > 0, false)
+       OR (requested->'budget'->'Wait'->>'until')::numeric = 0
+       OR (requested->'budget'->'Shrink'->>'min_output_budget_tokens')::numeric = 0 THEN
+        RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'invalid service Run';
+    END IF;
+    PERFORM FROM {{schema}}.budget_accounts WHERE id = requested->>'account' AND tenant = target_tenant;
+    IF NOT FOUND THEN
+        IF EXISTS (SELECT FROM {{schema}}.budget_accounts WHERE id = requested->>'account') THEN
+            RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'invalid service account';
+        END IF;
+        RAISE EXCEPTION USING ERRCODE = 'RT002', MESSAGE = 'service account not found';
+    END IF;
+    -- A write fence also rejects stale snapshots under REPEATABLE READ.
+    UPDATE {{schema}}.service_admission_gate SET singleton = true;
+    SELECT capacity INTO STRICT limits FROM {{schema}}.schema_config WHERE singleton;
+    SELECT count(*) AS total, count(*) FILTER (WHERE s.tenant = target_tenant) AS tenant,
+           count(*) FILTER (WHERE s.tenant = target_tenant AND r.principal = target_principal) AS principal
+    INTO occupancy
+    FROM {{schema}}.service_runs s JOIN {{schema}}.runs r ON (r.tenant,r.id) = (s.tenant,s.run_id)
+    WHERE NOT (r.state ? 'Terminal') OR r.stop IN ('"Pending"','"Unknown"')
+       OR r.cleanup IN ('"Pending"','"Unknown"') OR r.settlement IN ('"Pending"','"Unknown"');
+    IF occupancy.total >= (limits->>'queue')::bigint
+       OR occupancy.tenant >= (limits->>'tenant_queue')::bigint
+       OR occupancy.principal >= (limits->>'service_principal_queue')::bigint THEN
+        RAISE EXCEPTION USING ERRCODE = 'RT001', MESSAGE = 'service admission limit reached';
+    END IF;
+    IF session_id IS NOT NULL THEN
+        session_key := octet_length(target_tenant) || ':' || target_tenant || session_id;
+        INSERT INTO {{schema}}.sessions(key) VALUES (session_key) ON CONFLICT DO NOTHING;
+        UPDATE {{schema}}.sessions SET sequence = sequence + 1
+        WHERE key = session_key AND context_revision = (requested->>'context_revision')::numeric
+        RETURNING sequence INTO next_sequence;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION USING ERRCODE = '23505', MESSAGE = 'service session revision changed';
+        END IF;
     END IF;
     INSERT INTO {{schema}}.runs (
-        handle, spec, request_spec, service_root, schema, revision, sequence,
+        handle, spec, request_spec, request_fingerprint, service_root, schema, revision, sequence,
         generation, state, stop, cleanup, settlement, delivery, phase
-    )
-    SELECT requested->'handle', requested->'spec', requested->'request_spec',
-           (requested->>'service_root')::boolean, 1, 0, initial_sequence,
-           0, '"Queued"', '"NotRequired"', '"NotRequired"', '"NotRequired"', '"None"',
-           CASE WHEN requested->'phase'->>'request_digest' IS NOT NULL THEN
-               jsonb_build_object('request_digest', requested->'phase'->>'request_digest', 'seals', '[]'::jsonb)
-           END;
+    ) VALUES (
+        jsonb_build_object('tenant', target_tenant, 'id', target_id), effective, requested,
+        fingerprint, true, 1, 0, next_sequence, 0,
+        '"Queued"', '"NotRequired"', '"NotRequired"', '"NotRequired"', '"None"',
+        CASE WHEN phase_digest IS NOT NULL THEN jsonb_build_object('request_digest', phase_digest, 'seals', '[]'::jsonb) END
+    );
+    INSERT INTO {{schema}}.queue_tenants(tenant) VALUES (target_tenant) ON CONFLICT DO NOTHING;
+    INSERT INTO {{schema}}.queue_entries(key, tenant, scheduling, deadline)
+    VALUES (queue_key, target_tenant, effective->'scheduling',
+            COALESCE((effective->>'deadline')::numeric, 18446744073709551615));
+    -- Service roots share the ordinary queue's permits with embedded Runs.
+    FOR permit IN SELECT * FROM (VALUES
+        ('q:global', (limits->>'queue')::bigint),
+        ('q:' || to_json(target_tenant)::text, (limits->>'tenant_queue')::bigint)
+    ) AS scopes(name, capacity)
+    LOOP
+        INSERT INTO {{schema}}.capacity_slots(scope, ordinal)
+        SELECT permit.name, n FROM generate_series(1, permit.capacity) n
+        WHERE NOT EXISTS (SELECT FROM {{schema}}.capacity_slots WHERE scope = permit.name AND ordinal = n)
+        ON CONFLICT DO NOTHING;
+        IF EXISTS (SELECT FROM {{schema}}.capacity_slots
+                   WHERE scope = permit.name AND ordinal > permit.capacity AND holder IS NOT NULL) THEN
+            PERFORM pg_advisory_xact_lock(hashtextextended('{{schema}}:capacity:' || permit.name, 0));
+            IF (SELECT count(*) FROM {{schema}}.capacity_slots WHERE scope = permit.name AND holder IS NOT NULL)
+                >= permit.capacity THEN
+                RAISE EXCEPTION USING ERRCODE = 'RT001', MESSAGE = 'queue permit unavailable';
+            END IF;
+        END IF;
+        SELECT ordinal INTO selected FROM {{schema}}.capacity_slots
+        WHERE scope = permit.name AND ordinal <= permit.capacity AND holder IS NULL
+        ORDER BY ordinal FOR UPDATE SKIP LOCKED LIMIT 1;
+        IF NOT FOUND THEN
+            SELECT ordinal INTO selected FROM {{schema}}.capacity_slots
+            WHERE scope = permit.name AND ordinal <= permit.capacity AND holder IS NULL
+            ORDER BY ordinal FOR UPDATE LIMIT 1;
+        END IF;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION USING ERRCODE = 'RT001', MESSAGE = 'queue permit unavailable';
+        END IF;
+        UPDATE {{schema}}.capacity_slots SET holder = 'queue:' || queue_key
+        WHERE scope = permit.name AND ordinal = selected;
+    END LOOP;
+    INSERT INTO {{schema}}.service_runs(tenant, run_id, source, ready_at)
+    VALUES (target_tenant, target_id, source, ready_at);
+    PERFORM pg_notify('runtrell_service_ready', '{{schema}}');
+    RETURN target_id;
 END
 $$;
-REVOKE ALL ON FUNCTION {{schema}}.admit_run(jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION {{schema}}.create_service_run(jsonb, jsonb, text, text, text, numeric) FROM PUBLIC;
 
-CREATE FUNCTION {{schema}}.cancel_run(
-    target_tenant text, target_id text, reason text, pending boolean, purge jsonb
-) RETURNS void
+CREATE TABLE {{schema}}.run_erasure_requests (
+    tenant text NOT NULL,
+    run_id text NOT NULL,
+    targets jsonb NOT NULL CHECK (jsonb_typeof(targets) = 'array'),
+    PRIMARY KEY (tenant, run_id),
+    FOREIGN KEY (tenant, run_id) REFERENCES {{schema}}.runs(tenant, id) ON DELETE CASCADE
+);
+
+-- Lock parents before discovering children. Child admission uses the same
+-- parent lock, so a child cannot be inserted behind the traversal.
+CREATE FUNCTION {{schema}}.lock_run_tree(target_tenant text, target_id text) RETURNS jsonb
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    targets jsonb := jsonb_build_array(jsonb_build_object('tenant', target_tenant, 'id', target_id));
+    current_handle jsonb;
+    children jsonb;
+    position integer := 0;
+BEGIN
+    WHILE position < jsonb_array_length(targets) LOOP
+        current_handle := targets->position;
+        PERFORM FROM {{schema}}.runs WHERE (tenant,id) = (current_handle->>'tenant', current_handle->>'id')
+        FOR NO KEY UPDATE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION USING ERRCODE = 'RT002', MESSAGE = 'Run not found';
+        END IF;
+        SELECT jsonb_agg(handle ORDER BY tenant, id) INTO children
+        FROM {{schema}}.runs WHERE (parent_tenant,parent_id) = (current_handle->>'tenant', current_handle->>'id');
+        targets := targets || COALESCE(children, '[]');
+        position := position + 1;
+    END LOOP;
+    RETURN targets;
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.lock_run_tree(text, text) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.request_run_erasure(target_tenant text, target_id text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    progress jsonb := CASE WHEN pending THEN '"Pending"'::jsonb ELSE '"NotRequired"'::jsonb END;
+    targets jsonb;
 BEGIN
-    UPDATE {{schema}}.runs r SET
-        state = jsonb_build_object('Terminal', jsonb_build_object('Cancelled', reason)),
-        cancel = reason, stop = progress, cleanup = progress, revision = r.revision + 1,
-        spec = CASE WHEN purge IS NULL THEN r.spec ELSE purge->'spec' END,
-        request_spec = CASE WHEN purge IS NULL THEN r.request_spec ELSE purge->'request_spec' END,
-        phase = CASE WHEN purge IS NULL THEN r.phase ELSE NULLIF(purge->'phase', 'null') END,
-        transcript_purge = CASE WHEN purge IS NULL THEN r.transcript_purge ELSE
-            jsonb_build_object('request', purge->'transcript_purge'->>'request', 'completion', NULL, 'at', NULL) END,
-        checkpoint = CASE WHEN purge IS NULL THEN r.checkpoint END,
-        output = CASE WHEN purge IS NULL THEN r.output END,
-        receipt = CASE WHEN purge IS NULL THEN r.receipt END
-    WHERE (r.tenant, r.id) = (target_tenant, target_id)
-        AND r.erasure IS NULL AND NOT (r.state ? 'Terminal') AND reason IS NOT NULL
-        AND (purge IS NULL OR (
-            NOT pending AND r.spec->>'transcript' IN ('purge_on_failure', 'purge_on_terminal')
-            AND r.settlement IN ('"NotRequired"', '"Confirmed"') AND r.transcript_purge IS NULL
-            AND purge->'spec'->>'input' = '' AND purge->'request_spec'->>'input' = ''
-            AND ((purge->'spec') - ARRAY['input', 'images', 'continuation', 'completion', 'phases'])::text
-                = (r.spec - ARRAY['input', 'images', 'continuation', 'completion', 'phases'])::text
-            AND ((purge->'request_spec') - ARRAY['input', 'images', 'continuation', 'completion', 'phases'])::text
-                = (r.request_spec - ARRAY['input', 'images', 'continuation', 'completion', 'phases'])::text
-            AND NULLIF(purge->'phase', 'null')::text IS NOT DISTINCT FROM (
-                CASE WHEN r.phase IS NOT NULL THEN jsonb_set(r.phase, '{seals}', (
-                    SELECT COALESCE(jsonb_agg(
-                        jsonb_set(jsonb_set(seal, '{output}', 'null'), '{receipt,diagnostics}', '[]')
-                        ORDER BY ordinal), '[]')
-                    FROM jsonb_array_elements(r.phase->'seals') WITH ORDINALITY AS items(seal, ordinal)
-                )) END
-            )::text
-        ));
-    IF NOT FOUND THEN
-        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'invalid Run cancellation';
+    targets := {{schema}}.lock_run_tree(target_tenant, target_id);
+    IF EXISTS (
+        SELECT FROM jsonb_array_elements(targets) item
+        JOIN {{schema}}.runs r ON (r.tenant,r.id) = (item->>'tenant',item->>'id')
+        WHERE NOT (r.state ? 'Terminal')
+    ) THEN
+        RAISE EXCEPTION USING ERRCODE = 'RT003', MESSAGE = 'Run tree has unfinished Runs';
     END IF;
+    INSERT INTO {{schema}}.run_erasure_requests(tenant, run_id, targets)
+    VALUES (target_tenant, target_id, targets) ON CONFLICT (tenant,run_id) DO NOTHING;
+    RETURN (SELECT e.targets FROM {{schema}}.run_erasure_requests e
+            WHERE (e.tenant,e.run_id) = (target_tenant,target_id));
 END
 $$;
-REVOKE ALL ON FUNCTION {{schema}}.cancel_run(text, text, text, boolean, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION {{schema}}.request_run_erasure(text, text) FROM PUBLIC;
 
-CREATE FUNCTION {{schema}}.erase_run(target_tenant text, target_id text, scrubbed_spec jsonb)
+-- The payload executor locks and reads the saved targets before scrubbing.
+CREATE FUNCTION {{schema}}.lock_erasure_targets(target_tenant text, target_id text) RETURNS SETOF jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    saved jsonb;
+BEGIN
+    SELECT targets INTO saved FROM {{schema}}.run_erasure_requests e
+    WHERE (e.tenant,e.run_id) = (target_tenant,target_id);
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'RT002', MESSAGE = 'erasure request not found';
+    END IF;
+    IF {{schema}}.lock_run_tree(target_tenant, target_id) IS DISTINCT FROM saved THEN
+        RAISE EXCEPTION USING ERRCODE = 'RT003', MESSAGE = 'Run erasure targets changed';
+    END IF;
+    RETURN QUERY SELECT to_jsonb(r) FROM jsonb_array_elements(saved) WITH ORDINALITY AS items(handle, ordinal)
+      JOIN {{schema}}.runs r ON (r.tenant,r.id) = (items.handle->>'tenant',items.handle->>'id')
+      ORDER BY ordinal;
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.lock_erasure_targets(text, text) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.stage_run_erasure(target_tenant text, target_id text, scrubbed_spec jsonb)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-    IF scrubbed_spec IS NULL THEN
-        UPDATE {{schema}}.runs SET erasure = 'done'
-        WHERE (tenant, id) = (target_tenant, target_id) AND erasure = 'pending';
-    ELSE
-        UPDATE {{schema}}.runs r SET erasure = 'pending', spec = scrubbed_spec,
-            request_spec = scrubbed_spec, owner = NULL, state = '{"Terminal":{"Cancelled":"erased"}}',
-            checkpoint = NULL, transcript_purge = NULL, phase = NULL, cancel = NULL,
-            delivery = '"None"', output = NULL, receipt = NULL, completion = NULL
-        WHERE (r.tenant, r.id) = (target_tenant, target_id)
-            AND r.erasure IS NULL AND r.state ? 'Terminal'
-            AND r.stop IN ('"NotRequired"', '"Confirmed"')
-            AND r.cleanup IN ('"NotRequired"', '"Confirmed"')
-            AND r.settlement IN ('"NotRequired"', '"Confirmed"')
-            AND scrubbed_spec->>'input' = ''
-            AND (scrubbed_spec->>'tenant', scrubbed_spec->>'principal', scrubbed_spec->>'request_key',
-                 scrubbed_spec->>'account') = (r.spec->>'tenant', r.principal, r.request_key, r.account)
-            AND scrubbed_spec->'parent' IS NOT DISTINCT FROM r.spec->'parent'
-            AND scrubbed_spec->'session' IS NOT DISTINCT FROM r.spec->'session';
-    END IF;
+    UPDATE {{schema}}.runs r SET erasure = 'pending', spec = scrubbed_spec,
+        request_spec = scrubbed_spec, owner = NULL, state = '{"Terminal":{"Cancelled":"erased"}}',
+        checkpoint = NULL, transcript_purge = NULL, phase = NULL, cancel = NULL,
+        delivery = '"None"', output = NULL, receipt = NULL, completion = NULL
+    WHERE (r.tenant, r.id) = (target_tenant, target_id)
+        AND r.erasure IS NULL AND r.state ? 'Terminal'
+        AND r.stop IN ('"NotRequired"', '"Confirmed"')
+        AND r.cleanup IN ('"NotRequired"', '"Confirmed"')
+        AND r.settlement IN ('"NotRequired"', '"Confirmed"')
+        AND scrubbed_spec->>'input' = ''
+        AND (scrubbed_spec->>'tenant', scrubbed_spec->>'principal', scrubbed_spec->>'request_key',
+             scrubbed_spec->>'account') = (r.spec->>'tenant', r.principal, r.request_key, r.account)
+        AND scrubbed_spec->'parent' IS NOT DISTINCT FROM r.spec->'parent'
+        AND scrubbed_spec->'session' IS NOT DISTINCT FROM r.spec->'session'
+        AND EXISTS (SELECT FROM {{schema}}.run_erasure_requests e WHERE e.targets @> jsonb_build_array(r.handle));
     IF NOT FOUND THEN
-        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'invalid Run erasure';
+        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'invalid Run erasure stage';
     END IF;
 END
 $$;
-REVOKE ALL ON FUNCTION {{schema}}.erase_run(text, text, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION {{schema}}.stage_run_erasure(text, text, jsonb) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.ready_erasure_targets(target_tenant text, target_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    saved jsonb;
+    has_pending boolean;
+    has_unstaged boolean;
+BEGIN
+    SELECT targets INTO saved FROM {{schema}}.run_erasure_requests e
+    WHERE (e.tenant,e.run_id) = (target_tenant,target_id);
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'RT002', MESSAGE = 'erasure request not found';
+    END IF;
+    SELECT bool_or(r.erasure = 'pending'), bool_or(r.erasure IS NULL)
+    INTO has_pending, has_unstaged
+    FROM jsonb_array_elements(saved) item
+    JOIN {{schema}}.runs r ON (r.tenant,r.id) = (item->>'tenant',item->>'id');
+    IF has_unstaged THEN
+        RAISE EXCEPTION USING ERRCODE = 'RT003', MESSAGE = 'Run erasure has not been staged';
+    END IF;
+    RETURN CASE WHEN has_pending THEN saved END;
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.ready_erasure_targets(text, text) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.finish_run_erasure(target_tenant text, target_id text, erased_targets jsonb)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    saved jsonb;
+BEGIN
+    SELECT targets INTO saved FROM {{schema}}.run_erasure_requests e
+    WHERE (e.tenant,e.run_id) = (target_tenant,target_id);
+    IF saved IS NULL OR saved IS DISTINCT FROM erased_targets THEN
+        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'erasure targets do not match';
+    END IF;
+    IF {{schema}}.lock_run_tree(target_tenant, target_id) IS DISTINCT FROM saved OR EXISTS (
+        SELECT FROM jsonb_array_elements(saved) item
+        JOIN {{schema}}.runs r ON (r.tenant,r.id) = (item->>'tenant',item->>'id')
+        WHERE r.erasure IS NULL
+    ) THEN
+        RAISE EXCEPTION USING ERRCODE = 'RT003', MESSAGE = 'Run erasure has not been staged';
+    END IF;
+    UPDATE {{schema}}.runs r SET erasure = 'done'
+    FROM jsonb_array_elements(saved) item
+    WHERE (r.tenant,r.id) = (item->>'tenant',item->>'id') AND r.erasure = 'pending';
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.finish_run_erasure(text, text, jsonb) FROM PUBLIC;
