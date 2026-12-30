@@ -5,7 +5,7 @@ use runtrell_testkit::SendBody;
 use serde_json::{Value, json};
 
 #[tokio::test]
-#[ignore = "requires Linux Docker, an Ubuntu worker image and PostgreSQL 18"]
+#[ignore = "requires Linux Docker, an Ubuntu worker image and disposable PostgreSQL"]
 async fn lost_owner_receipt_is_recovered_from_another_container() {
     let pool = pool().await;
     let schema = format!("receipt_oci_{}", uuid::Uuid::new_v4().simple());

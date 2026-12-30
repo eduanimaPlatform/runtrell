@@ -118,6 +118,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0011_late_result_rejection.sql"),
     include_str!("../migrations/0012_service_capacity_wait.sql"),
     include_str!("../migrations/0013_send_worker.sql"),
+    include_str!("../migrations/0014_function_search_path.sql"),
 ];
 
 impl PgStore {

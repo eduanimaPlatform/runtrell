@@ -1535,6 +1535,98 @@ async fn failed_service_ddl_rolls_back_runtime_initialization() {
 }
 
 #[tokio::test]
+async fn installed_functions_pin_the_search_path() {
+    let pool = runtrell_postgres::pool_options()
+        .connect(
+            &std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("disposable PostgreSQL required"),
+        )
+        .await
+        .unwrap();
+    let schema = "runtime_function_paths";
+    Store::initialize(pool.clone(), schema, Capacity::default())
+        .await
+        .unwrap();
+    let functions: Vec<(String, Option<Vec<String>>)> = sqlx::query_as(
+        "SELECT p.oid::regprocedure::text, p.proconfig
+         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = $1
+         ORDER BY 1",
+    )
+    .bind(schema)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(!functions.is_empty());
+    for (name, settings) in functions {
+        // Initialization enables quote_all_identifiers, which can quote both names.
+        assert!(
+            settings.iter().flatten().any(|setting| matches!(
+                setting.as_str(),
+                "search_path=pg_catalog, pg_temp" | r#"search_path="pg_catalog", "pg_temp""#
+            )),
+            "{name} must have the fixed search path: {settings:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn service_event_sequence_uses_postgresql_addition() {
+    let pool = runtrell_postgres::pool_options()
+        .connect(
+            &std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("disposable PostgreSQL required"),
+        )
+        .await
+        .unwrap();
+    let schema = "runtime_event_sequence";
+    let capacity = Capacity::default();
+    let store = Store::initialize(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let runtime = PgStore::connect(pool.clone(), schema, capacity)
+        .await
+        .unwrap();
+    let account = runtime
+        .create_account("tenant", Amount::default(), None)
+        .await
+        .unwrap();
+    let app = Service::new(store, FixturePolicy { account }).http();
+    let response = http_submit(&app, &submission("event-sequence", "first")).await;
+    let reference: RunRef = json(response).await;
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE SCHEMA fixture_arithmetic;
+         CREATE FUNCTION fixture_arithmetic.add(bigint, integer) RETURNS bigint
+         LANGUAGE sql IMMUTABLE AS 'SELECT 42::bigint';
+         CREATE OPERATOR fixture_arithmetic.+ (
+             FUNCTION = fixture_arithmetic.add, LEFTARG = bigint, RIGHTARG = integer
+         );
+         SET LOCAL search_path = fixture_arithmetic, pg_catalog;",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let caller_addition: i64 = sqlx::query_scalar("SELECT 1::bigint + 1")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(caller_addition, 42);
+    sqlx::query("UPDATE runtime_event_sequence.runs SET cancel = 'test' WHERE id = $1")
+        .bind(&reference.run_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let sequences: Vec<i64> = sqlx::query_scalar(
+        "SELECT sequence FROM runtime_event_sequence.service_events WHERE run_id = $1 ORDER BY sequence",
+    )
+    .bind(&reference.run_id)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(sequences, [1, 2]);
+}
+
+#[tokio::test]
 async fn service_connect_requires_an_installed_service_definition() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
         .expect("use the disposable PostgreSQL test runner");

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Disposable PostgreSQL and two isolated OCI processes. Run the ignored
 //! process-loss tests on a Linux Docker host with the selected Ubuntu image.
+//! Set RUNTRELL_OCI_POSTGRES_MAJOR to 16 for PostgreSQL 16. CI defaults to 18.
 #![cfg(target_os = "linux")]
 use runtrell::data::{
     Access, ArtifactRef, ArtifactSpec, ArtifactStore, DataClass, DataStore, Namespace,
@@ -68,6 +69,8 @@ impl Container {
                 "-e",
                 "RUNTRELL_TEST_DATABASE_URL",
                 "-e",
+                "RUNTRELL_OCI_POSTGRES_MAJOR",
+                "-e",
                 &format!("RT_TEST_SCHEMA={schema}"),
                 "-e",
                 &format!("RT_TEST_MODE={mode}"),
@@ -124,16 +127,21 @@ async fn pool() -> sqlx::PgPool {
         .fetch_one(&pool)
         .await
         .unwrap();
+    let expected = match std::env::var("RUNTRELL_OCI_POSTGRES_MAJOR").as_deref() {
+        Ok("16") => 16,
+        Ok("18") | Err(std::env::VarError::NotPresent) => 18,
+        _ => panic!("RUNTRELL_OCI_POSTGRES_MAJOR must be 16 or 18"),
+    };
     assert_eq!(
         version / 10_000,
-        18,
+        expected,
         "unexpected PostgreSQL version {version}"
     );
     pool
 }
 
 #[tokio::test]
-#[ignore = "requires Linux Docker, an Ubuntu worker image and PostgreSQL 18"]
+#[ignore = "requires Linux Docker, an Ubuntu worker image and disposable PostgreSQL"]
 async fn killed_owner_is_replaced_in_another_container() {
     let pool = pool().await;
     let schema = format!("service_oci_{}", uuid::Uuid::new_v4().simple());

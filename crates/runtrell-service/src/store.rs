@@ -21,6 +21,7 @@ pub struct Store {
 const MIGRATIONS: &[&str] = &[
     include_str!("storage.sql"),
     include_str!("storage_byte_limit.sql"),
+    include_str!("storage_function_search_path.sql"),
 ];
 
 impl Store {

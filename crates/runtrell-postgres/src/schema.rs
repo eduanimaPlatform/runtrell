@@ -122,15 +122,17 @@ async fn catalog(
     relations: Option<&[String]>,
     operation: &'static str,
 ) -> Result<(Vec<String>, String)> {
-    let (relations, fingerprint, public_security_definer_execute) =
-        sqlx::query_as::<_, (Vec<String>, String, bool)>(include_str!("schema_definition.sql"))
-            .bind(schema)
-            .bind(relations)
-            .fetch_one(conn)
-            .await
-            .map_err(|e| storage(operation, e))?;
-    if public_security_definer_execute {
-        return Err(incompatible());
+    let (relations, fingerprint, rejection) = sqlx::query_as::<
+        _,
+        (Vec<String>, String, Option<String>),
+    >(include_str!("schema_definition.sql"))
+    .bind(schema)
+    .bind(relations)
+    .fetch_one(conn)
+    .await
+    .map_err(|e| storage(operation, e))?;
+    if let Some(reason) = rejection {
+        return Err(Error::Unsupported(reason));
     }
     Ok((relations, fingerprint))
 }

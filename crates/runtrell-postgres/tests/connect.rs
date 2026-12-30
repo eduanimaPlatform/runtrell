@@ -718,6 +718,96 @@ fn schema_definition_drift_is_refused() {
 }
 
 #[test]
+fn initialize_refuses_untracked_column_and_expression_dependencies() {
+    for definition in [
+        "value {host}.positive",
+        "value {host}.positive[]",
+        "value int DEFAULT {host}.constant()",
+        "value int CHECK (value <= {host}.constant())",
+        "value int CHECK (value <= (1::{host}.positive)::int)",
+    ] {
+        run(|env| async move {
+            let host = format!("{}_host", env.schema);
+            sqlx::raw_sql(&format!(
+                "CREATE SCHEMA {host};
+                 CREATE DOMAIN {host}.positive AS int CHECK (VALUE > 0);
+                 CREATE FUNCTION {host}.constant() RETURNS int LANGUAGE sql AS 'SELECT 1';"
+            ))
+            .execute(&env.admin)
+            .await
+            .unwrap();
+            let extension = format!(
+                "CREATE TABLE {{{{schema}}}}.extension_table ({})",
+                definition.replace("{host}", &host)
+            );
+            assert_eq!(
+                PgStore::initialize_with_migrations(
+                    env.admin.clone(),
+                    &env.schema,
+                    capacity(7),
+                    &[&extension],
+                )
+                .await
+                .err(),
+                Some(Error::Unsupported(
+                    "postgres schema: user-defined column type or expression dependency".into()
+                )),
+                "{definition}"
+            );
+            env
+        });
+    }
+}
+
+#[test]
+fn initialize_refuses_aggregates_with_a_schema_error() {
+    run(|env| async move {
+        let result = PgStore::initialize_with_migrations(
+            env.admin.clone(),
+            &env.schema,
+            capacity(7),
+            &["CREATE AGGREGATE {{schema}}.total(int) (
+                   SFUNC = pg_catalog.int4pl, STYPE = int, INITCOND = '0'
+               )"],
+        )
+        .await;
+        assert_eq!(
+            result.err(),
+            Some(Error::Unsupported(
+                "postgres schema: aggregate routines are unsupported".into()
+            ))
+        );
+        env
+    });
+}
+
+#[test]
+fn initialize_refuses_inbound_foreign_keys_in_extension_ddl() {
+    run(|env| async move {
+        let host = format!("{}_host", env.schema);
+        env.sql(&format!("CREATE SCHEMA {host}")).await;
+        let extension = format!(
+            "CREATE TABLE {host}.references_run (
+                 tenant text, run_id text,
+                 FOREIGN KEY (tenant, run_id) REFERENCES {{{{schema}}}}.runs (tenant, id)
+             )"
+        );
+        assert_eq!(
+            PgStore::initialize_with_migrations(
+                env.admin.clone(),
+                &env.schema,
+                capacity(7),
+                &[&extension],
+            )
+            .await
+            .err(),
+            Some(Error::Unsupported("postgres schema".into()))
+        );
+        env
+    });
+}
+
+#[test]
 fn schema_definition_refuses_an_inbound_foreign_key() {
     run(|env| async move {
         let schema = &env.schema;

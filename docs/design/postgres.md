@@ -210,16 +210,21 @@ fingerprint recorded during initialization. The comparison covers relation,
 column, constraint, index, view, routine and trigger definitions. Hosts can
 grant access and add independent host tables after installation without
 changing the fingerprint. Changes to runtime objects, such as triggers on
-runtime tables, are checked. A foreign key from a host table to a runtime
-table changes the definition, including the internal triggers it adds to the
-referenced table. An installation without the recorded definition
-requires a fresh schema.
+runtime tables, are checked. An installation without the recorded definition
+requires a fresh schema with the current migrations.
+
+Foreign keys from tables in other schemas to runtime tables are refused.
+Runtime columns, defaults and checks cannot depend on user-defined types
+(including domains), functions or operators. Aggregate routines in the
+runtime schema are refused. Installed runtime functions use a fixed
+`pg_catalog, pg_temp` search path.
 
 | Condition | Result |
 |---|---|
 | The schema, `schema_config` table or config row is missing | `NotFound` |
 | Missing schema `USAGE` or `schema_config` `SELECT` | `PermissionDenied` |
 | Version differs from 13, or the recorded definition is absent or differs | `Unsupported("postgres schema")` |
+| Runtime schema contains an aggregate routine or a column, default or check depends on a user-defined type, function or operator | `Unsupported` with the reason |
 | Supplied capacity differs from stored capacity | `Conflict` |
 | Invalid schema identifier or permit-backed capacity above `bigint` | `Invalid` before SQL execution |
 
