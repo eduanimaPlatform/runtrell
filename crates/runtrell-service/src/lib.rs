@@ -186,7 +186,7 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn status(self, id: &str) -> RunStatus {
+    fn status(self, id: &str, completion: Option<String>) -> RunStatus {
         let (phase, reason) = match self.state {
             StatusState::Queued => (Phase::Queued, ""),
             StatusState::Running => (Phase::Running, ""),
@@ -217,6 +217,11 @@ impl Snapshot {
             cleanup: progress(self.cleanup),
             settlement: progress(self.settlement),
             latest_sequence: 0,
+            completion_id: if phase == Phase::Succeeded {
+                completion.unwrap_or_default()
+            } else {
+                String::new()
+            },
         }
     }
 }
@@ -331,8 +336,15 @@ impl<P: Policy> Service<P> {
             return Err(Kind::Pending.into());
         }
         let artifacts = self.policy.artifacts(&caller, &record).await?;
+        let completion_id = match (record.completion, record.state) {
+            (Some(id), _) => id,
+            (None, RunState::Terminal(runtrell::Terminal::Succeeded)) => {
+                return Err(Kind::StorageFailure.into());
+            }
+            (None, _) => handle.id.clone(),
+        };
         Ok(RunResult {
-            completion_id: record.completion.unwrap_or_else(|| handle.id.clone()),
+            completion_id,
             specification_digest: admission.specification_digest,
             input_revision: admission.input_revision,
             configuration_revision: record.spec.config_version,

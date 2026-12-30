@@ -219,6 +219,14 @@ Runtime columns, defaults and checks cannot depend on user-defined types
 runtime schema are refused. Installed runtime functions use a fixed
 `pg_catalog, pg_temp` search path.
 
+Use separate PostgreSQL roles for admission and execution. The runtime guards
+writes to `runs` by the `execution_api` login, including when it has table
+`INSERT` and `UPDATE` grants. This login can insert initial queued Runs and
+update existing Runs through cancellation and erasure transitions. Keep it
+unprivileged and separate from the schema owner and the worker. A compromised
+admission login with these grants can still cancel or erase Runs. The trusted
+worker role can write execution outcomes.
+
 | Condition | Result |
 |---|---|
 | The schema, `schema_config` table or config row is missing | `NotFound` |

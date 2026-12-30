@@ -53,6 +53,8 @@ message RunStatus {
   ProcessState cleanup = 7;
   ProcessState settlement = 8;
   uint64 latest_sequence = 9;
+  // The stored completion ID on success, independent of result body availability.
+  string completion_id = 11;
 }
 message ArtifactRef {
   string artifact_id = 1;

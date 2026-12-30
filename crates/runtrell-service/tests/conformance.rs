@@ -38,6 +38,14 @@ fn canonical_proto_json() {
     assert_eq!(json["sequence"], "9007199254740993");
     assert_eq!(json["status"]["runId"], "test-run");
     assert_eq!(json["status"]["phase"], "QUEUED");
+    assert!(json["status"].get("completionId").is_none());
+
+    // Protobuf field 11, wire type 2.
+    let status = RunStatus::decode(&b"\x5a\x04done"[..]).unwrap();
+    assert_eq!(
+        serde_json::to_value(status).unwrap()["completionId"],
+        "done"
+    );
     assert_eq!(serde_json::from_value::<RunEvent>(json).unwrap(), message);
     let request: WatchRequest =
         serde_json::from_str(r#"{"run_id":"test-run","after_sequence":"99"}"#).unwrap();
@@ -183,6 +191,11 @@ impl Policy for FixturePolicy {
     }
 
     async fn artifacts(&self, _: &Caller, record: &RunRecord) -> Result<Vec<ArtifactRef>, Failure> {
+        if record.state == runtrell::RunState::Terminal(runtrell::Terminal::Succeeded)
+            && record.output.is_none()
+        {
+            return Err(Kind::NotFound.into());
+        }
         Ok(record
             .output
             .as_ref()
@@ -1297,6 +1310,16 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
         .into_inner();
     assert_eq!(result.completion_id, format!("completion:{}", run.run_id));
     assert_eq!(result.artifacts.len(), 1);
+    let completion_id = serde_json::json!(result.completion_id);
+    assert_eq!(
+        serde_json::to_value(&status).unwrap()["completionId"],
+        completion_id
+    );
+    assert_eq!(
+        serde_json::to_value(&terminal).unwrap()["status"]["completionId"],
+        completion_id
+    );
+    assert_eq!(result.terminal_status.as_ref(), Some(&status));
     assert_eq!(json::<RunRef>(http_submit(&app, &request).await).await, run);
     assert_eq!(
         client
@@ -1322,6 +1345,45 @@ async fn admitted_run_is_executed_and_visible_over_both_transports() {
             .await
         )
         .await
+    );
+    sqlx::query("UPDATE execution_service_worker.runs SET output=NULL WHERE id=$1")
+        .bind(&run.run_id)
+        .execute(&handler_pool)
+        .await
+        .unwrap();
+    assert_error(
+        client
+            .get_result(grpc(run.clone(), "primary"))
+            .await
+            .unwrap_err(),
+        http_request(
+            &app,
+            Method::GET,
+            &format!("{path}/result"),
+            "primary",
+            None,
+            Body::empty(),
+        )
+        .await,
+        Code::NotFound,
+        StatusCode::NOT_FOUND,
+        "run_not_found",
+    )
+    .await;
+    assert_eq!(
+        client
+            .get_status(grpc(run, "primary"))
+            .await
+            .unwrap()
+            .into_inner(),
+        status
+    );
+    assert_eq!(
+        json::<serde_json::Value>(
+            http_request(&app, Method::GET, &path, "primary", None, Body::empty()).await
+        )
+        .await["completionId"],
+        completion_id
     );
     server.abort();
 }
@@ -1473,6 +1535,12 @@ async fn storage_byte_limit_is_visible_as_terminal_failure() {
     let status: RunStatus = json(response).await;
     assert_eq!(status.phase, Phase::Failed as i32);
     assert_eq!(status.reason, "storage_byte_limit");
+    assert!(
+        serde_json::to_value(&status)
+            .unwrap()
+            .get("completionId")
+            .is_none()
+    );
     assert!(
         Failure::from(runtrell::Error::StorageByteLimit)
             .detail()
@@ -1651,4 +1719,196 @@ async fn service_connect_requires_an_installed_service_definition() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_outcomes() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
+        .expect("use the disposable PostgreSQL test runner");
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = "admission_login_contract";
+    let capacity = Capacity::default();
+    Store::initialize(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let runtime = PgStore::connect(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let account = runtime
+        .create_account("tenant", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE ROLE execution_api LOGIN NOINHERIT;
+         CREATE ROLE execution_worker LOGIN NOINHERIT;
+         GRANT USAGE ON SCHEMA admission_login_contract TO execution_api, execution_worker;
+         GRANT SELECT ON ALL TABLES IN SCHEMA admission_login_contract TO execution_api, execution_worker;
+         GRANT INSERT, UPDATE ON admission_login_contract.runs TO execution_api, execution_worker;
+         GRANT INSERT, UPDATE ON admission_login_contract.sessions, admission_login_contract.budget_accounts,
+            admission_login_contract.attempts TO execution_api;
+         GRANT INSERT ON admission_login_contract.queue_tenants, admission_login_contract.queue_entries,
+            admission_login_contract.capacity_slots, admission_login_contract.service_admissions TO execution_api;
+         GRANT INSERT (tenant, run_id, source, ready_at) ON admission_login_contract.service_runs TO execution_api;
+         GRANT INSERT, DELETE ON admission_login_contract.service_events TO execution_api, execution_worker;
+         GRANT DELETE ON admission_login_contract.executions, admission_login_contract.late_results,
+            admission_login_contract.slots, admission_login_contract.queue_entries TO execution_api;
+         GRANT UPDATE (result) ON admission_login_contract.late_results TO execution_api;
+         GRANT UPDATE (receipt) ON admission_login_contract.owner_receipts TO execution_api;
+         GRANT UPDATE (key) ON admission_login_contract.slots TO execution_api;
+         GRANT UPDATE (holder) ON admission_login_contract.capacity_slots TO execution_api;
+         GRANT USAGE ON SEQUENCE admission_login_contract.queue_entries_position_seq TO execution_api;",
+    )
+    .execute(&pool).await.unwrap();
+    let api_pool = runtrell_postgres::pool_options()
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET SESSION AUTHORIZATION execution_api")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    let api_runtime = PgStore::connect(api_pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let api_store = Store::connect(api_pool.clone(), schema, capacity)
+        .await
+        .unwrap();
+    let app = Service::new(
+        api_store,
+        FixturePolicy {
+            account: account.clone(),
+        },
+    )
+    .http();
+    let request = submission("restricted", "first");
+    let run: RunRef = json(http_submit(&app, &request).await).await;
+    assert_eq!(json::<RunRef>(http_submit(&app, &request).await).await, run);
+    let handle = RunHandle {
+        tenant: "tenant".into(),
+        id: run.run_id.clone(),
+    };
+
+    let runs = "admission_login_contract.runs";
+    for (state, completion) in [
+        (
+            serde_json::json!({"Terminal":"Succeeded"}),
+            Some("completion"),
+        ),
+        (serde_json::json!({"Terminal":{"Failed":"fixture"}}), None),
+        (serde_json::json!("Running"), None),
+        (serde_json::json!("Queued"), Some("completion")),
+    ] {
+        let mut transaction = api_pool.begin().await.unwrap();
+        for statement in [
+            format!("UPDATE {runs} SET state=$1, completion=$2 WHERE id=$3"),
+            format!("INSERT INTO {runs} (handle,spec,request_spec,service_root,schema,revision,sequence,generation,state,stop,cleanup,settlement,delivery,completion)
+                     SELECT jsonb_set(handle,'{{id}}',to_jsonb('direct'::text)),spec,request_spec,true,schema,revision,sequence,generation,$1,stop,cleanup,settlement,delivery,$2
+                     FROM {runs} WHERE id=$3"),
+        ] {
+            let mut attempt = sqlx::Acquire::begin(&mut transaction).await.unwrap();
+            let error = sqlx::query(&statement).bind(&state).bind(completion).bind(&run.run_id)
+                .execute(&mut *attempt).await.unwrap_err();
+            let error = error.as_database_error().unwrap();
+            assert_eq!(error.code().as_deref(), Some("42501"));
+            assert!(error.message().contains("admission Run write"));
+            attempt.rollback().await.unwrap();
+        }
+        transaction.rollback().await.unwrap();
+    }
+
+    let mut child_spec = RunSpec::new("tenant", "child", account, "input");
+    child_spec.parent = Some(handle.clone());
+    child_spec.transcript = runtrell::TranscriptPolicy::PurgeOnFailure;
+    let child = api_runtime.start(child_spec).await.unwrap();
+    let cancel_path = format!("/v1/runs/{}:cancel", run.run_id);
+    let canceled: RunStatus = json(
+        http_request(
+            &app,
+            Method::POST,
+            &cancel_path,
+            "primary",
+            None,
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(canceled.phase, Phase::Canceled as i32);
+    let child_record = runtime.get(&child).await.unwrap();
+    assert_eq!(
+        child_record.state,
+        runtrell::RunState::Terminal(runtrell::Terminal::Cancelled("client_canceled".into()))
+    );
+    assert!(child_record.transcript_purged());
+    assert_eq!(
+        canceled,
+        json::<RunStatus>(
+            http_request(
+                &app,
+                Method::POST,
+                &cancel_path,
+                "primary",
+                None,
+                Body::empty()
+            )
+            .await
+        )
+        .await
+    );
+    let data = runtrell::data::DataStore::memory(runtrell::data::StoragePolicy::default());
+    api_runtime.erase_run(&handle, &data, 0).await.unwrap();
+    api_runtime.erase_run(&handle, &data, 0).await.unwrap();
+    assert_eq!(
+        runtime.erasure_status(&handle).await.unwrap(),
+        Some(runtrell_postgres::RunErasureState::Done)
+    );
+
+    let second: RunRef = json(http_submit(&app, &submission("worker", "first")).await).await;
+    let second = RunHandle {
+        tenant: "tenant".into(),
+        id: second.run_id,
+    };
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE execution_worker")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query(&format!(
+            "UPDATE {runs} SET state=$1, completion=$2 WHERE id=$3"
+        ))
+        .bind(serde_json::json!({"Terminal":"Succeeded"}))
+        .bind("completion")
+        .bind(&second.id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    transaction.commit().await.unwrap();
+    api_runtime.erase_run(&second, &data, 0).await.unwrap();
+    let completion: Option<String> =
+        sqlx::query_scalar(&format!("SELECT completion FROM {runs} WHERE id=$1"))
+            .bind(&second.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(completion.is_none());
+
+    drop(app);
+    api_pool.close().await;
+    sqlx::raw_sql(
+        "DROP SCHEMA admission_login_contract CASCADE; DROP ROLE execution_api, execution_worker;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 }

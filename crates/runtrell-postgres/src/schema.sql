@@ -310,3 +310,89 @@ AFTER UPDATE OF state ON {{schema}}.runs
 FOR EACH ROW
 WHEN (NOT (OLD.state ? 'Terminal') AND NEW.state ? 'Terminal')
 EXECUTE FUNCTION {{schema}}.clear_terminal_service_wait();
+
+-- The admission login can enqueue, cancel and erase. The worker records
+-- execution outcomes. This invoker-rights check examines the stored row.
+CREATE FUNCTION {{schema}}.check_admission_run_write() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    cancellation_fields constant text[] := ARRAY['state', 'cancel', 'stop', 'cleanup', 'revision'];
+    purge_fields constant text[] := ARRAY['spec', 'request_spec', 'transcript_purge', 'phase',
+                                         'checkpoint', 'output', 'receipt'];
+    erasure_fields constant text[] := purge_fields || ARRAY['erasure', 'state', 'owner',
+                                                           'owner_worker', 'owner_generation',
+                                                           'lease_until', 'cancel', 'delivery', 'completion'];
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.state = '"Queued"'::jsonb AND NEW.schema = 1 AND NEW.revision = 0
+           AND NEW.generation = 0 AND NEW.owner IS NULL AND NEW.erasure IS NULL
+           AND NEW.checkpoint IS NULL AND NEW.transcript_purge IS NULL AND NEW.cancel IS NULL
+           AND NEW.output IS NULL AND NEW.receipt IS NULL AND NEW.completion IS NULL
+           AND NEW.settlement_retry IS NULL AND NEW.delivery = '"None"'::jsonb
+           AND NEW.stop = '"NotRequired"'::jsonb AND NEW.cleanup = '"NotRequired"'::jsonb
+           AND NEW.settlement = '"NotRequired"'::jsonb
+           AND ((NEW.session_id IS NULL AND NEW.sequence = 0)
+                OR (NEW.session_id IS NOT NULL AND NEW.sequence > 0))
+           AND (NEW.phase IS NULL OR (NEW.phase->'seals' = '[]'::jsonb
+                AND jsonb_typeof(NEW.phase->'request_digest') = 'string'
+                AND (NEW.phase - ARRAY['seals', 'request_digest']) = '{}'::jsonb)) THEN
+            RETURN NULL;
+        END IF;
+    ELSIF OLD.erasure IS NULL AND NEW.erasure IS NULL AND NOT (OLD.state ? 'Terminal')
+          AND NEW.cancel IS NOT NULL
+          AND NEW.state = jsonb_build_object('Terminal', jsonb_build_object('Cancelled', NEW.cancel))
+          AND NEW.revision = OLD.revision + 1 AND NEW.stop = NEW.cleanup
+          AND NEW.stop IN ('"Pending"'::jsonb, '"NotRequired"'::jsonb) THEN
+        IF (to_jsonb(NEW) - cancellation_fields)::text
+            = (to_jsonb(OLD) - cancellation_fields)::text THEN
+            RETURN NULL;
+        END IF;
+        -- Cancellation can purge a terminal transcript in the same transaction.
+        IF OLD.spec->>'transcript' IN ('purge_on_failure', 'purge_on_terminal')
+           AND NEW.stop = '"NotRequired"'::jsonb
+           AND NEW.settlement IN ('"NotRequired"'::jsonb, '"Confirmed"'::jsonb)
+           AND OLD.transcript_purge IS NULL AND NEW.transcript_purge IS NOT NULL
+           AND NEW.transcript_purge->'completion' = 'null'::jsonb
+           AND NEW.transcript_purge->'at' = 'null'::jsonb
+           AND NEW.checkpoint IS NULL AND NEW.output IS NULL AND NEW.receipt IS NULL
+           AND NEW.spec->>'input' = '' AND NEW.request_spec->>'input' = ''
+           AND NEW.spec->>'tenant' = OLD.spec->>'tenant'
+           AND NEW.request_spec->>'tenant' = OLD.request_spec->>'tenant'
+           AND NEW.phase::text IS NOT DISTINCT FROM (
+                CASE WHEN OLD.phase IS NOT NULL THEN jsonb_set(OLD.phase, '{seals}', (
+                    SELECT COALESCE(jsonb_agg(
+                        jsonb_set(jsonb_set(seal, '{output}', 'null'), '{receipt,diagnostics}', '[]')
+                        ORDER BY ordinal), '[]')
+                    FROM jsonb_array_elements(OLD.phase->'seals') WITH ORDINALITY AS items(seal, ordinal)
+                )) END
+           )::text
+           AND (to_jsonb(NEW) - cancellation_fields - purge_fields)::text
+               = (to_jsonb(OLD) - cancellation_fields - purge_fields)::text THEN
+            RETURN NULL;
+        END IF;
+    ELSIF OLD.erasure IS NULL AND NEW.erasure = 'pending' AND OLD.state ? 'Terminal'
+          AND NEW.state = '{"Terminal":{"Cancelled":"erased"}}'::jsonb
+          AND NEW.owner IS NULL AND NEW.cancel IS NULL AND NEW.checkpoint IS NULL
+          AND NEW.phase IS NULL AND NEW.transcript_purge IS NULL
+          AND NEW.output IS NULL AND NEW.receipt IS NULL AND NEW.completion IS NULL
+          AND OLD.stop IN ('"NotRequired"'::jsonb, '"Confirmed"'::jsonb)
+          AND OLD.cleanup IN ('"NotRequired"'::jsonb, '"Confirmed"'::jsonb)
+          AND OLD.settlement IN ('"NotRequired"'::jsonb, '"Confirmed"'::jsonb)
+          AND NEW.delivery = '"None"'::jsonb AND NEW.spec::text = NEW.request_spec::text
+          AND NEW.spec->>'input' = '' AND NEW.spec->>'tenant' = OLD.spec->>'tenant'
+          AND (to_jsonb(NEW) - erasure_fields)::text = (to_jsonb(OLD) - erasure_fields)::text THEN
+        RETURN NULL;
+    ELSIF OLD.erasure = 'pending' AND NEW.erasure = 'done'
+          AND (to_jsonb(NEW) - 'erasure')::text = (to_jsonb(OLD) - 'erasure')::text THEN
+        RETURN NULL;
+    END IF;
+
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'admission Run write is outside admission, cancellation or erasure';
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.check_admission_run_write() FROM PUBLIC;
+
+CREATE TRIGGER check_admission_run_write AFTER INSERT OR UPDATE ON {{schema}}.runs
+FOR EACH ROW
+WHEN (current_user = 'execution_api' OR session_user = 'execution_api')
+EXECUTE FUNCTION {{schema}}.check_admission_run_write();

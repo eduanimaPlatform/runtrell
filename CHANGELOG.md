@@ -15,6 +15,10 @@
   one SQL definition for a trusted extension.
 - Use the `text` document tag for UTF-8 content and `base64` for encoded bytes.
   Document and media sources reject the old `string` tag.
+- Return the stored completion ID in successful execution-service status
+  responses over gRPC and HTTP, even if the result body is unavailable.
+- Limit writes to `runs` by the `execution_api` PostgreSQL login to initial
+  admission, cancellation, and erasure.
 
 ## 0.13.0-rc.25
 

@@ -168,9 +168,12 @@ impl Store {
 
     pub(crate) async fn status(&self, handle: &RunHandle) -> Result<RunStatus, Failure> {
         let row = sqlx::query(&format!(
-            "SELECT run_id, sequence, snapshot FROM {}.service_events
-             WHERE tenant=$1 AND run_id=$2 ORDER BY sequence DESC LIMIT 1",
-            self.schema
+            "SELECT r.id AS run_id, event.sequence, r.completion,
+                    {schema}.service_snapshot(r.state, r.cancel, r.stop, r.cleanup, r.settlement) AS snapshot
+             FROM {schema}.runs r
+             JOIN {schema}.service_events event ON (event.tenant, event.run_id) = (r.tenant, r.id)
+             WHERE r.tenant=$1 AND r.id=$2 ORDER BY event.sequence DESC LIMIT 1",
+            schema = self.schema
         ))
         .bind(&handle.tenant)
         .bind(&handle.id)
@@ -188,15 +191,18 @@ impl Store {
         let after = i64::try_from(after).map_err(|_| Kind::Cursor)?;
         let rows = sqlx::query(&format!(
             "WITH retained AS (
-                SELECT run_id, sequence, snapshot FROM {}.service_events WHERE tenant=$1 AND run_id=$2
+                SELECT run_id, sequence, snapshot FROM {schema}.service_events WHERE tenant=$1 AND run_id=$2
              ), bounds AS (
                 SELECT min(sequence) AS first, max(sequence) AS last FROM retained
              )
-             SELECT first, last, event.run_id, event.sequence, event.snapshot FROM bounds
+             SELECT first, last, event.run_id, event.sequence, event.snapshot,
+                    CASE WHEN r.state->'Terminal' ? 'Succeeded' THEN r.completion END AS completion
+             FROM bounds
+             LEFT JOIN {schema}.runs r ON r.tenant=$1 AND r.id=$2
              LEFT JOIN LATERAL (
                 SELECT run_id, sequence, snapshot FROM retained WHERE sequence > $3 ORDER BY sequence LIMIT 64
              ) event ON true ORDER BY event.sequence",
-            self.schema
+            schema = self.schema
         ))
         .bind(&handle.tenant)
         .bind(&handle.id)
@@ -226,7 +232,7 @@ impl Store {
 fn status_from_row(row: &sqlx::postgres::PgRow) -> Result<RunStatus, Failure> {
     let value: Value = row.try_get("snapshot")?;
     let snapshot: Snapshot = serde_json::from_value(value).map_err(|_| Kind::StorageFailure)?;
-    let mut status = snapshot.status(row.try_get("run_id")?);
+    let mut status = snapshot.status(row.try_get("run_id")?, row.try_get("completion")?);
     status.latest_sequence = row.try_get::<i64, _>("sequence")? as u64;
     Ok(status)
 }
