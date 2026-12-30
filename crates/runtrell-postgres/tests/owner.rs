@@ -350,22 +350,29 @@ async fn host_transaction_and_faults_keep_receipt_and_effect_atomic() {
 }
 
 #[tokio::test]
-async fn additive_migration_and_sql_immutability() {
+async fn connect_requires_owner_receipts_and_preserves_sql_immutability() {
     let _outcomes = runtrell::test_outcomes::guard();
     let e = env().await;
-    sqlx::query(&format!("DROP TABLE {}.owner_receipts", e.schema))
-        .execute(&e.pool)
-        .await
-        .unwrap();
+    sqlx::query(&format!(
+        "ALTER TABLE {}.owner_receipts RENAME TO hidden_receipts",
+        e.schema
+    ))
+    .execute(&e.pool)
+    .await
+    .unwrap();
     assert_eq!(
         PgStore::connect(e.pool.clone(), &e.schema, Capacity::default())
             .await
             .err(),
         Some(Error::NotFound)
     );
-    PgStore::initialize(e.pool.clone(), &e.schema, Capacity::default())
-        .await
-        .unwrap();
+    sqlx::query(&format!(
+        "ALTER TABLE {}.hidden_receipts RENAME TO owner_receipts",
+        e.schema
+    ))
+    .execute(&e.pool)
+    .await
+    .unwrap();
     let run = contracts::held(&*e.store, "immutable", None).await;
     let rev = e.store.get(&run).await.unwrap().revision;
     let receipt = e

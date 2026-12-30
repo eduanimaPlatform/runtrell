@@ -160,11 +160,12 @@ impl PgStore {
         })
     }
 
-    /// Explicitly creates or completes the host-owned schema: runs the migration
-    /// DDL, writes `schema_config` and seeds shared capacity permits. Use a role
-    /// that may create and alter the schema. To change capacity, stop processes
-    /// using the old configuration, call this method, then attach with the new
-    /// settings. Existing holders count toward the new limits until released.
+    /// Creates the host-owned schema, records its version and configuration,
+    /// and seeds shared capacity permits. Migration DDL runs only before a
+    /// schema version is recorded. Use a role that may create and alter the
+    /// schema. To change capacity, stop processes using the old configuration,
+    /// call this method, then attach with the new settings. Existing holders
+    /// count toward the new limits until released.
     /// Processes that only attach use [`PgStore::connect`].
     /// Permit-backed limits must fit a PostgreSQL `bigint`.
     pub async fn initialize(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
@@ -200,110 +201,36 @@ impl PgStore {
         if version.is_some_and(|version| version != SCHEMA_VERSION) {
             return Err(Error::Unsupported("postgres schema".into()));
         }
-        sqlx::Executor::execute(
-            &mut *tx,
-            format!("CREATE SCHEMA IF NOT EXISTS {}", store.schema).as_str(),
-        )
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::Executor::execute(
-            &mut *tx,
-            include_str!("../migrations/0001.sql")
-                .replace("{{schema}}", &store.schema)
-                .as_str(),
-        )
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::Executor::execute(
-            &mut *tx,
-            include_str!("../migrations/0002_owner_receipts.sql")
-                .replace("{{schema}}", &store.schema)
-                .as_str(),
-        )
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::Executor::execute(
-            &mut *tx,
-            include_str!("../migrations/0003_erasure.sql")
-                .replace("{{schema}}", &store.schema)
-                .as_str(),
-        )
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::Executor::execute(
-            &mut *tx,
-            include_str!("../migrations/0004_allowances.sql")
-                .replace("{{schema}}", &store.schema)
-                .as_str(),
-        )
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0005_service_runs.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0006_outcome_retry.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0007_capacity_wait.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        // Reopening an initialized schema can overlap with reservation writes.
+        // Existing schemas can be serving active writes. Replaying DDL can
+        // conflict with those writes even when every object already exists.
         if version.is_none() {
-            sqlx::raw_sql(
-                &include_str!("../migrations/0008_accepted_external_id.sql")
-                    .replace("{{schema}}", &store.schema),
+            sqlx::Executor::execute(
+                &mut *tx,
+                format!("CREATE SCHEMA IF NOT EXISTS {}", store.schema).as_str(),
             )
-            .execute(&mut *tx)
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
+            for migration in [
+                include_str!("../migrations/0001.sql"),
+                include_str!("../migrations/0002_owner_receipts.sql"),
+                include_str!("../migrations/0003_erasure.sql"),
+                include_str!("../migrations/0004_allowances.sql"),
+                include_str!("../migrations/0005_service_runs.sql"),
+                include_str!("../migrations/0006_outcome_retry.sql"),
+                include_str!("../migrations/0007_capacity_wait.sql"),
+                include_str!("../migrations/0008_accepted_external_id.sql"),
+                include_str!("../migrations/0009_storage_control.sql"),
+                include_str!("../migrations/0010_capacity_deadline.sql"),
+                include_str!("../migrations/0011_late_result_rejection.sql"),
+                include_str!("../migrations/0012_service_capacity_wait.sql"),
+                include_str!("../migrations/0013_send_worker.sql"),
+            ] {
+                sqlx::raw_sql(&migration.replace("{{schema}}", &store.schema))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| storage("PgStore::initialize", e))?;
+            }
         }
-        sqlx::raw_sql(
-            &include_str!("../migrations/0009_storage_control.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0010_capacity_deadline.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0011_late_result_rejection.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0012_service_capacity_wait.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0013_send_worker.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
         let config = capacity_value(&store.capacity);
         sqlx::query(&format!("INSERT INTO {}.schema_config(singleton,version,capacity) VALUES(true,{SCHEMA_VERSION},$1) ON CONFLICT DO NOTHING", store.schema))
             .bind(&config).execute(&mut *tx).await.map_err(|e| storage("PgStore::initialize", e))?;

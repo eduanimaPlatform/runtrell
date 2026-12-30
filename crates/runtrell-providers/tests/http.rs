@@ -1874,6 +1874,7 @@ async fn openrouter_host_price_settlement() {
 #[cfg(any(feature = "gemini", feature = "openrouter"))]
 async fn paid_reviewer_inventory<T: ModelPort>(make: fn(Config) -> Result<T>, kind: &str) {
     let _outcomes = runtrell::test_outcomes::guard();
+    use runtrell::data::{Access, DataStore, Namespace, StoragePolicy};
     use runtrell::memory::MemoryStore;
     use runtrell_testkit::{
         BusinessTool, DecisionFinalizer, DecisionValidator, FakePolicy, TestClock,
@@ -1890,7 +1891,7 @@ async fn paid_reviewer_inventory<T: ModelPort>(make: fn(Config) -> Result<T>, ki
         reply["choices"][0]["message"]["content"] = json!(verdict);
         reply["usage"] = json!({"prompt_tokens":12,"completion_tokens":8});
     }
-    let (url, wire) = server(200, "", reply).await;
+    let (url, wire) = server_at_least(200, "", reply, 2).await;
     let store = Arc::new(MemoryStore::default());
     let account = store
         .create_account("tenant", Amount::new(100_000, 100_000), None)
@@ -1935,6 +1936,17 @@ async fn paid_reviewer_inventory<T: ModelPort>(make: fn(Config) -> Result<T>, ki
         validator: Arc::new(DecisionValidator::default()),
         finalizer: Arc::new(DecisionFinalizer),
     };
+    let data = DataStore::memory(StoragePolicy::default());
+    let access = Access::owner(Namespace {
+        owner: run.clone(),
+        agent: "reviewer".into(),
+    });
+    let compacted = runtime
+        .compact_context(&claim, &data, &access, "review-context")
+        .await
+        .unwrap();
+    assert_eq!(compacted.summary.as_deref(), Some(verdict.as_str()));
+
     let review = runtime.drive(&claim).await.unwrap();
     let operations = store.list_operations(&run).await.unwrap();
     assert_eq!(
@@ -1944,28 +1956,32 @@ async fn paid_reviewer_inventory<T: ModelPort>(make: fn(Config) -> Result<T>, ki
     );
     assert_eq!(review.output.unwrap()["decision"], "supported");
     let calls = wire.await.unwrap();
-    assert_eq!(calls.len(), 1);
-    assert!(calls[0].contains(rubric));
-    let [op] = operations.as_slice() else {
-        panic!("expected one paid reviewer operation");
-    };
-    assert_eq!(op.request.kind, OperationKind::Model);
-    assert_eq!(op.send_count, 1);
-    assert!(op.request.reserve.micro_usd > 0 && op.settled);
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].contains("Create a factual continuation summary"));
+    assert!(calls[1].contains(rubric));
+    assert_eq!(operations.len(), calls.len());
+    for kind in [OperationKind::Compaction, OperationKind::Model] {
+        let op = operations
+            .iter()
+            .find(|op| op.request.kind == kind)
+            .unwrap();
+        assert_eq!(op.send_count, 1);
+        assert!(op.request.reserve.micro_usd > 0 && op.settled && !op.unknown_usage);
+    }
     let totals = store.account(&account).await.unwrap();
-    assert_eq!(totals.used, Amount::new(20, 20));
+    assert_eq!(totals.used, Amount::new(40, 40));
     assert_eq!(totals.reserved, Amount::default());
 }
 
 #[cfg(feature = "gemini")]
 #[tokio::test]
-async fn gemini_paid_reviewer_matches_reservation_and_wire_send() {
+async fn gemini_paid_compaction_and_review_match_reservations_and_wire_sends() {
     paid_reviewer_inventory(Gemini::new, "gemini").await;
 }
 
 #[cfg(feature = "openrouter")]
 #[tokio::test]
-async fn openrouter_paid_reviewer_matches_reservation_and_wire_send() {
+async fn openrouter_paid_compaction_and_review_match_reservations_and_wire_sends() {
     paid_reviewer_inventory(OpenRouter::new, "openrouter").await;
 }
 

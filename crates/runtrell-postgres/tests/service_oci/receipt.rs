@@ -5,7 +5,7 @@ use runtrell_testkit::SendBody;
 use serde_json::{Value, json};
 
 #[tokio::test]
-#[ignore = "requires Linux Docker and the ubuntu:24.04 image"]
+#[ignore = "requires Linux Docker, an Ubuntu worker image and PostgreSQL 18"]
 async fn lost_owner_receipt_is_recovered_from_another_container() {
     let pool = pool().await;
     let schema = format!("receipt_oci_{}", uuid::Uuid::new_v4().simple());
@@ -57,12 +57,7 @@ async fn lost_owner_receipt_is_recovered_from_another_container() {
     assert!(store.claim_next("early", 10, 10).await.unwrap().is_none());
 
     let replacement = Container::start(&schema, "receipt-replacement", &shared.0);
-    assert_eq!(
-        docker(&["wait", &replacement.0]).trim(),
-        "0",
-        "{}",
-        docker(&["logs", &replacement.0])
-    );
+    wait_for_replacement(&replacement).await;
     let sealed = store.get(&run).await.unwrap();
     let seal = sealed.pending_phase().unwrap();
     assert_eq!(seal.generation, stale.generation + 1);
