@@ -419,27 +419,24 @@ async fn contract<S: ControlStore>(store: Arc<S>, wire: Wire, kind: OperationKin
     for &case in OUTCOME_CASES {
         let mut spy = None;
         let mut refused_socket = None;
+        let mut tls_handshake = None;
         let (endpoint, server) = match case {
             OutcomeCase::Dns => ("https://provider-fixture.invalid/test".to_owned(), None),
             OutcomeCase::Connect => {
-                // Keep this port allocated without accepting TCP connections.
-                let socket = tokio::net::TcpSocket::new_v4().unwrap();
-                socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-                let endpoint = format!("http://{}/test", socket.local_addr().unwrap());
+                let (endpoint, socket) = refused_fixture();
                 refused_socket = Some(socket);
                 (endpoint, None)
             }
             OutcomeCase::Tls => {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let endpoint = format!("https://{}/test", listener.local_addr().unwrap());
-                let server = tokio::spawn(async move {
+                tls_handshake = Some(tokio::spawn(async move {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let mut hello = [0; 2048];
                     assert!(stream.read(&mut hello).await.unwrap() > 0);
                     stream.write_all(b"invalid protocol").await.unwrap();
-                    vec![]
-                });
-                (endpoint, Some(server))
+                }));
+                (endpoint, None)
             }
             OutcomeCase::InvalidToolInput if !wire.image() => {
                 let (endpoint, server) = raw_server(wire.raw_reply(case)).await;
@@ -450,7 +447,8 @@ async fn contract<S: ControlStore>(store: Arc<S>, wire: Wire, kind: OperationKin
             | OutcomeCase::DeadlineBeforePoll
             | OutcomeCase::InvalidToolInput
             | OutcomeCase::PermissionDenied => {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
                 let endpoint = format!("http://{}/test", listener.local_addr().unwrap());
                 spy = Some(listener);
                 (endpoint, None)
@@ -642,21 +640,17 @@ async fn contract<S: ControlStore>(store: Arc<S>, wire: Wire, kind: OperationKin
         }
         if let Some(spy) = spy {
             assert!(
-                tokio::time::timeout(Duration::from_millis(20), spy.accept())
-                    .await
-                    .is_err(),
+                matches!(spy.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
                 "pre-send failure reached the server: {wire:?} {case:?}"
             );
         }
         drop(refused_socket);
+        if let Some(handshake) = tls_handshake {
+            handshake.await.unwrap();
+        }
         if let Some(server) = server {
             let requests = server.await.unwrap();
-            let no_request = matches!(case, OutcomeCase::Tls);
-            assert_eq!(
-                requests.len(),
-                usize::from(!no_request),
-                "{wire:?} {case:?}"
-            );
+            assert_eq!(requests.len(), 1, "{wire:?} {case:?}");
             if matches!(case, OutcomeCase::Disconnect) {
                 let payload = requests[0].split_once("\r\n\r\n").unwrap().1;
                 assert!(serde_json::from_str::<Value>(payload).unwrap().is_object());

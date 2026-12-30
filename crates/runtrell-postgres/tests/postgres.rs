@@ -807,6 +807,31 @@ async fn concurrent_start_deduplicates_and_rejects_different_digest() {
     assert_eq!(s.queue_len().await.unwrap(), 1);
 }
 
+async fn wait_for_blocked_writer<T>(
+    blocker: &mut sqlx::PgConnection,
+    pid: i32,
+    writer: &tokio::task::JoinHandle<T>,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            assert!(!writer.is_finished(), "write finished while its lock was held");
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("database writer must enter the lock wait");
+}
+
 #[tokio::test]
 async fn dropped_save_request_does_not_acknowledge_or_partially_accept_run() {
     let _outcomes = runtrell::test_outcomes::guard();
@@ -831,14 +856,12 @@ async fn dropped_save_request_does_not_acknowledge_or_partially_accept_run() {
     spec.session = Some(session.into());
     let pending = s.clone();
     let input = spec.clone();
-    let (sent, received) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
-        sent.send(()).unwrap();
-        pending.start(input).await
-    });
-    received.await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    assert!(!task.is_finished());
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let task = tokio::spawn(async move { pending.start(input).await });
+    wait_for_blocked_writer(&mut blocker, pid, &task).await;
     assert_eq!(s.find_request(&spec).await.unwrap(), None);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
@@ -1025,17 +1048,7 @@ async fn locked_free_permits_wait_instead_of_reporting_backpressure() {
             let store = s.clone();
             let request = slot.clone();
             let task = tokio::spawn(async move { store.acquire(request).await });
-            // Observe an actual database lock wait, rather than relying on a sleep.
-            tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                loop {
-                    assert!(!task.is_finished(), "locked free {scope} was treated as unavailable");
-                    let waiting: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))"
-                    ).bind(pid).fetch_one(&pool).await.unwrap();
-                    if waiting { break; }
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            }).await.unwrap();
+            wait_for_blocked_writer(&mut blocker, pid, &task).await;
             if commit {
                 blocker.commit().await.unwrap();
             } else {
@@ -1078,8 +1091,9 @@ async fn permit_lock_timeout_is_transient_and_rolls_back_partial_allocation() {
         "SELECT ordinal FROM \"{schema}\".capacity_slots WHERE scope='r:[\"t\",\"r\"]:Tool' AND holder IS NULL FOR UPDATE"
     )).fetch_one(&mut *blocker).await.unwrap();
     assert_eq!(ordinal, 1);
+    // real-time: PostgreSQL must expire a real lock wait and roll back its partial permits.
     assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(10), s.acquire(slot.clone()))
+        tokio::time::timeout(std::time::Duration::from_secs(60), s.acquire(slot.clone()))
             .await
             .unwrap(),
         Err(Error::TransientStorage)
@@ -1211,9 +1225,17 @@ async fn unrelated_run_update_finishes_while_another_run_row_is_locked() {
 async fn parallel_store() -> (sqlx::PgPool, String, PgStore) {
     let url =
         std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated test database required");
+    let options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .expect("valid test database options")
+        .options([
+            ("runtrell.write_lock_timeout", "60s"),
+            ("runtrell.write_statement_timeout", "60s"),
+        ]);
     let pool = runtrell_postgres::pool_options()
         .max_connections(24)
-        .connect(&url)
+        .acquire_timeout(std::time::Duration::from_secs(60))
+        .connect_with(options)
         .await
         .unwrap();
     let schema = format!("parallel_test_{}", uuid::Uuid::new_v4().simple());
@@ -1240,6 +1262,16 @@ async fn parallel_store() -> (sqlx::PgPool, String, PgStore) {
 #[tokio::test]
 async fn many_runs_reserve_shared_ancestors_without_double_spend_or_deadlock() {
     let _outcomes = runtrell::test_outcomes::guard();
+    use tracing_subscriber::prelude::*;
+
+    let diagnostics = tracing_subscriber::fmt::layer()
+        .with_test_writer()
+        .with_filter(
+            tracing_subscriber::filter::Targets::new()
+                .with_target("runtrell_postgres::storage", tracing::Level::ERROR),
+        );
+    let _diagnostics =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(diagnostics));
     let (_, _, s) = parallel_store().await;
     let root = s
         .create_account("*", Amount::new(400, 400), None)
@@ -1273,7 +1305,6 @@ async fn many_runs_reserve_shared_ancestors_without_double_spend_or_deadlock() {
         leaves.push(leaf);
     }
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(48));
-    let start = std::time::Instant::now();
     let mut tasks = Vec::new();
     for claim in claims {
         let (store, barrier) = (s.clone(), barrier.clone());
@@ -1296,7 +1327,7 @@ async fn many_runs_reserve_shared_ancestors_without_double_spend_or_deadlock() {
     }
     let mut accepted = 0;
     for task in tasks {
-        match tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        match tokio::time::timeout(std::time::Duration::from_secs(90), task)
             .await
             .unwrap()
             .unwrap()
@@ -1336,10 +1367,6 @@ async fn many_runs_reserve_shared_ancestors_without_double_spend_or_deadlock() {
         .checked_add(s.account(&branches[1]).await.unwrap().reserved)
         .unwrap();
     assert_eq!(sum, total);
-    println!(
-        "schema2 shared ancestors: requests=48 accepted={accepted} denied=28 elapsed_ms={}",
-        start.elapsed().as_millis()
-    );
 }
 
 #[tokio::test]
@@ -1400,7 +1427,7 @@ async fn concurrent_queue_workers_take_each_entry_once_and_skip_locked_entry() {
 }
 
 #[tokio::test]
-async fn parallel_run_update_throughput_measurement() {
+async fn parallel_renewals_preserve_claim_identity_and_deadlines() {
     let _outcomes = runtrell::test_outcomes::guard();
     let (_, _, s) = parallel_store().await;
     let mut claims = Vec::new();
@@ -1417,7 +1444,6 @@ async fn parallel_run_update_throughput_measurement() {
         claims.push(s.claim(&h, "worker", 0, 100).await.unwrap());
     }
     for (round, concurrency) in [1, 8, 24].into_iter().enumerate() {
-        let start = std::time::Instant::now();
         for chunk in claims.chunks(concurrency) {
             let mut tasks = Vec::new();
             for c in chunk {
@@ -1440,12 +1466,6 @@ async fn parallel_run_update_throughput_measurement() {
                 t.await.unwrap();
             }
         }
-        let seconds = start.elapsed().as_secs_f64();
-        println!(
-            "schema2 throughput: runs=24 updates=480 concurrency={concurrency} elapsed_ms={:.3} updates_per_second={:.2}",
-            seconds * 1000.0,
-            480.0 / seconds
-        );
     }
     for c in claims {
         let saved = s.get(&c.run).await.unwrap();

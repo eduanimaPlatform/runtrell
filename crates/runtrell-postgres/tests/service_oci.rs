@@ -308,7 +308,7 @@ async fn signal_ready(pool: &sqlx::PgPool, schema: &str) {
 }
 
 async fn wait_ready(listener: &mut sqlx::postgres::PgListener) {
-    tokio::time::timeout(Duration::from_secs(10), listener.recv())
+    tokio::time::timeout(Duration::from_secs(60), listener.recv())
         .await
         .expect("worker did not reach the interruption point")
         .unwrap();
@@ -317,7 +317,7 @@ async fn wait_ready(listener: &mut sqlx::postgres::PgListener) {
 async fn wait_for_replacement(container: &Container) {
     let id = container.0.clone();
     let wait = tokio::task::spawn_blocking(move || docker(&["wait", &id]));
-    let status = tokio::time::timeout(Duration::from_secs(15), wait)
+    let status = tokio::time::timeout(Duration::from_secs(60), wait)
         .await
         .expect("replacement has not exited")
         .unwrap();

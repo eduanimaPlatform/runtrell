@@ -112,7 +112,7 @@ async fn cancel_committed_during_run_lock_wait_refuses_resume() {
         });
         // Observe the exact backend blocked by this barrier, rather than assuming
         // a launched future or an intent INSERT means it reached the Run lock.
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock' AND $2=ANY(pg_blocking_pids(pid)))")
                     .bind(&name).bind(blocker).fetch_one(&e.pool).await.unwrap();

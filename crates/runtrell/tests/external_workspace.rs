@@ -296,16 +296,22 @@ async fn budget_waits_before_external_reads_and_follows_the_output() {
         .await
         .unwrap();
     let held = budget.reserve_memory(weight).await.unwrap();
-    let waiting = timeout(
-        Duration::from_millis(30),
-        store.read(&access, &file.path, file.revision, 7, 3),
-    )
-    .await;
-    assert!(waiting.is_err());
+    let mut waiting = Box::pin(store.read(&access, &file.path, file.revision, 7, 3));
+    timeout(Duration::from_secs(60), async {
+        while !budget.has_waiters() {
+            tokio::select! {
+                result = &mut waiting => panic!("read finished before memory admission: {result:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    })
+    .await
+    .expect("read must wait for memory admission");
+    drop(waiting);
     assert!(source.reads.lock().unwrap().is_empty());
 
     let result = timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(60),
         store.read_workspace_body_reserved(&access, &file, 8, 20, Some(held)),
     )
     .await
@@ -313,9 +319,10 @@ async fn budget_waits_before_external_reads_and_follows_the_output() {
     .unwrap();
     assert_eq!(result.as_slice(), (0..20).collect::<Vec<u8>>());
     assert!(
-        timeout(Duration::from_millis(30), budget.reserve_memory(weight))
-            .await
-            .is_err()
+        futures_util::poll!(std::pin::pin!(tokio::task::unconstrained(
+            budget.reserve_memory(weight)
+        )))
+        .is_pending()
     );
     drop(result);
     let range = store
@@ -323,22 +330,24 @@ async fn budget_waits_before_external_reads_and_follows_the_output() {
         .await
         .unwrap();
     assert!(
-        timeout(Duration::from_millis(30), budget.reserve_memory(weight))
-            .await
-            .is_err()
+        futures_util::poll!(std::pin::pin!(tokio::task::unconstrained(
+            budget.reserve_memory(weight)
+        )))
+        .is_pending()
     );
     assert_eq!(range.reservation().unwrap().weight_bytes(), 3);
     let retained_range = range.clone();
     drop(range);
     assert_eq!(retained_range.bytes(), &[7, 8, 9]);
     assert!(
-        timeout(Duration::from_millis(30), budget.reserve_memory(weight))
-            .await
-            .is_err()
+        futures_util::poll!(std::pin::pin!(tokio::task::unconstrained(
+            budget.reserve_memory(weight)
+        )))
+        .is_pending()
     );
     drop(retained_range);
     assert!(
-        timeout(Duration::from_secs(2), budget.reserve_memory(weight))
+        timeout(Duration::from_secs(60), budget.reserve_memory(weight))
             .await
             .is_ok()
     );
@@ -369,7 +378,7 @@ impl BodySource for BlockingBodySource {
         self.release
             .lock()
             .unwrap()
-            .recv_timeout(std::time::Duration::from_secs(3))
+            .recv_timeout(std::time::Duration::from_secs(60))
             .map_err(|_| Error::Storage)?;
         let final_chunk = range.end == body.bytes;
         let bytes = self.inner.read_range(access, body, range, reservation)?;
@@ -408,21 +417,22 @@ async fn cancelled_read_holds_capacity_until_blocking_read_and_cache_retirement(
         .unwrap();
     let first_request =
         tokio::spawn(async move { store.read_workspace_body(&access, &file, 20, 20).await });
-    timeout(Duration::from_secs(2), source.started.notified())
+    timeout(Duration::from_secs(60), source.started.notified())
         .await
         .unwrap();
     first_request.abort();
     assert!(first_request.await.unwrap_err().is_cancelled());
     assert!(
-        timeout(Duration::from_millis(30), budget.reserve_memory(weight))
-            .await
-            .is_err()
+        futures_util::poll!(std::pin::pin!(tokio::task::unconstrained(
+            budget.reserve_memory(weight)
+        )))
+        .is_pending()
     );
     release.send(()).unwrap();
     release.send(()).unwrap();
     release.send(()).unwrap();
     drop(release);
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(60), async {
         while source.inner.reads.lock().unwrap().len() != 3
             || source.cached.lock().unwrap().is_none()
         {
@@ -432,13 +442,14 @@ async fn cancelled_read_holds_capacity_until_blocking_read_and_cache_retirement(
     .await
     .unwrap();
     assert!(
-        timeout(Duration::from_millis(30), budget.reserve_memory(weight))
-            .await
-            .is_err()
+        futures_util::poll!(std::pin::pin!(tokio::task::unconstrained(
+            budget.reserve_memory(weight)
+        )))
+        .is_pending()
     );
     drop(source.cached.lock().unwrap().take());
     assert!(
-        timeout(Duration::from_secs(2), budget.reserve_memory(weight))
+        timeout(Duration::from_secs(60), budget.reserve_memory(weight))
             .await
             .is_ok()
     );

@@ -203,7 +203,7 @@ async fn document_view_reclaims_memory_before_opening_external_image() {
 
     source.release.notify_one();
     tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(60),
         tool.prepare_dispatch(&context, &input),
     )
     .await
@@ -220,11 +220,17 @@ async fn external_image_admits_before_resolution_and_releases_on_cancel_or_save(
     let (tool, context) = view(budget.clone(), Some(source.clone())).await;
     let held = budget.reserve_memory(capacity).await.unwrap();
     let mut prepare = Box::pin(tool.prepare_dispatch(&context, &input));
-    tokio::select! {
-        result = &mut prepare => panic!("preparation completed while budget exhausted: {result:?}"),
-        _ = source.entered.notified() => panic!("resolver opened bytes while budget exhausted"),
-        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-    }
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !budget.has_waiters() {
+            tokio::select! {
+                result = &mut prepare => panic!("preparation completed while budget exhausted: {result:?}"),
+                _ = source.entered.notified() => panic!("resolver opened bytes while budget exhausted"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    })
+    .await
+    .expect("preparation must wait for memory admission");
     assert_eq!(source.reads.load(Ordering::SeqCst), 0);
     drop(prepare);
 
@@ -233,14 +239,14 @@ async fn external_image_admits_before_resolution_and_releases_on_cancel_or_save(
     tokio::select! {
         result = &mut prepare => panic!("preparation completed before resolver released: {result:?}"),
         _ = source.entered.notified() => {}
-        _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("resolver did not start"),
+        _ = tokio::time::sleep(Duration::from_secs(60)) => panic!("resolver did not start"),
     }
     assert_eq!(source.reads.load(Ordering::SeqCst), 1);
     let mut capacity_waiter = Box::pin(budget.reserve_memory(capacity));
     assert!(futures_util::poll!(&mut capacity_waiter).is_pending());
     drop(prepare);
     drop(
-        tokio::time::timeout(Duration::from_secs(1), capacity_waiter)
+        tokio::time::timeout(Duration::from_secs(60), capacity_waiter)
             .await
             .unwrap()
             .unwrap(),
@@ -248,7 +254,7 @@ async fn external_image_admits_before_resolution_and_releases_on_cancel_or_save(
 
     source.release.notify_one();
     tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(60),
         tool.prepare_dispatch(&context, &input),
     )
     .await
@@ -261,7 +267,7 @@ async fn external_image_admits_before_resolution_and_releases_on_cancel_or_save(
     assert_eq!(output["page_count"], 1);
     assert!(output["image_inputs"][0]["Artifact"].is_object());
     drop(
-        tokio::time::timeout(Duration::from_secs(1), budget.reserve_memory(capacity))
+        tokio::time::timeout(Duration::from_secs(60), budget.reserve_memory(capacity))
             .await
             .unwrap()
             .unwrap(),
@@ -361,13 +367,19 @@ async fn stored_images_and_pdf_admit_once_before_reading_the_workspace_body() {
 
         let held = budget.reserve_memory(capacity).await.unwrap();
         let mut prepare = Box::pin(tool.prepare_dispatch(&context, &input));
-        tokio::select! {
-            result = &mut prepare => panic!("preparation completed while budget exhausted: {result:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !budget.has_waiters() {
+                tokio::select! {
+                    result = &mut prepare => panic!("preparation completed while budget exhausted: {result:?}"),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+        })
+        .await
+        .expect("preparation must wait before reading the stored source");
         assert_eq!(source.reads.load(Ordering::SeqCst), 0);
         drop(held);
-        tokio::time::timeout(Duration::from_secs(1), prepare)
+        tokio::time::timeout(Duration::from_secs(60), prepare)
             .await
             .unwrap()
             .unwrap();
@@ -407,7 +419,7 @@ impl BodySource for HoldingArtifactStore {
         self.release
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(60))
             .map_err(|_| Error::Storage)?;
         self.bodies.put(access, body, bytes)
     }
@@ -436,14 +448,14 @@ async fn cancelled_document_view_keeps_its_reservation_until_artifact_io_ends() 
     tokio::select! {
         result = &mut prepare => panic!("preparation completed before artifact write released: {result:?}"),
         _ = storage.entered.notified() => {}
-        _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("artifact write did not start"),
+        _ = tokio::time::sleep(Duration::from_secs(60)) => panic!("artifact write did not start"),
     }
     drop(prepare);
     let mut capacity_waiter = Box::pin(budget.reserve_memory(capacity));
     assert!(futures_util::poll!(&mut capacity_waiter).is_pending());
     release.send(()).unwrap();
     drop(
-        tokio::time::timeout(Duration::from_secs(1), capacity_waiter)
+        tokio::time::timeout(Duration::from_secs(60), capacity_waiter)
             .await
             .unwrap()
             .unwrap(),

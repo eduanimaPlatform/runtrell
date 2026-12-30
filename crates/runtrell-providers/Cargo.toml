@@ -32,7 +32,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt"] }
 runtrell-testkit = { path = "../runtrell-testkit", version = "0.13.0-rc.26" }
 runtrell-postgres = { path = "../runtrell-postgres", version = "0.13.0-rc.26", features = ["test-support"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "test-util"] }
 
 # These wire fixtures live inside the adapter crate so they can use private
 # loopback constructors.

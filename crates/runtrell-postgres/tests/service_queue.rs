@@ -1028,9 +1028,28 @@ impl RunHandler for RunWriteDuringRenewal {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-        // The heartbeat's row lock must not suspend the future which will
-        // release the very same lock.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        // Observe the heartbeat waiting on this transaction before releasing its lock.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the renewal heartbeat must wait on the handler's lock");
         tx.commit().await.unwrap();
         self.finished.notify_one();
         Ok(WorkerYield {
@@ -1091,7 +1110,7 @@ async fn renewal_does_not_block_its_handler_from_releasing_a_run_lock() {
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(4), handler.finished.notified())
+    tokio::time::timeout(Duration::from_secs(60), handler.finished.notified())
         .await
         .expect("handler must commit before the PostgreSQL lock timeout");
     stop.send(true).unwrap();

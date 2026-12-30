@@ -405,7 +405,11 @@ Database transactions close before external model or tool I/O.
 `synchronous_commit=on` requires WAL flush before a successful write response.
 Use the stable operation identity to look up the outcome of an ambiguous
 connection or COMMIT failure. The store does not automatically replay writes.
-Updates use a five-second lock timeout and a 30-second statement timeout.
+Write transactions for the ControlStore and ExecutionLedger default to a
+five-second lock timeout and a 30-second statement timeout. The host can set
+`runtrell.write_lock_timeout` and `runtrell.write_statement_timeout` on its
+PostgreSQL session or in the surrounding host transaction. These settings take
+PostgreSQL timeout values, for example `'1min'`.
 Disk loss, asynchronous failover and exactly-once effects against arbitrary
 external APIs remain outside the storage contract.
 
@@ -445,6 +449,15 @@ The benchmark baseline included 51 shared tests each on Memory and PostgreSQL an
 
 The dedicated PostgreSQL 18.6 benchmark used 24 Runs with 20 renewals each, 480 updates per condition, at concurrency 1, 8, and 24. It measured that environment only. Large long-lived ledgers, DB kill, disk failure, and asynchronous failover were outside this run. Permit rows scale with configured capacity and used scopes. Idle tenant and Run permit rows have no garbage collector.
 
+Normal tests verify the number of renewals, claim identities and lease
+deadlines. To compare worker throughput, run the dedicated benchmark below or
+run the opt-in one-worker versus two-worker comparison on an idle test host.
+
+```sh
+cargo test -p runtrell-postgres --locked --test service_queue -- \
+  --exact two_workers_finish_the_same_batch_faster_when_run_slots_limit --ignored --nocapture
+```
+
 ### Results from 2026-10-25
 
 The dedicated database passed all 102 shared Memory and PostgreSQL cases (51 each, 89.03 seconds) and all 24 PostgreSQL-specific cases. Workspace totals were 609 passed, zero failed, and one ignored real-isolation case. Build, Clippy, formatting, hashes, and `cargo package --list --allow-dirty` passed. The historical hash check verified headers and baseline evidence for 87 adopted files. It checked zero upstream source hashes because `RIG_SNAPSHOT` was unset. Package metadata warnings remained.
@@ -467,9 +480,10 @@ PgStore implements `ExecutionStore` and supplies its own `ExecutionLedger` from 
 
 Owner, `context_operation`, and request are immutable. Indexed generated owner columns support tenant and Run lookup without loading all records. Insert is idempotent only for equal requests with the same primary key. CAS locks the target row and uses the shared `ExecutionRecord::advance` logic to verify revision, cancellation, observations, and the resource conditions and receipts. The transaction computes `reclaimed` from resources. `pending()` can query a partial index for unreclaimed rows. `resources` holds release conditions and confirmation, and `observation` holds the latest backend and cost evidence. Cancellation alone releases nothing.
 
-Ledger writes use `synchronous_commit=on`, a five-second lock timeout and a
-30-second statement timeout. SQL failures and unknown COMMIT outcomes return
-classified storage errors. Look up the result using the original identity.
+Ledger writes use `synchronous_commit=on` and the
+[write transaction timeouts](#transaction-and-persistence-boundaries).
+SQL failures and unknown COMMIT outcomes return classified storage errors.
+Look up the result using the original identity.
 The SQL fault-injection hook also applies to ledger inserts and CAS writes.
 The ledger is an independent host contract without foreign keys to Runs or
 attempts. The host binds the Run and operation and must authorize the claim
