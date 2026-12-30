@@ -3,7 +3,17 @@
 use crate::*;
 use runtrell::execution::{ExecutionLedger, ExecutionRecord, ExecutionStore};
 
-pub(crate) const WRITE_SETTINGS: &str = "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'";
+pub(crate) const WRITE_SETTINGS: &str = "
+    SET LOCAL synchronous_commit = on;
+    SELECT pg_catalog.set_config(
+        'lock_timeout',
+        COALESCE(NULLIF(pg_catalog.current_setting('runtrell.write_lock_timeout', true), ''), '5s'),
+        true
+    ), pg_catalog.set_config(
+        'statement_timeout',
+        COALESCE(NULLIF(pg_catalog.current_setting('runtrell.write_statement_timeout', true), ''), '30s'),
+        true
+    )";
 
 impl PgStore {
     pub(crate) async fn guard_run_erasure(

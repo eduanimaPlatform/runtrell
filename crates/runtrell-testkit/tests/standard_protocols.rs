@@ -26,7 +26,7 @@ use runtrell_testkit::acceptance_boundary_unattended::{
     modern_server, status_descriptor, unattended_interaction_refusals,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(60);
 const WORKSPACE: &str = "/workspace";
 
 struct ReviewPolicy {

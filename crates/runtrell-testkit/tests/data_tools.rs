@@ -10,7 +10,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 #[test]
 fn file_execution_failures_are_model_repairable() {
     let _outcomes = runtrell::test_outcomes::guard();
@@ -181,7 +181,8 @@ impl TargetValidator for Rules {
     }
 }
 struct SlowRules {
-    delay: Duration,
+    started: tokio::sync::Notify,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     version: &'static str,
     calls: Arc<AtomicUsize>,
 }
@@ -191,18 +192,13 @@ impl TargetValidator for SlowRules {
     }
     fn check(&self, _: &Target) -> Result<Vec<Diagnostic>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(self.delay);
+        self.started.notify_one();
+        self.release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(60))
+            .expect("test must release the validator");
         Ok(vec![])
-    }
-}
-#[derive(Clone)]
-struct WallClock(Instant);
-impl Clock for WallClock {
-    fn now(&self) -> u64 {
-        self.0.elapsed().as_millis() as u64
-    }
-    async fn wait_until(&self, deadline: u64) {
-        tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(self.now()))).await;
     }
 }
 fn validation_context(claim: &Claim, permission: &str) -> ToolContext {
@@ -220,7 +216,6 @@ fn validation_context(claim: &Claim, permission: &str) -> ToolContext {
     }
 }
 async fn validation_fixture(
-    delay: Duration,
     timeout: u64,
 ) -> (
     Arc<MemoryStore>,
@@ -228,6 +223,7 @@ async fn validation_fixture(
     DataStore,
     Access,
     ValidationTool<SlowRules>,
+    std::sync::mpsc::Sender<()>,
 ) {
     let store = Arc::new(MemoryStore::default());
     let account = store
@@ -244,12 +240,14 @@ async fn validation_fixture(
         owner: handle,
         agent: "main".into(),
     });
+    let (release, wait) = std::sync::mpsc::channel();
     let tool = ValidationTool {
         adapter: Arc::new(DataValidator {
             store: data.clone(),
             access: access.clone(),
             validator: SlowRules {
-                delay,
+                started: tokio::sync::Notify::new(),
+                release: std::sync::Mutex::new(wait),
                 version: "1",
                 calls: Arc::new(AtomicUsize::new(0)),
             },
@@ -259,176 +257,185 @@ async fn validation_fixture(
         run: store.get(&claim.run).await.unwrap(),
         timeout,
     };
-    (store, claim, data, access, tool)
+    (store, claim, data, access, tool, release)
 }
-#[test]
-fn slow_validation_over_thirty_seconds_applies_with_host_timeout() {
+#[tokio::test]
+async fn slow_validation_over_thirty_seconds_applies_with_host_timeout() {
     let _outcomes = runtrell::test_outcomes::guard();
-    block_on(async {
-        let (store, claim, _, _, tool) =
-            validation_fixture(Duration::from_millis(30_100), 35_000).await;
-        let clock = WallClock(Instant::now());
-        let rt = Runtime {
-            store: store.clone(),
-            model: FakeModel::scripted(vec![]),
-            tools: Vec::<BusinessTool>::new(),
-            policy: FakePolicy::default(),
-            clock,
-            validator: Arc::new(DecisionValidator::default()),
-            finalizer: Arc::new(DecisionFinalizer),
-        };
-        let descriptor = tool.descriptor();
-        assert_eq!(descriptor.timeout, 35_000);
-        assert_eq!(descriptor.retry.max_elapsed, 35_000);
-        let input = json!({"candidate":"slow"});
-        let mut request = DispatchRequest::new(
-            "slow-validation",
-            OperationKind::Tool,
-            "validate",
-            input.clone(),
-            descriptor.reserve,
-        );
-        request.account_binding = descriptor.account;
-        request.timeout = Some(descriptor.timeout);
-        let invoke = &tool;
-        let lookup = &tool;
-        let output = rt
-            .dispatch(
-                &claim,
-                request,
-                "validate",
-                |ctx| {
-                    let input = input.clone();
-                    async move { invoke.invoke(&ctx, input).await }
-                },
-                |ctx| {
-                    let input = input.clone();
-                    async move { lookup.lookup(&ctx, input).await }
-                },
-            )
-            .await
-            .unwrap();
-        assert!(matches!(output, ExternalResult::Applied { .. }));
-        assert!(store.list_operations(&claim.run).await.unwrap()[0].settled);
-    });
-}
-#[test]
-fn timed_out_validation_remains_unknown_even_after_evidence_arrives() {
-    let _outcomes = runtrell::test_outcomes::guard();
-    block_on(async {
-        let (store, claim, data, access, tool) =
-            validation_fixture(Duration::from_millis(150), 30).await;
-        let clock = WallClock(Instant::now());
-        let rt = Runtime {
-            store: store.clone(),
-            model: FakeModel::scripted(vec![]),
-            tools: Vec::<BusinessTool>::new(),
-            policy: FakePolicy::default(),
-            clock,
-            validator: Arc::new(DecisionValidator::default()),
-            finalizer: Arc::new(DecisionFinalizer),
-        };
-        let descriptor = tool.descriptor();
-        let input = json!({"candidate":"late"});
-        let mut request = DispatchRequest::new(
-            "late-validation",
-            OperationKind::Tool,
-            "validate",
-            input.clone(),
-            descriptor.reserve,
-        );
-        request.account_binding = descriptor.account;
-        request.timeout = Some(descriptor.timeout);
-        let invoke = &tool;
-        let lookup = &tool;
-        let result = rt
-            .dispatch(
-                &claim,
-                request.clone(),
-                "validate",
-                |ctx| {
-                    let input = input.clone();
-                    async move { invoke.invoke(&ctx, input).await }
-                },
-                |ctx| {
-                    let input = input.clone();
-                    async move { lookup.lookup(&ctx, input).await }
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(result, runtrell_testkit::ambiguous_fixture());
-        assert!(matches!(
-            tool.lookup(&validation_context(&claim, "validate"), input.clone())
-                .await
-                .unwrap(),
-            Lookup::Unknown
-        ));
-        assert!(!store.list_operations(&claim.run).await.unwrap()[0].settled);
-        let target = data
-            .run_target(&access, &tool.run, input.clone(), true, vec![])
-            .unwrap();
-        let wait_start = Instant::now();
-        while data.evidence(&access, &target).unwrap().is_empty()
-            && wait_start.elapsed() < Duration::from_secs(2)
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let (store, claim, _, _, tool, release) = validation_fixture(35_000).await;
+    let clock = TestClock::default();
+    let rt = Runtime {
+        store: store.clone(),
+        model: FakeModel::scripted(vec![]),
+        tools: Vec::<BusinessTool>::new(),
+        policy: FakePolicy::default(),
+        clock: clock.clone(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let descriptor = tool.descriptor();
+    assert_eq!(descriptor.timeout, 35_000);
+    assert_eq!(descriptor.retry.max_elapsed, 35_000);
+    let input = json!({"candidate":"slow"});
+    let mut request = DispatchRequest::new(
+        "slow-validation",
+        OperationKind::Tool,
+        "validate",
+        input.clone(),
+        descriptor.reserve,
+    );
+    request.account_binding = descriptor.account;
+    request.timeout = Some(descriptor.timeout);
+    let invoke = &tool;
+    let lookup = &tool;
+    let dispatch = rt.dispatch(
+        &claim,
+        request,
+        "validate",
+        |ctx| {
+            let input = input.clone();
+            async move { invoke.invoke(&ctx, input).await }
+        },
+        |ctx| {
+            let input = input.clone();
+            async move { lookup.lookup(&ctx, input).await }
+        },
+    );
+    tokio::pin!(dispatch);
+    tokio::select! {
+        result = &mut dispatch => panic!("dispatch finished before validation began: {result:?}"),
+        started = tokio::time::timeout(Duration::from_secs(60), tool.adapter.validator.started.notified()) => {
+            started.expect("validator did not begin");
         }
-        assert_eq!(data.evidence(&access, &target).unwrap().len(), 1);
-        assert!(matches!(
-            tool.lookup(&validation_context(&claim, "reconcile"), input.clone())
-                .await
-                .unwrap(),
-            Lookup::Unknown
-        ));
-        assert_eq!(tool.adapter.validator.calls.load(Ordering::SeqCst), 1);
-        let mut wrong_account = validation_context(&claim, "validate");
-        wrong_account.account_binding = "other".into();
-        assert!(matches!(
-            tool.lookup(&wrong_account, input.clone()).await,
-            Err(Error::PermissionDenied)
-        ));
-        assert!(matches!(
-            tool.lookup(
-                &validation_context(&claim, "validate"),
-                json!({"candidate":"different"})
-            )
+    }
+    clock.set(30_100);
+    release.send(()).unwrap();
+    let output = dispatch.await.unwrap();
+    assert!(matches!(output, ExternalResult::Applied { .. }));
+    assert!(store.list_operations(&claim.run).await.unwrap()[0].settled);
+}
+#[tokio::test]
+async fn timed_out_validation_remains_unknown_even_after_evidence_arrives() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let (store, claim, data, access, tool, release) = validation_fixture(30).await;
+    let clock = TestClock::default();
+    let rt = Runtime {
+        store: store.clone(),
+        model: FakeModel::scripted(vec![]),
+        tools: Vec::<BusinessTool>::new(),
+        policy: FakePolicy::default(),
+        clock: clock.clone(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(DecisionFinalizer),
+    };
+    let descriptor = tool.descriptor();
+    let input = json!({"candidate":"late"});
+    let mut request = DispatchRequest::new(
+        "late-validation",
+        OperationKind::Tool,
+        "validate",
+        input.clone(),
+        descriptor.reserve,
+    );
+    request.account_binding = descriptor.account;
+    request.timeout = Some(descriptor.timeout);
+    let invoke = &tool;
+    let lookup = &tool;
+    let dispatch = rt.dispatch(
+        &claim,
+        request.clone(),
+        "validate",
+        |ctx| {
+            let input = input.clone();
+            async move { invoke.invoke(&ctx, input).await }
+        },
+        |ctx| {
+            let input = input.clone();
+            async move { lookup.lookup(&ctx, input).await }
+        },
+    );
+    tokio::pin!(dispatch);
+    tokio::select! {
+        result = &mut dispatch => panic!("dispatch finished before validation began: {result:?}"),
+        started = tokio::time::timeout(Duration::from_secs(60), tool.adapter.validator.started.notified()) => {
+            started.expect("validator did not begin");
+        }
+    }
+    clock.set(30);
+    let result = dispatch.await.unwrap();
+    assert_eq!(result, runtrell_testkit::ambiguous_fixture());
+    assert!(matches!(
+        tool.lookup(&validation_context(&claim, "validate"), input.clone())
             .await
             .unwrap(),
-            Lookup::Unknown
-        ));
-        data.write(&access, "new", None, b"changed").await.unwrap();
-        assert!(matches!(
-            tool.lookup(&validation_context(&claim, "validate"), input.clone())
-                .await
-                .unwrap(),
-            Lookup::Unknown
-        ));
-        let recovered = rt
-            .dispatch(
-                &claim,
-                request,
-                "validate",
-                |ctx| {
-                    let input = input.clone();
-                    async move { invoke.invoke(&ctx, input).await }
-                },
-                |ctx| {
-                    let input = input.clone();
-                    async move { lookup.lookup(&ctx, input).await }
-                },
-            )
-            .await;
-        assert!(matches!(recovered, Err(Error::UsageUnknown)));
-        expect_operations(
-            &claim.run,
-            [OutcomeException::unresolved(
-                "late-validation",
-                OperationKind::Tool,
-                AmbiguityReason::InvocationInterrupted,
-            )],
-        );
-    });
+        Lookup::Unknown
+    ));
+    assert!(!store.list_operations(&claim.run).await.unwrap()[0].settled);
+    let target = data
+        .run_target(&access, &tool.run, input.clone(), true, vec![])
+        .unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while data.evidence(&access, &target).unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("validation must publish its late evidence");
+    assert_eq!(data.evidence(&access, &target).unwrap().len(), 1);
+    assert!(matches!(
+        tool.lookup(&validation_context(&claim, "reconcile"), input.clone())
+            .await
+            .unwrap(),
+        Lookup::Unknown
+    ));
+    assert_eq!(tool.adapter.validator.calls.load(Ordering::SeqCst), 1);
+    let mut wrong_account = validation_context(&claim, "validate");
+    wrong_account.account_binding = "other".into();
+    assert!(matches!(
+        tool.lookup(&wrong_account, input.clone()).await,
+        Err(Error::PermissionDenied)
+    ));
+    assert!(matches!(
+        tool.lookup(
+            &validation_context(&claim, "validate"),
+            json!({"candidate":"different"})
+        )
+        .await
+        .unwrap(),
+        Lookup::Unknown
+    ));
+    data.write(&access, "new", None, b"changed").await.unwrap();
+    assert!(matches!(
+        tool.lookup(&validation_context(&claim, "validate"), input.clone())
+            .await
+            .unwrap(),
+        Lookup::Unknown
+    ));
+    let recovered = rt
+        .dispatch(
+            &claim,
+            request,
+            "validate",
+            |ctx| {
+                let input = input.clone();
+                async move { invoke.invoke(&ctx, input).await }
+            },
+            |ctx| {
+                let input = input.clone();
+                async move { lookup.lookup(&ctx, input).await }
+            },
+        )
+        .await;
+    assert!(matches!(recovered, Err(Error::UsageUnknown)));
+    expect_operations(
+        &claim.run,
+        [OutcomeException::unresolved(
+            "late-validation",
+            OperationKind::Tool,
+            AmbiguityReason::InvocationInterrupted,
+        )],
+    );
 }
 #[test]
 fn same_validator_finalizer_contract_for_artifact_and_structured_judgment() {

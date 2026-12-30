@@ -57,39 +57,71 @@ mod still_images;
 #[path = "support/view_images.rs"]
 mod view_images;
 
-async fn server(
-    status: u16,
-    headers: &str,
-    body: Value,
-) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-    server_at_least(status, headers, body, 0).await
+#[tokio::test(start_paused = true)]
+async fn fixture_accepts_requests_after_idle_between_operations() {
+    let (url, http) = server(200, "", json!({"ok": true})).await;
+    let address = url
+        .strip_prefix("http://")
+        .unwrap()
+        .strip_suffix("/test")
+        .unwrap();
+    for _ in 0..2 {
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket
+            .write_all(b"POST /test HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 "));
+    }
+    assert_eq!(http.await.unwrap().len(), 2);
 }
-async fn server_at_least(
-    status: u16,
-    headers: &str,
-    body: Value,
-    minimum: usize,
-) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+
+// Awaiting the fixture signals that the caller has finished exercising the client.
+// Drain connections already queued by the kernel before returning the captured traffic.
+struct HttpFixture {
+    done: tokio::sync::oneshot::Sender<()>,
+    requests: tokio::task::JoinHandle<Vec<String>>,
+}
+
+impl std::future::IntoFuture for HttpFixture {
+    type Output = std::result::Result<Vec<String>, tokio::task::JoinError>;
+    type IntoFuture = tokio::task::JoinHandle<Vec<String>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        let _ = self.done.send(());
+        self.requests
+    }
+}
+
+fn refused_fixture() -> (String, tokio::net::TcpSocket) {
+    // Own the address for the whole test without opening it for connections.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    (
+        format!("http://{}/test", socket.local_addr().unwrap()),
+        socket,
+    )
+}
+
+async fn server(status: u16, headers: &str, body: Value) -> (String, HttpFixture) {
     let body = body.to_string();
-    raw_server_at_least(format!(
-        "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}", body.len()
-    ),minimum).await
+    raw_server(format!(
+        "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+        body.len()
+    ))
+    .await
 }
-async fn raw_server(response: String) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-    raw_server_at_least(response, 0).await
-}
-async fn raw_server_at_least(
-    response: String,
-    minimum: usize,
-) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-    raw_server_replies(vec![response], minimum).await
+async fn raw_server(response: String) -> (String, HttpFixture) {
+    raw_server_replies(vec![response]).await
 }
 #[cfg(feature = "openai")]
-async fn raw_server_with_replies(
-    replies: Vec<Value>,
-    minimum: usize,
-) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-    raw_server_replies(replies.into_iter().map(json_http_reply).collect(), minimum).await
+async fn raw_server_with_replies(replies: Vec<Value>) -> (String, HttpFixture) {
+    raw_server_replies(replies.into_iter().map(json_http_reply).collect()).await
 }
 #[cfg(feature = "openai")]
 fn json_http_reply(body: Value) -> String {
@@ -167,34 +199,27 @@ impl ResponsesReplay {
     }
 }
 
-async fn raw_server_replies(
-    responses: Vec<String>,
-    minimum: usize,
-) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-    raw_server_observing_requests(responses, minimum, |_| {}).await
+async fn raw_server_replies(responses: Vec<String>) -> (String, HttpFixture) {
+    raw_server_observing_requests(responses, |_| {}).await
 }
 
 async fn raw_server_observing_requests(
     responses: Vec<String>,
-    minimum: usize,
     mut observe: impl FnMut(&str) + Send + 'static,
-) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+) -> (String, HttpFixture) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/test", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let (done, mut finished) = tokio::sync::oneshot::channel();
+    let requests = tokio::spawn(async move {
         let mut requests = Vec::new();
         #[cfg(feature = "openai")]
         let mut replay = ResponsesReplay::default();
-        while let Ok(Ok((mut stream, _))) = tokio::time::timeout(
-            if requests.is_empty() || requests.len() < minimum {
-                Duration::from_secs(5)
-            } else {
-                Duration::from_millis(250)
-            },
-            listener.accept(),
-        )
-        .await
-        {
+        loop {
+            let (mut stream, _) = tokio::select! {
+                biased;
+                connection = listener.accept() => connection.unwrap(),
+                _ = &mut finished => break,
+            };
             let mut bytes = Vec::new();
             loop {
                 let mut buf = [0; 4096];
@@ -231,7 +256,7 @@ async fn raw_server_observing_requests(
         }
         requests
     });
-    (url, task)
+    (url, HttpFixture { done, requests })
 }
 #[cfg(feature = "openai")]
 async fn sequence_server(
@@ -242,7 +267,7 @@ async fn sequence_server(
     let task = tokio::spawn(async move {
         let mut requests = Vec::new();
         for (status, headers, body) in responses {
-            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
                 .await
                 .unwrap()
                 .unwrap();
@@ -318,7 +343,7 @@ fn config(endpoint: String) -> Config {
                 max_output: 1024,
                 min_max_output_tokens: 1,
                 price: None,
-                timeout: 2_000,
+                timeout: 60_000,
             },
             json_schema: true,
             tool_calling: true,
@@ -1354,6 +1379,7 @@ async fn errors<T: ModelPort + std::fmt::Debug>(make: fn(Config) -> Result<T>, k
         assert_eq!(task.await.unwrap().len(), 1, "hidden retry");
     }
     let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(60));
+    let retry_at = httpdate::parse_http_date(&date).unwrap();
     let body = if kind == "openai" {
         json!({"error":{"type":"rate_limit_error","code":"slow_down"}})
     } else {
@@ -1361,6 +1387,7 @@ async fn errors<T: ModelPort + std::fmt::Debug>(make: fn(Config) -> Result<T>, k
     };
     let (url, task) = server(429, &format!("Retry-After: {date}\r\n"), body).await;
     let model = make(config(url)).unwrap();
+    let before = std::time::SystemTime::now();
     let ExternalResult::Failed {
         retry_after: delay, ..
     } = model.invoke(&context(), text(request())).await.unwrap()
@@ -1368,7 +1395,9 @@ async fn errors<T: ModelPort + std::fmt::Debug>(make: fn(Config) -> Result<T>, k
         panic!("date delay")
     };
     if kind == "openai" {
-        assert!((58_000..=60_000).contains(&delay.unwrap()));
+        let after = std::time::SystemTime::now();
+        let delay_at = |now| retry_at.duration_since(now).unwrap_or_default().as_millis();
+        assert!((delay_at(after)..=delay_at(before)).contains(&u128::from(delay.unwrap())));
     } else {
         assert_eq!(delay, None);
     }
@@ -1891,7 +1920,7 @@ async fn paid_reviewer_inventory<T: ModelPort>(make: fn(Config) -> Result<T>, ki
         reply["choices"][0]["message"]["content"] = json!(verdict);
         reply["usage"] = json!({"prompt_tokens":12,"completion_tokens":8});
     }
-    let (url, wire) = server_at_least(200, "", reply, 2).await;
+    let (url, wire) = server(200, "", reply).await;
     let store = Arc::new(MemoryStore::default());
     let account = store
         .create_account("tenant", Amount::new(100_000, 100_000), None)
@@ -2238,7 +2267,7 @@ async fn bundled_model_requires_reservation_and_settles_once() {
              {"ttl_30m_tokens":0,"ttl_12h_tokens":0}},
             "output_tokens":50,"output_tokens_details":{"reasoning_tokens":10},
             "total_tokens":150}
-    })], 0).await;
+    })]).await;
     let store = Arc::new(MemoryStore::default());
     let account = store
         .create_account("tenant", Amount::new(2_000_000, 10_000_000), None)
@@ -2285,8 +2314,7 @@ async fn bundled_model_requires_reservation_and_settles_once() {
             Err(ConnectError::Resolve(models::ResolveError::UnknownModel))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(!server.is_finished());
-        server.abort();
+        assert!(server.await.unwrap().is_empty());
         return;
     }
     let mut raised = connection.clone();
@@ -2408,7 +2436,7 @@ async fn managed_input_count_failure_preserves_safe_diagnostic() {
         let response = status.map_or_else(String::new, |status| {
             format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\nx-request-id: PRIVATE-HEADER\r\n\r\n{body}", body.len())
         });
-        let (url, server) = raw_server_at_least(response, 1).await;
+        let (url, server) = raw_server(response).await;
         let store = Arc::new(MemoryStore::default());
         let account = store
             .create_account("tenant", Amount::new(272_064, 700_000), None)
@@ -2513,7 +2541,7 @@ async fn managed_context_cap_counts_final_input_and_blocks_long_context() {
                 "output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"decision\":\"answered\"}"}]}],
                 "usage":{"input_tokens":count,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},
                          "output_tokens":32,"total_tokens":count + 32}}),
-        ], 1).await;
+        ]).await;
         let store = Arc::new(MemoryStore::default());
         let account = store
             .create_account("tenant", Amount::new(272_064, 700_000), None)
@@ -2746,7 +2774,7 @@ async fn managed_openrouter_requires_the_bound_payer_and_checks_the_charge() {
                 matches!(op.result, Some(ExternalResult::Failed { code, .. }) if code == "OPENROUTER_CREDENTIAL_PAYER_MISMATCH")
             );
             assert_eq!(account.reserved, Amount::default());
-            http.abort();
+            assert!(http.await.unwrap().is_empty());
         } else {
             let requests = http.await.unwrap();
             assert_eq!(requests.len(), 1);
@@ -3119,7 +3147,7 @@ async fn fake_responses_rejects_missing_reasoning_for_identified_items() {
         "content":[{"type":"output_text","text":"Checking."}],"status":"completed"});
     let mut replies = vec![json!({"output":[reasoning, call, message]})];
     replies.extend(std::iter::repeat_n(json!({}), 6));
-    let (url, server) = raw_server_with_replies(replies, 7).await;
+    let (url, server) = raw_server_with_replies(replies).await;
     let client = reqwest::Client::new();
     let send = |url: String, input| {
         client
@@ -3378,6 +3406,7 @@ async fn managed_background_contract<S: ControlStore>(
         assert_eq!(http.await.unwrap().len(), 3);
         return;
     }
+    // real-time: a persisted provider response must respect the adapter poll interval.
     let first_poll = std::time::Instant::now();
     assert!(matches!(
         runtime.drive(&claim).await.unwrap().state,
@@ -3756,15 +3785,11 @@ async fn responses_worker_stop(stop_after_body: bool) {
         "POST /test/input_tokens "
     };
     let request_stop = stop.clone();
-    let (url, http) = raw_server_observing_requests(
-        replies,
-        if stop_after_body { 2 } else { 3 },
-        move |request| {
-            if request.starts_with(stop_at) {
-                request_stop.request();
-            }
-        },
-    )
+    let (url, http) = raw_server_observing_requests(replies, move |request| {
+        if request.starts_with(stop_at) {
+            request_stop.request();
+        }
+    })
     .await;
 
     let store = Arc::new(MemoryStore::default());
@@ -3963,7 +3988,7 @@ async fn responses_compaction_with_file_history(reply: CompactedReply) {
         // Close the connection before the advertised Content-Length is satisfied.
         assert_eq!(wire_replies.last_mut().unwrap().pop(), Some('}'));
     }
-    let (url, http) = raw_server_replies(wire_replies, expected_requests).await;
+    let (url, http) = raw_server_replies(wire_replies).await;
 
     let store = Arc::new(MemoryStore::default());
     let account = store

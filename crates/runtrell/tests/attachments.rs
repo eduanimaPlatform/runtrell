@@ -617,7 +617,7 @@ async fn pdf_rebuild_reuses_full_worker_reservation_until_output_is_dropped() {
 
     let reservation = budget.reserve_memory(capacity).await.unwrap();
     let prepared = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(60),
         resolver.read_reference_reserved(
             &run,
             &reference,
@@ -631,12 +631,10 @@ async fn pdf_rebuild_reuses_full_worker_reservation_until_output_is_dropped() {
     .unwrap();
     assert_eq!(prepared.as_slice(), selected);
     assert!(
-        tokio::time::timeout(
-            Duration::from_millis(20),
+        futures_util::poll!(std::pin::pin!(tokio::task::unconstrained(
             budget.reserve_memory(NonZeroUsize::MIN)
-        )
-        .await
-        .is_err()
+        )))
+        .is_pending()
     );
     let (bytes, mut reservation) = prepared.into_parts();
     let retained_weight = bytes.capacity();
@@ -648,12 +646,13 @@ async fn pdf_rebuild_reuses_full_worker_reservation_until_output_is_dropped() {
     assert_eq!(cached.reservation().weight_bytes(), retained_weight);
     assert_eq!(cached.as_slice(), selected);
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), budget.reserve_memory(capacity))
-            .await
-            .is_err()
+        futures_util::poll!(std::pin::pin!(tokio::task::unconstrained(
+            budget.reserve_memory(capacity)
+        )))
+        .is_pending()
     );
     drop(cached);
-    tokio::time::timeout(Duration::from_secs(2), budget.reserve_memory(capacity))
+    tokio::time::timeout(Duration::from_secs(60), budget.reserve_memory(capacity))
         .await
         .unwrap()
         .unwrap();

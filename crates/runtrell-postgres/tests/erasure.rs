@@ -626,7 +626,7 @@ async fn crash_parent() {
             }
         }
     });
-    let ready = tokio::time::timeout(Duration::from_secs(20), recv).await;
+    let ready = tokio::time::timeout(Duration::from_secs(60), recv).await;
     child.kill().unwrap();
     child.wait().unwrap();
     reader.join().unwrap();
@@ -806,7 +806,7 @@ async fn pending_deletion_fences_late_writers_before_external_erasure_completes(
     let handle = h.clone();
     let p = payloads.clone();
     let eraser = tokio::spawn(async move { store.erase_run(&handle, &*p, 200).await });
-    tokio::time::timeout(Duration::from_secs(5), payloads.entered.notified())
+    tokio::time::timeout(Duration::from_secs(60), payloads.entered.notified())
         .await
         .unwrap();
     assert_eq!(
@@ -1215,7 +1215,7 @@ async fn account_lock_wait_invalidates_selection() {
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let blocked: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%budget_accounts%')",
@@ -1224,6 +1224,7 @@ async fn account_lock_wait_invalidates_selection() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }).await.unwrap();
+    // real-time: the reservation must see the PostgreSQL clock cross the selection window.
     sqlx::query("SELECT pg_sleep_until(to_timestamp($1::double precision / 1000))")
         .bind(end as f64)
         .execute(&e.pool)

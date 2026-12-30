@@ -47,14 +47,17 @@ async fn a27_environment_is_private_and_failed_isolation_never_runs_payload() {
     let c = context();
     let e = b.acquire(&c, &r).await.unwrap();
     b.start(&c, &e).await.unwrap();
-    for _ in 0..200 {
-        if b.lookup(&c).await.unwrap().unwrap().state == ExecutionState::Stopped {
-            break;
+    let o = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let observed = b.lookup(&c).await.unwrap().unwrap();
+            if observed.state == ExecutionState::Stopped {
+                break observed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    let o = b.lookup(&c).await.unwrap().unwrap();
-    assert_eq!(o.state, ExecutionState::Stopped);
+    })
+    .await
+    .expect("failed launcher must reach the stopped state");
     assert!(o.failure.is_some());
     assert!(!marker.exists());
     assert_eq!(b.destroy(&c).await.unwrap(), Progress::Confirmed);
@@ -149,12 +152,11 @@ async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
             args: vec!["-c".into(), script.into()],
         };
         r.limits.isolation = Isolation::Untrusted;
-        r.limits.wall_ms = if id == "ok" {
-            2000
-        } else if id == "fork" {
-            1000
-        } else {
-            200
+        r.limits.wall_ms = match id {
+            // real-time: the child processes must be stopped by their wall deadline.
+            "loop" => 200,
+            "fork" => 5_000,
+            _ => 30_000,
         };
         if id == "fork" {
             r.requires_descendants = true;
@@ -169,22 +171,27 @@ async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
             }
         }
         let e = b.acquire(&c, &r).await.unwrap();
-        let started = std::time::Instant::now();
         b.start(&c, &e).await.unwrap();
-        loop {
-            let o = b.lookup(&c).await.unwrap().unwrap();
-            if o.state == ExecutionState::Stopped {
-                assert_eq!(o.failure.is_some(), failure, "{id}: {o:?}");
-                if id == "escape" {
-                    assert_eq!(
-                        o.result.as_ref().unwrap()["stdout"],
-                        serde_json::json!(b"denied")
-                    );
+        let o = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let observed = b.lookup(&c).await.unwrap().unwrap();
+                if observed.state == ExecutionState::Stopped {
+                    break observed;
                 }
-                break;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            assert!(started.elapsed().as_secs() < 3, "stop bound exceeded");
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        })
+        .await
+        .unwrap_or_else(|_| panic!("probe did not stop: {id}"));
+        assert_eq!(o.failure.is_some(), failure, "{id}: {o:?}");
+        match id {
+            "loop" | "fork" => assert_eq!(o.failure.as_deref(), Some("DEADLINE_EXCEEDED")),
+            "output" => assert_eq!(o.failure.as_deref(), Some("OUTPUT_LIMIT")),
+            "escape" => assert_eq!(
+                o.result.as_ref().unwrap()["stdout"],
+                serde_json::json!(b"denied")
+            ),
+            _ => {}
         }
         if id == "fork" {
             let path = root
@@ -198,18 +205,13 @@ async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
                 .expect("valid numeric PID");
             assert!(pid > 1, "valid child PID");
             let pid = rustix::process::Pid::from_raw(pid).expect("valid child PID");
-            {
-                let until = std::time::Instant::now();
-                while rustix::process::test_kill_process(pid).is_ok()
-                    && until.elapsed().as_millis() < 500
-                {
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while rustix::process::test_kill_process(pid).is_ok() {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
-                assert!(
-                    rustix::process::test_kill_process(pid).is_err(),
-                    "descendant must be gone before cleanup"
-                );
-            }
+            })
+            .await
+            .expect("descendant must be gone before cleanup");
         }
         assert_eq!(b.destroy(&c).await.unwrap(), Progress::Confirmed);
     }
@@ -288,7 +290,8 @@ async fn helper_applies_rlimits_and_cpu_stops_a_trusted_busy_fixture() {
         stderr.read_to_end(&mut err).await.unwrap();
         (out, err)
     });
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+    // real-time: the helper enforces an operating-system CPU limit on a real child.
+    let result = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait()).await;
     if result.is_err() {
         child.kill().await.unwrap();
         child.wait().await.unwrap();

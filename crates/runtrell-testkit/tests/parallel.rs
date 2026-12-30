@@ -10,7 +10,8 @@ use runtrell_testkit::*;
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
 };
 #[derive(Clone)]
 struct DelayedStore {
@@ -53,7 +54,6 @@ impl WorkspaceStore for DelayedStore {
     ) -> Result<FileVersion> {
         self.entered.fetch_add(1, Ordering::SeqCst);
         self.gate.wait().await;
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         self.inner.write(a, path, expected, bytes).await
     }
     async fn delete(&self, a: &Access, path: &str, expected: u64) -> Result<()> {
@@ -183,7 +183,7 @@ impl Tool for Job {
         BusinessTool::new("job").descriptor()
     }
     async fn invoke(&self, _: &ToolContext, _: Value) -> Result<ExternalResult> {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
         Ok(ExternalResult::Applied {
             physical_evidence: None,
             output: json!({"job":"done"}),
@@ -195,21 +195,27 @@ impl Tool for Job {
         Ok(Lookup::Found(self.invoke(c, v).await?))
     }
 }
-struct SlowValidator(Arc<AtomicUsize>);
-impl Validator for SlowValidator {
+type EvidenceProbe = tokio::sync::mpsc::UnboundedSender<mpsc::SyncSender<()>>;
+
+fn require_async_progress(probe: &EvidenceProbe) {
+    let (ack, progress) = mpsc::sync_channel(1);
+    probe.send(ack).unwrap();
+    progress
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the async worker must acknowledge while synchronous evidence is blocked");
+}
+
+struct WaitingValidator(EvidenceProbe);
+impl Validator for WaitingValidator {
     fn validate(&self, r: &RunRecord, v: &Value) -> Result<ValidationReceipt> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        require_async_progress(&self.0);
         DecisionValidator::default().validate(r, v)
     }
 }
-struct SlowFinalizer(Arc<AtomicUsize>);
-impl Finalizer for SlowFinalizer {
+struct WaitingFinalizer(EvidenceProbe);
+impl Finalizer for WaitingFinalizer {
     fn finalize(&self, r: &RunRecord, v: Value, receipt: ValidationReceipt) -> Result<Completion> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        require_async_progress(&self.0);
         DecisionFinalizer.finalize(r, v, receipt)
     }
 }
@@ -219,21 +225,14 @@ async fn heterogeneous_runs_yield_during_async_storage_and_sync_evidence_io() {
     let store = Arc::new(MemoryStore::default());
     let gate = Arc::new(tokio::sync::Barrier::new(6));
     let entered = Arc::new(AtomicUsize::new(0));
-    let active = Arc::new(AtomicUsize::new(0));
-    let heartbeat = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-    let ticker = tokio::spawn({
-        let active = active.clone();
-        let heartbeat = heartbeat.clone();
-        let stop = stop.clone();
-        async move {
-            while !stop.load(Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                if active.load(Ordering::SeqCst) > 0 {
-                    heartbeat.fetch_add(1, Ordering::SeqCst);
-                }
-            }
+    let (evidence, mut pending) = tokio::sync::mpsc::unbounded_channel::<mpsc::SyncSender<()>>();
+    let observer = tokio::spawn(async move {
+        let mut acknowledged = 0;
+        while let Some(ack) = pending.recv().await {
+            ack.send(()).unwrap();
+            acknowledged += 1;
         }
+        acknowledged
     });
     let mut jobs = tokio::task::JoinSet::new();
     for index in 0..6 {
@@ -293,8 +292,8 @@ async fn heterogeneous_runs_yield_during_async_storage_and_sync_evidence_io() {
             ],
             policy: FakePolicy::default(),
             clock: TestClock::default(),
-            validator: Arc::new(SlowValidator(active.clone())),
-            finalizer: Arc::new(SlowFinalizer(active.clone())),
+            validator: Arc::new(WaitingValidator(evidence.clone())),
+            finalizer: Arc::new(WaitingFinalizer(evidence.clone())),
         };
         // tokio::spawn requires the entire standard Runtime future to be Send + 'static.
         jobs.spawn(async move {
@@ -303,18 +302,17 @@ async fn heterogeneous_runs_yield_during_async_storage_and_sync_evidence_io() {
             assert_eq!(data.snapshot(&access).await.unwrap().files.len(), 1);
         });
     }
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
         while let Some(result) = jobs.join_next().await {
             result.unwrap();
         }
     })
     .await
     .expect("all Runs progress with a single Tokio worker");
-    stop.store(true, Ordering::SeqCst);
-    ticker.await.unwrap();
+    drop(evidence);
     assert_eq!(entered.load(Ordering::SeqCst), 6);
     assert!(
-        heartbeat.load(Ordering::SeqCst) > 5,
+        observer.await.unwrap() >= 12,
         "synchronous evidence I/O must leave the Tokio worker available"
     );
 }

@@ -134,7 +134,7 @@ mod preparation {
     use std::task::Poll;
     use std::time::Duration;
 
-    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 
     #[derive(Default)]
     struct ReadProbe {

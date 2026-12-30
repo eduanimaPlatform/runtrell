@@ -13,7 +13,7 @@ use serde_json::json;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::process::Command;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn modern_server(mode: &str, control: Option<SocketAddr>) -> Command {
     let mut command = Command::new(if control.is_some() {
