@@ -210,7 +210,9 @@ fingerprint recorded during initialization. The comparison covers relation,
 column, constraint, index, view, routine and trigger definitions. Hosts can
 grant access and add independent host tables after installation without
 changing the fingerprint. Changes to runtime objects, such as triggers on
-runtime tables, are checked. An installation without the recorded definition
+runtime tables, are checked. A foreign key from a host table to a runtime
+table changes the definition, including the internal triggers it adds to the
+referenced table. An installation without the recorded definition
 requires a fresh schema.
 
 | Condition | Result |
@@ -237,6 +239,8 @@ covers cancellation and deadline expiry, including an unleased Run.
 The API authorizes the tenant, principal and request source before cancellation.
 An API that only admits, reads and cancels service Runs needs no direct
 `UPDATE` on `service_runs` or `EXECUTE` on either wait function.
+Both `initialize` and `connect` reject `PUBLIC` execution privileges on any
+`SECURITY DEFINER` routine in the runtime schema.
 
 The SQL below illustrates the service queue grants. Substitute your initialized
 schema and existing logins. As with the other runtime tables, use dedicated
@@ -258,6 +262,25 @@ GRANT UPDATE (last_claim, takeovers, ready_at, yield_revision, capacity_scopes, 
 GRANT EXECUTE ON FUNCTION runtime.set_service_capacity_wait(
     text, text, text, numeric, numeric, jsonb, numeric
 ) TO runtime_worker;
+```
+
+To verify the host's grants, run the following query as an administrator and
+compare the returned login roles with the intended callers and administrators
+for each routine. The query includes inherited grants and grants usable
+through `SET ROLE`.
+
+```sql
+SELECT p.oid::regprocedure AS routine, r.rolname AS login
+FROM pg_proc AS p
+JOIN pg_namespace AS n ON n.oid = p.pronamespace
+CROSS JOIN pg_roles AS r
+WHERE n.nspname = 'runtime' AND p.prosecdef AND r.rolcanlogin
+  AND EXISTS (
+      SELECT FROM pg_roles AS caller
+      WHERE (caller.oid = r.oid OR pg_has_role(r.oid, caller.oid, 'SET'))
+        AND has_function_privilege(caller.oid, p.oid, 'EXECUTE')
+  )
+ORDER BY routine, login;
 ```
 
 Revoke old table-level and column-level `UPDATE` grants on `service_runs` from

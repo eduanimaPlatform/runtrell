@@ -77,6 +77,12 @@ impl Env {
     }
     async fn cleanup(&self) {
         let _ = sqlx::query(&format!(
+            "DROP SCHEMA IF EXISTS {}_host CASCADE",
+            self.schema
+        ))
+        .execute(&self.admin)
+        .await;
+        let _ = sqlx::query(&format!(
             "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
             self.schema
         ))
@@ -706,6 +712,98 @@ fn schema_definition_drift_is_refused() {
                 "connect accepted: {change}"
             );
             assert_eq!(env.snapshot().await, before);
+            env
+        });
+    }
+}
+
+#[test]
+fn schema_definition_refuses_an_inbound_foreign_key() {
+    run(|env| async move {
+        let schema = &env.schema;
+        PgStore::initialize(env.admin.clone(), schema, capacity(7))
+            .await
+            .unwrap();
+        let host = format!("{schema}_host");
+        env.sql(&format!("CREATE SCHEMA {host}")).await;
+        env.sql(&format!(
+            "CREATE TABLE {host}.results (operation text, generation text, worker text, digest text)"
+        ))
+        .await;
+        PgStore::connect(env.admin.clone(), schema, capacity(7))
+            .await
+            .unwrap();
+        env.sql(&format!(
+            "ALTER TABLE {host}.results ADD CONSTRAINT result_reference
+             FOREIGN KEY (operation, generation, worker, digest)
+             REFERENCES {schema}.late_results (operation, generation, worker, digest)"
+        ))
+        .await;
+        let (initialize, connect) = tokio::join!(
+            PgStore::initialize(env.admin.clone(), schema, capacity(7)),
+            PgStore::connect(env.admin.clone(), schema, capacity(7)),
+        );
+        assert_eq!(
+            initialize.err(),
+            Some(Error::Unsupported("postgres schema".into()))
+        );
+        assert_eq!(
+            connect.err(),
+            Some(Error::Unsupported("postgres schema".into()))
+        );
+        env.sql(&format!(
+            "ALTER TABLE {host}.results DROP CONSTRAINT result_reference"
+        ))
+        .await;
+        PgStore::connect(env.admin.clone(), schema, capacity(7))
+            .await
+            .unwrap();
+        env
+    });
+}
+
+#[test]
+fn schema_definition_refuses_public_security_definer_execution() {
+    for routine in [
+        "set_service_capacity_wait(text,text,text,numeric,numeric,jsonb,numeric)",
+        "clear_terminal_service_wait()",
+    ] {
+        run(|mut env| async move {
+            let (role, pool) = env.login_role().await;
+            let schema = &env.schema;
+            PgStore::initialize(env.admin.clone(), schema, capacity(7))
+                .await
+                .unwrap();
+            env.sql(&format!("GRANT USAGE ON SCHEMA {schema} TO {role}"))
+                .await;
+            env.sql(&format!("GRANT SELECT ON {schema}.schema_config TO {role}"))
+                .await;
+            env.sql(&format!(
+                "GRANT EXECUTE ON FUNCTION {schema}.{routine} TO {role}"
+            ))
+            .await;
+            PgStore::connect(pool.clone(), schema, capacity(7))
+                .await
+                .unwrap();
+            env.sql(&format!(
+                "GRANT EXECUTE ON FUNCTION {schema}.{routine} TO PUBLIC"
+            ))
+            .await;
+            assert_eq!(
+                PgStore::connect(pool.clone(), schema, capacity(7))
+                    .await
+                    .err(),
+                Some(Error::Unsupported("postgres schema".into())),
+                "connect accepted PUBLIC execution of {routine}"
+            );
+            assert_eq!(
+                PgStore::initialize(env.admin.clone(), schema, capacity(7))
+                    .await
+                    .err(),
+                Some(Error::Unsupported("postgres schema".into())),
+                "initialize accepted PUBLIC execution of {routine}"
+            );
+            pool.close().await;
             env
         });
     }
