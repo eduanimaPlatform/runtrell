@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.13.0-rc.26
+
+- PostgreSQL startup compares the installed runtime schema with the definition
+  of this release in one transaction and refuses a different one.
+- Refuse aggregate routines, foreign keys from other schemas, and columns,
+  defaults or checks that depend on user-defined types, functions or operators.
+- Apply PostgreSQL migration 0014. It fixes the function search path to
+  `pg_catalog, pg_temp`. The service store sets the same path on its functions.
 - PostgreSQL initialization skips migration DDL once the schema version is
   recorded. Provision an empty schema to install the current layout.
 
