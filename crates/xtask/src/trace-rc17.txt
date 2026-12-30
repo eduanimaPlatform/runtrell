@@ -53,7 +53,7 @@ ES-09|open|[`service_scopes_shared_input_body_budget_and_replay_to_the_authentic
 ES-10|environment-bound|Target deployment must demonstrate zero-to-active wake, dropped and duplicate wake, interrupted storage, rescan without duplicate work, and measured scale-out. [`periodic_rescan_recovers_a_missing_capacity_notification`](../../crates/runtrell-postgres/tests/service_queue.rs) and [`two_workers_finish_the_same_batch_faster_when_run_slots_limit`](../../crates/runtrell-postgres/tests/service_queue.rs) cover fixture paths.
 F01|done|The [snapshot inventory](../../docs/adoption/snapshot-files.json), [test map](../../docs/adoption/test-map.md) and CI `xtask hashes` step trace source paths and provenance.
 F02|done|CI locked workspace build and test resolve the adopted components from workspace paths.
-F03|environment-bound|Target deployment must exercise schema 13 startup, incompatible Runtime rejection and old Run disposition during rollout. [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs).
+F03|environment-bound|Target deployment must exercise schema installation, verified startup and refusal of an unsupported definition. [`incompatible_runtime_startup_preserves_the_queued_run`](../../crates/runtrell-postgres/tests/connect.rs).
 F04|done|CI builds and runs the `alternate_host` and `support_decision` examples with public fixtures.
 F05|done|The `alternate_host` example demonstrates host composition. [`validator_tool_and_output_wrapper_use_common_dispatch`](../../crates/runtrell-testkit/tests/data_tools.rs) covers shared dispatch.
 F06|open|Need each consumer's pin-check result, locked build and application compatibility suite. `test_manifest_matches_workspace_release` validates the manifest.
@@ -64,7 +64,7 @@ FORK-04|done|CI locked workspace build and test cover local dependency resolutio
 FORK-05|done|CI pins the toolchain and OCI base separately from workspace packages. The [dependency inventory](../../docs/adoption/dependency-licenses.md) records separate dependencies.
 FORK-06|done|CI `xtask hashes` checks source headers, pinned paths and license text against the [snapshot inventory](../../docs/adoption/snapshot-files.json).
 FORK-07|done|CI runs workspace unit, integration and doctests. The [test map](../../docs/adoption/test-map.md) records inherited and adapted coverage.
-FORK-08|done|Commit `baf49c9` pins the release and [compatibility manifest](../../docs/adoption/consumer-compatibility.json). CI checks package inventory and consumer pins.
+FORK-08|done|The [release manifest](../../docs/adoption/release-manifest.json) records the release and crate set. The consumer pin checker verifies dependency resolution.
 FORK-09|done|The [upstream independence policy](../../README.md#origin-and-licenses) assigns maintenance to the project. Commit `8e84498` records an independent runtime fix.
 FORK-10|open|Need a consumer dependency and source inventory showing that public extension contracts replaced duplicate runtime code. The pin checker covers dependency resolution.
 OPS-01|environment-bound|Need deployed telemetry showing one correlation chain through Run, model, tool, attempt, external job, execution, Artifact and usage.

@@ -1,4 +1,4 @@
-# PostgreSQL adapter (schema 13)
+# PostgreSQL adapter
 
 Phase seals are stored on the Run row. The seal transaction retires previous
 attempt payloads under the Run lock, releases the old claim and slot, and queues
@@ -75,7 +75,7 @@ PostgreSQL session affinity for `LISTEN`.
 ## Model outcome recovery
 
 `PgStore::initialize` applies `0006_outcome_retry.sql` when provisioning the schema.
-The migration adds `attempts.superseded_by_outcome_retry`, which records that a
+`attempts.superseded_by_outcome_retry` records that a
 separately reserved attempt can supply the logical result. The original attempt
 remains available for reconciliation. Read-only `PgStore::connect` checks for
 the column, so initialize the schema with an owner role before connecting
@@ -171,15 +171,15 @@ The host owns the `PgPool` and tracing subscriber. It must disable sqlx statemen
 
 For example, a `tracing_subscriber::filter::Targets` filter can set `sqlx` to `LevelFilter::OFF` while enabling `runtrell_postgres::storage` at `LevelFilter::ERROR`. The `sqlx` target prefix covers query and `sqlx::postgres::notice` events. `storage_canary_host_filter_suppresses_sqlx_query_and_notice` exercises this at a TRACE default level with both canary SQL and a PostgreSQL warning.
 
-Provision database schema version 13 in an empty schema. The Run and checkpoint wire schema remains version 1.
+Provision the database layout in an empty schema. The Run and checkpoint wire schema is version 1.
 
-Call `PgStore::initialize` with a schema owner role to apply migrations, store
+Call `PgStore::initialize` with a schema owner role to install the schema definition, store
 the capacity configuration and seed shared permits in one transaction. The
 transaction also records the fingerprint of the installed catalog definition
 in the `schema_config` table comment. Service initialization includes
 admission and event DDL in that transaction. On an existing installation,
 initialization verifies the definition and schema ownership before updating
-capacity, without replaying migrations. To change capacity on an existing
+capacity, without replaying DDL. To change capacity on an existing
 installation, stop processes using the old configuration and call
 `initialize` with the new settings. Then
 attach all processes with the new settings. Held permits count against the new
@@ -191,7 +191,7 @@ or underscore, have at most 63 bytes and cannot begin with `pg_`. The adapter
 validates and quotes identifiers and binds values. The host supplies the pool
 and manages the PostgreSQL deployment.
 
-Schema 11 adds the nullable `runs.settlement_retry` record. A terminal
+The nullable `runs.settlement_retry` record tracks the next settlement claim. A terminal
 Run with outstanding settlement is immediately eligible for its first recovery
 claim. Each such claim records the earliest time of the next claim and doubles
 the interval, starting at 4 seconds and capped at 120 seconds. A live lease
@@ -204,14 +204,14 @@ and owner-authorized settlement retain their existing lifecycle.
 
 ## Connecting to an existing schema and required privileges
 
-`connect(pool, schema, capacity)` verifies schema version 13 and matching
+`connect(pool, schema, capacity)` verifies the schema definition and matching
 capacity in `schema_config`. It compares the catalog definition with the
 fingerprint recorded during initialization. The comparison covers relation,
 column, constraint, index, view, routine and trigger definitions. Hosts can
 grant access and add independent host tables after installation without
 changing the fingerprint. Changes to runtime objects, such as triggers on
 runtime tables, are checked. An installation without the recorded definition
-requires a fresh schema with the current migrations.
+requires an empty schema initialized with this release.
 
 Foreign keys from tables in other schemas to runtime tables are refused.
 Runtime columns, defaults and checks cannot depend on user-defined types
@@ -223,7 +223,7 @@ runtime schema are refused. Installed runtime functions use a fixed
 |---|---|
 | The schema, `schema_config` table or config row is missing | `NotFound` |
 | Missing schema `USAGE` or `schema_config` `SELECT` | `PermissionDenied` |
-| Version differs from 13, or the recorded definition is absent or differs | `Unsupported("postgres schema")` |
+| The recorded definition is absent or differs from the release or catalog | `Unsupported("postgres schema")` |
 | Runtime schema contains an aggregate routine or a column, default or check depends on a user-defined type, function or operator | `Unsupported` with the reason |
 | Supplied capacity differs from stored capacity | `Conflict` |
 | Invalid schema identifier or permit-backed capacity above `bigint` | `Invalid` before SQL execution |
@@ -237,8 +237,7 @@ Subsequent operations require privileges on their tables. For example, `get` nee
 
 ### Service wait privileges
 
-Fresh schema initialization installs migration 0012. An
-`AFTER UPDATE` trigger clears capacity wait fields on the Run's first terminal
+An `AFTER UPDATE` trigger clears capacity wait fields on the Run's first terminal
 transition, in the same transaction and for the same tenant and Run. This
 covers cancellation and deadline expiry, including an unleased Run.
 The API authorizes the tenant, principal and request source before cancellation.
@@ -300,7 +299,7 @@ lease and eligibility before recording or clearing wait fields.
 | Table | Authoritative data and indexes |
 |---|---|
 | executions | Owning Run and operation composite PK, pinned request and Workspace input JSONB, numeric revision, cancellation intent, latest observation, per-resource conditions and receipts, and reclamation status. Partial index for unreclaimed rows |
-| schema_config | Schema version and configured capacity. Normal updates do not lock this row. `initialize` can change capacity |
+| schema_config | Configured capacity and definition metadata in the table comment. Normal updates do not lock this row. `initialize` can change capacity |
 | runs | Original `request_spec` before inherited deadline, effective spec, per-Run revision, generation, owner and lease, checkpoint, terminal, stop, reclamation, settlement, delivery, and receipt state. Tenant/ID PK, unique tenant/principal/request key, parent index, and unfinished Session sequence index |
 | sessions | Unique tenant/Session key, admission sequence, and `context_revision` |
 | attempts | Stable attempt ID, intent and request, send generation and count, result, external ID, usage observations, and `unsettled_result`. Unique Run/operation key/attempt, direct Run FK, and unsettled Run index. A logical operation can have multiple paid attempts |
@@ -465,7 +464,7 @@ runtime clock. Release and settlement lock the stored accounts in the same order
 replacement settlement can also lock the original attempt's accounts.
 Run policy lives in the spec. Priority and fairness weight live in
 `queue_entries.scheduling`. The scheduler uses the same `budget::queue_index`
-as the memory store. Provision schema 13 in an empty namespace.
+as the memory store. Initialize the runtime in an empty schema.
 
 ## Host-owned transaction
 

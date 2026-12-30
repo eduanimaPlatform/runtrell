@@ -106,21 +106,9 @@ media-sanitization claim. External NamespaceBackend adapters must replace the
 complete opaque run envelope atomically, prevent ABA, and honor the same durable
 removal policy for their own retained versions.
 
-The DataStore persistence unit is now a versioned Run envelope. Local storage
-initializes a layout marker in an empty root and refuses unmarked nonempty roots.
-External adapters must configure a fresh isolated key prefix for this layout;
-they must not point the new implementation at an old namespace-keyed store.
-There is no implicit old-format reader, migration or deletion of preexisting
-assets. Owners must establish the new layout and stop old runtime writers before
-enabling erasure; unrelated historical data needs its own authorized disposition.
-
-Updating a host binary without changing an existing nonempty, unmarked local root
-fails at `DataStore::local` with `Error::Storage`, before the host can serve work.
-For adoption, stop every writer sharing the old root, provision a new empty
-directory or volume, and configure every new host replica to use that same root.
-Let DataStore create its marker; adding a marker to old data does not convert the
-layout. Retain the old root separately until its authorized disposition is decided.
-Old Run/artifact references cannot be resumed against the empty store: retire the
-corresponding disposable test fixtures and create fresh coherent fixtures through
-the host's supported workflow. This change supplies no old-data migration or
-automatic reset of either host records or runtime accounting.
+The DataStore persistence unit is a versioned Run envelope. Provision an empty
+directory or volume for local storage and let `DataStore::local` create its
+layout marker. An unmarked nonempty root returns `Error::Storage`. External
+adapters use a dedicated prefix for Run envelopes in an empty keyspace.
+Configure replicas to use the same storage and keep Run and artifact
+references paired with the data they address.

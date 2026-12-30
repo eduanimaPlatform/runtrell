@@ -98,7 +98,7 @@ and timestamped claim logs are needed to establish ordering.
 ```bash
 sql -v run="$RUN" <<'SQL'
 BEGIN READ ONLY;
-SELECT clock_timestamp(), version FROM :"schema".schema_config;
+SELECT clock_timestamp(), capacity FROM :"schema".schema_config;
 SELECT tenant, id, generation, owner_worker, owner_generation, lease_until,
        revision, completion, stop, cleanup, settlement
   FROM :"schema".runs WHERE id = :'run';
@@ -370,7 +370,7 @@ its frozen versions; the second records the new configuration.
 
 **Setup.** Prepare a release manifest mapping consumers and container roles
 to checked source revisions, package versions and expected immutable images.
-Use the [consumer pin checker](../adoption/consumer-compatibility.md) for
+Use the [consumer pin checker](../adoption/release-manifest.md) for
 applicable Rust consumers.
 
 **Inject.** Roll out the test worker image using the command in OPS-06 and
@@ -421,7 +421,7 @@ sql -c 'SELECT current_database()'
 k apply -f "$INIT_MANIFEST"
 k wait --for=condition=complete job/runtrell-init --timeout=180s
 sql <<'SQL'
-SELECT version FROM :"schema".schema_config WHERE singleton;
+SELECT capacity FROM :"schema".schema_config WHERE singleton;
 SQL
 ```
 
@@ -434,7 +434,7 @@ Sandbox profile, run the applicable target isolation and recovery fixtures
 identified by the [isolation workflow](../../.github/workflows/ci.yml).
 
 **Observe and pass.** Startup before initialization fails explicitly, the
-initializer creates schema 13 for this baseline, and both roles connect
+initializer installs the current definition, and both roles connect
 after it. The canary and its replay produce one durable admission and
 completion. Reinitialization preserves the canary. Incompatible startup
 does not serve against or change the older schema. Record the fixture

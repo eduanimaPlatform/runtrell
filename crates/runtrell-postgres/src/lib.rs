@@ -103,24 +103,6 @@ struct QueueWire {
     deadline: u64,
 }
 
-const SCHEMA_VERSION: i32 = 13;
-const MIGRATIONS: &[&str] = &[
-    include_str!("../migrations/0001.sql"),
-    include_str!("../migrations/0002_owner_receipts.sql"),
-    include_str!("../migrations/0003_erasure.sql"),
-    include_str!("../migrations/0004_allowances.sql"),
-    include_str!("../migrations/0005_service_runs.sql"),
-    include_str!("../migrations/0006_outcome_retry.sql"),
-    include_str!("../migrations/0007_capacity_wait.sql"),
-    include_str!("../migrations/0008_accepted_external_id.sql"),
-    include_str!("../migrations/0009_storage_control.sql"),
-    include_str!("../migrations/0010_capacity_deadline.sql"),
-    include_str!("../migrations/0011_late_result_rejection.sql"),
-    include_str!("../migrations/0012_service_capacity_wait.sql"),
-    include_str!("../migrations/0013_send_worker.sql"),
-    include_str!("../migrations/0014_function_search_path.sql"),
-];
-
 impl PgStore {
     fn new(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
         if schema.is_empty()
@@ -166,17 +148,17 @@ impl PgStore {
     /// Processes that only attach use [`PgStore::connect`].
     /// Permit-backed limits must fit a PostgreSQL `bigint`.
     pub async fn initialize(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
-        Self::initialize_with_migrations(pool, schema, capacity, &[]).await
+        Self::initialize_with_schema(pool, schema, capacity, "").await
     }
 
     /// Installs trusted service DDL in the runtime initialization transaction.
-    /// Additional migrations receive the same validated `{{schema}}` substitution.
+    /// The extension definition receives the same validated `{{schema}}` substitution.
     #[doc(hidden)]
-    pub async fn initialize_with_migrations(
+    pub async fn initialize_with_schema(
         pool: PgPool,
         schema: &str,
         capacity: Capacity,
-        migrations: &[&str],
+        extension_sql: &str,
     ) -> Result<Self> {
         let store = Self::new(pool, schema, capacity)?;
         let mut tx = store
@@ -198,12 +180,11 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
-        let fresh = schema::prepare(&mut tx, schema, &store.schema, migrations).await?;
+        let fresh = schema::prepare(&mut tx, schema, &store.schema, extension_sql).await?;
         let config = capacity_value(&store.capacity);
         if fresh {
             sqlx::query(&format!(
-                "INSERT INTO {}.schema_config(singleton,version,capacity)
-                 VALUES (true,{SCHEMA_VERSION},$1)",
+                "INSERT INTO {}.schema_config(singleton,capacity) VALUES (true,$1)",
                 store.schema
             ))
             .bind(&config)
@@ -211,16 +192,13 @@ impl PgStore {
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
         }
-        let (version, saved): (i32, Value) = sqlx::query_as(&format!(
-            "SELECT version,capacity FROM {}.schema_config WHERE singleton",
+        let saved: Value = sqlx::query_scalar(&format!(
+            "SELECT capacity FROM {}.schema_config WHERE singleton",
             store.schema
         ))
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| storage("PgStore::initialize", e))?;
-        if version != SCHEMA_VERSION {
-            return Err(Error::Unsupported("postgres schema".into()));
-        }
         if saved != config {
             sqlx::query(&format!(
                 "UPDATE {}.schema_config SET capacity=$1 WHERE singleton",
@@ -260,20 +238,20 @@ impl PgStore {
     ///
     /// Errors: `NotFound` when the schema or config is absent;
     /// `PermissionDenied` when the role lacks the required privileges;
-    /// `Unsupported("postgres schema")` for another version or a mismatched
-    /// definition; `Conflict` when `capacity` differs; `Invalid` for an invalid
-    /// schema name or a permit-backed limit that exceeds `bigint`.
+    /// `Unsupported("postgres schema")` for a mismatched definition;
+    /// `Conflict` when `capacity` differs; `Invalid` for an invalid schema
+    /// name or a permit-backed limit that exceeds `bigint`.
     pub async fn connect(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
-        Self::connect_with_migrations(pool, schema, capacity, &[]).await
+        Self::connect_with_schema(pool, schema, capacity, "").await
     }
 
     /// Attaches to a runtime installed with the specified service DDL.
     #[doc(hidden)]
-    pub async fn connect_with_migrations(
+    pub async fn connect_with_schema(
         pool: PgPool,
         schema: &str,
         capacity: Capacity,
-        migrations: &[&str],
+        extension_sql: &str,
     ) -> Result<Self> {
         let store = Self::new(pool, schema, capacity)?;
         let mut tx = store
@@ -288,18 +266,15 @@ impl PgStore {
         )
         .await
         .map_err(|e| storage("PgStore::connect", e))?;
-        schema::verify(&mut tx, schema, migrations, "PgStore::connect").await?;
-        let row: Option<(i32, Value)> = sqlx::query_as(&format!(
-            "SELECT version,capacity FROM {}.schema_config WHERE singleton",
+        schema::verify(&mut tx, schema, extension_sql, "PgStore::connect").await?;
+        let row: Option<Value> = sqlx::query_scalar(&format!(
+            "SELECT capacity FROM {}.schema_config WHERE singleton",
             store.schema
         ))
         .fetch_optional(&mut *tx)
         .await
         .map_err(connect_error)?;
-        let (version, saved) = row.ok_or(Error::NotFound)?;
-        if version != SCHEMA_VERSION {
-            return Err(Error::Unsupported("postgres schema".into()));
-        }
+        let saved = row.ok_or(Error::NotFound)?;
         if saved != capacity_value(&store.capacity) {
             return Err(Error::Conflict);
         }

@@ -133,7 +133,7 @@ jobs:
       - name: Package inventory
         if: matrix.feature == 'default'
         run: cargo package --workspace --list --locked
-      - name: Consumer compatibility manifest and Git pin check
+      - name: Release manifest and consumer Git pin check
         if: matrix.feature == 'default'
         run: cargo test -p xtask --locked consumer_pin
 

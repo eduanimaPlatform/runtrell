@@ -470,11 +470,16 @@ async fn final_catalog() {
     let objects: Vec<(String,String)> = sqlx::query_as("SELECT c.relname,c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname IN ('operations','budget_entries') ORDER BY c.relname")
         .bind(&schema).fetch_all(&pool).await.unwrap();
     assert_eq!(objects, vec![("budget_entries".into(), "v".into())]);
-    let version: i32 = sqlx::query_scalar(&format!("SELECT version FROM {schema}.schema_config"))
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(version, 13);
+    let config_columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns
+         WHERE table_schema = $1 AND table_name = 'schema_config'
+         ORDER BY column_name",
+    )
+    .bind(&schema)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(config_columns, ["capacity", "singleton"]);
     for (label, query) in [
         (
             "relations",

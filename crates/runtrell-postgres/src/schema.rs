@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-use crate::{MIGRATIONS, storage};
+use crate::storage;
 use runtrell::{Error, Result, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgConnection;
+
+const SCHEMA: &str = include_str!("schema.sql");
 
 #[derive(Deserialize, Serialize)]
 struct Definition {
@@ -21,7 +23,7 @@ pub(super) async fn prepare(
     conn: &mut PgConnection,
     schema: &str,
     quoted: &str,
-    migrations: &[&str],
+    extension_sql: &str,
 ) -> Result<bool> {
     let state: Option<(bool, bool)> = sqlx::query_as(
         "SELECT n.nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user),
@@ -36,7 +38,7 @@ pub(super) async fn prepare(
     match state {
         Some((false, _)) => return Err(Error::PermissionDenied),
         Some((true, true)) => {
-            verify(conn, schema, migrations, "PgStore::initialize").await?;
+            verify(conn, schema, extension_sql, "PgStore::initialize").await?;
             return Ok(false);
         }
         Some((true, false)) => {}
@@ -48,8 +50,11 @@ pub(super) async fn prepare(
         }
     }
 
-    for migration in MIGRATIONS.iter().chain(migrations) {
-        sqlx::raw_sql(&migration.replace("{{schema}}", quoted))
+    for ddl in [SCHEMA, extension_sql]
+        .into_iter()
+        .filter(|ddl| !ddl.is_empty())
+    {
+        sqlx::raw_sql(&ddl.replace("{{schema}}", quoted))
             .execute(&mut *conn)
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
@@ -59,8 +64,8 @@ pub(super) async fn prepare(
     // the DDL. DML grants on schema_config do not confer permission to set it.
     let (relations, fingerprint) = catalog(conn, schema, None, "PgStore::initialize").await?;
     let definition = Definition {
-        source: digest(&json!(MIGRATIONS)),
-        extension: digest(&json!(migrations)),
+        source: digest(&json!(SCHEMA)),
+        extension: digest(&json!(extension_sql)),
         relations,
         fingerprint,
     };
@@ -82,7 +87,7 @@ pub(super) async fn prepare(
 pub(super) async fn verify(
     conn: &mut PgConnection,
     schema: &str,
-    migrations: &[&str],
+    extension_sql: &str,
     operation: &'static str,
 ) -> Result<()> {
     let config: Option<(bool, bool, Option<String>)> = sqlx::query_as(
@@ -102,8 +107,8 @@ pub(super) async fn verify(
     }
     let definition: Definition =
         serde_json::from_str(&recorded.ok_or_else(incompatible)?).map_err(|_| incompatible())?;
-    if definition.source != digest(&json!(MIGRATIONS))
-        || (!migrations.is_empty() && definition.extension != digest(&json!(migrations)))
+    if definition.source != digest(&json!(SCHEMA))
+        || (!extension_sql.is_empty() && definition.extension != digest(&json!(extension_sql)))
     {
         return Err(incompatible());
     }

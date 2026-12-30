@@ -93,16 +93,14 @@ capacity. Existing permits count against the new limits until released.
 runtime and changes nothing: one read-only transaction, no DDL, no write to
 `schema_config` or capacity. It needs only `USAGE` on the schema and `SELECT` on
 `schema_config`, and fails with `NotFound` (missing schema or config),
-`PermissionDenied`, `Unsupported` (different version or schema definition), or
-`Conflict` (different capacity). To replace an earlier installation, choose an
-unused schema name and initialize it as the owner before pointing clients at
-it. Fresh initialization installs all bundled migrations. The API login can
+`PermissionDenied`, `Unsupported` (different schema definition), or
+`Conflict` (different capacity). The API login can
 admit and cancel service Runs without `UPDATE` on `service_runs`. See the
 [PostgreSQL grant example](docs/design/postgres.md#service-wait-privileges).
 
 ## Execution service
 
-Provision a fresh PostgreSQL schema version 13 with
+Provision an empty PostgreSQL schema with
 `runtrell_service::Store::initialize`. Mount both transports from a single
 `runtrell_service::Service` with a host policy that authenticates callers,
 derives runtime specifications from verified submission bodies and authorizes artifact references.

@@ -219,11 +219,8 @@ fn redacted_reasoning_without_its_item_is_blank() {
     assert!(!with_item.is_blank());
 }
 
-/// A document's text and its file keep the JSON they have always had: a
-/// file is its source's spelling, text is `text`, and the old `string`
-/// spelling loads as text for a document and as base64 data for media.
 #[test]
-fn document_data_keeps_its_json_and_reads_the_string_spelling() {
+fn document_data_round_trips_text_and_file_sources() {
     use super::{DocumentData, DocumentSourceKind};
     use serde_json::json;
 
@@ -253,22 +250,22 @@ fn document_data_keeps_its_json_and_reads_the_string_spelling() {
     assert_eq!(serde_json::to_value(&text).ok(), Some(spelled.clone()));
     assert_eq!(
         serde_json::from_value::<DocumentData>(spelled).ok(),
-        Some(text.clone())
-    );
-
-    let legacy = json!({"type": "string", "value": "notes"});
-    assert_eq!(
-        serde_json::from_value::<DocumentData>(legacy.clone()).ok(),
         Some(text)
     );
-    assert_eq!(
-        serde_json::from_value::<DocumentSourceKind>(legacy).ok(),
-        Some(DocumentSourceKind::Base64("notes".into()))
-    );
+
     assert_eq!(
         DocumentData::default(),
         DocumentData::File(DocumentSourceKind::Unknown)
     );
+}
+
+#[test]
+fn document_and_media_data_reject_the_old_string_tag() {
+    use super::{DocumentData, DocumentSourceKind};
+
+    let old = serde_json::json!({"type": "string", "value": "notes"});
+    assert!(serde_json::from_value::<DocumentData>(old.clone()).is_err());
+    assert!(serde_json::from_value::<DocumentSourceKind>(old).is_err());
 }
 
 #[test]

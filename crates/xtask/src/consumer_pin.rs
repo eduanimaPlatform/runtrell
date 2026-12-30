@@ -97,7 +97,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     let [lock, url, commit, required @ ..] = args else {
         return Err("usage: consumer-pin <Cargo.lock> <git url> <commit> <crate>...".into());
     };
-    let manifest = std::fs::read_to_string(root.join("docs/adoption/consumer-compatibility.json"))?;
+    let manifest = std::fs::read_to_string(root.join("docs/adoption/release-manifest.json"))?;
     let lock =
         std::fs::read_to_string(lock).map_err(|error| format!("cannot read {lock}: {error}"))?;
     match check(
@@ -128,7 +128,7 @@ mod tests {
     }
 
     fn manifest() -> serde_json::Value {
-        let path = root().join("docs/adoption/consumer-compatibility.json");
+        let path = root().join("docs/adoption/release-manifest.json");
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
     }
 
@@ -183,10 +183,12 @@ mod tests {
             .collect();
         listed.sort();
         assert_eq!(listed, crates);
-        let postgres =
-            fs::read_to_string(root().join("crates/runtrell-postgres/src/lib.rs")).unwrap();
-        let schema = manifest["postgres_schema"].as_i64().unwrap();
-        assert!(postgres.contains(&format!("const SCHEMA_VERSION: i32 = {schema};")));
+        let schemas = manifest["postgres_schema"].as_object().unwrap();
+        assert_eq!(schemas.len(), 2);
+        for kind in ["runtime", "service_extension"] {
+            let path = schemas[kind].as_str().unwrap();
+            assert!(root().join(path).is_file(), "missing definition: {path}");
+        }
     }
 
     #[test]

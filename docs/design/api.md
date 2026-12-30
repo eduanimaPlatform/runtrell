@@ -320,8 +320,9 @@ Postgres additionally exposes `resume_held_in(&mut tx, ...)` and
 `settle_recovered_in(&mut tx, ...)` with the same remaining arguments and code path.
 The caller owns COMMIT; an error rolls the call back to its savepoint. Host audit
 and runtime receipt/effect can share that transaction. See [Postgres](postgres.md)
-for migration, locking and privileges, and [budget](budget.md#price-lines-and-owner-settlement-recovery)
-for accounting checks.
+for initialization, locking and privileges, and [budget](budget.md#price-lines-and-owner-settlement-recovery)
+for accounting checks. See [tool outcome evidence](../operation-boundary.md)
+for reconciliation of a send with an uncertain outcome.
 
 <!-- generated-contracts -->
 ## Rust API contracts

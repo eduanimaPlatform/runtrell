@@ -187,7 +187,7 @@ fn least_privilege_role_connects_without_changing_the_runtime() {
         for sql in [
             format!("CREATE TABLE \"{schema}\".extra(x int)"),
             format!("ALTER TABLE \"{schema}\".runs ADD COLUMN x int"),
-            format!("UPDATE \"{schema}\".schema_config SET version = version"),
+            format!("UPDATE \"{schema}\".schema_config SET capacity = capacity"),
             format!(
                 "INSERT INTO \"{schema}\".capacity_slots(scope, ordinal) VALUES ('q:global', 1)"
             ),
@@ -274,7 +274,7 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         .fetch_one(&env.admin)
         .await
         .unwrap();
-        assert_eq!(tables, 0, "connect must not run the migration");
+        assert_eq!(tables, 0, "connect must not install the schema");
         env.sql(&format!("DROP SCHEMA \"{schema}\"")).await;
 
         // 3. Initialized runtime; every refusal below leaves the snapshot untouched.
@@ -313,28 +313,19 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         let _ = blind_role;
         assert_eq!(env.snapshot().await, baseline);
 
-        // 4. Another schema version (the CHECK is dropped so a mismatch can exist).
+        // 4. The former layout had a required version column and check.
         env.sql(&format!(
-            "ALTER TABLE \"{schema}\".schema_config DROP CONSTRAINT schema_config_version_check"
+            "ALTER TABLE \"{schema}\".schema_config ADD COLUMN version int NOT NULL DEFAULT 13
+             CHECK (version = 13)"
         ))
         .await;
-        env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 10"
-        ))
-        .await;
-        let versioned = env.snapshot().await;
+        let old_schema = env.snapshot().await;
         assert_eq!(
             PgStore::connect(pool.clone(), &schema, capacity(7))
                 .await
                 .err(),
             Some(Error::Unsupported("postgres schema".into()))
         );
-        assert_eq!(env.snapshot().await, versioned);
-        env.sql(&format!(
-            "ALTER TABLE \"{schema}\".runs RENAME COLUMN service_root TO missing_service_root"
-        ))
-        .await;
-        let old_schema = env.snapshot().await;
         assert_eq!(
             PgStore::initialize(env.admin.clone(), &schema, capacity(7))
                 .await
@@ -343,16 +334,7 @@ fn mismatch_and_missing_runtime_are_refused_without_writes() {
         );
         assert_eq!(env.snapshot().await, old_schema);
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 13"
-        ))
-        .await;
-
-        env.sql(&format!(
-            "ALTER TABLE \"{schema}\".runs RENAME COLUMN missing_service_root TO service_root"
-        ))
-        .await;
-        env.sql(&format!(
-            "ALTER TABLE \"{schema}\".schema_config ADD CONSTRAINT schema_config_version_check CHECK (version = 13)"
+            "ALTER TABLE \"{schema}\".schema_config DROP COLUMN version"
         ))
         .await;
 
@@ -437,11 +419,7 @@ fn incompatible_runtime_startup_preserves_the_queued_run() {
         drop(store);
 
         env.sql(&format!(
-            "ALTER TABLE \"{schema}\".schema_config DROP CONSTRAINT schema_config_version_check"
-        ))
-        .await;
-        env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 10"
+            "ALTER TABLE \"{schema}\".runs ALTER COLUMN service_root SET DEFAULT false"
         ))
         .await;
         assert_eq!(
@@ -457,11 +435,7 @@ fn incompatible_runtime_startup_preserves_the_queued_run() {
             Some(Error::Unsupported("postgres schema".into()))
         );
         env.sql(&format!(
-            "UPDATE \"{schema}\".schema_config SET version = 13"
-        ))
-        .await;
-        env.sql(&format!(
-            "ALTER TABLE \"{schema}\".schema_config ADD CONSTRAINT schema_config_version_check CHECK (version = 13)"
+            "ALTER TABLE \"{schema}\".runs ALTER COLUMN service_root DROP DEFAULT"
         ))
         .await;
         let restored = PgStore::connect(env.admin.clone(), schema, capacity(7))
@@ -493,7 +467,7 @@ fn connect_requires_storage_control_columns() {
             ("attempts", "usage_receipt"),
         ] {
             env.sql(&format!(
-                "ALTER TABLE {}.{table} RENAME COLUMN {column} TO before_migration",
+                "ALTER TABLE {}.{table} RENAME COLUMN {column} TO renamed_for_test",
                 env.schema
             ))
             .await;
@@ -505,7 +479,7 @@ fn connect_requires_storage_control_columns() {
                 "connect accepted a schema without {table}.{column}"
             );
             env.sql(&format!(
-                "ALTER TABLE {}.{table} RENAME COLUMN before_migration TO {column}",
+                "ALTER TABLE {}.{table} RENAME COLUMN renamed_for_test TO {column}",
                 env.schema
             ))
             .await;
@@ -741,11 +715,11 @@ fn initialize_refuses_untracked_column_and_expression_dependencies() {
                 definition.replace("{host}", &host)
             );
             assert_eq!(
-                PgStore::initialize_with_migrations(
+                PgStore::initialize_with_schema(
                     env.admin.clone(),
                     &env.schema,
                     capacity(7),
-                    &[&extension],
+                    &extension,
                 )
                 .await
                 .err(),
@@ -762,13 +736,13 @@ fn initialize_refuses_untracked_column_and_expression_dependencies() {
 #[test]
 fn initialize_refuses_aggregates_with_a_schema_error() {
     run(|env| async move {
-        let result = PgStore::initialize_with_migrations(
+        let result = PgStore::initialize_with_schema(
             env.admin.clone(),
             &env.schema,
             capacity(7),
-            &["CREATE AGGREGATE {{schema}}.total(int) (
+            "CREATE AGGREGATE {{schema}}.total(int) (
                    SFUNC = pg_catalog.int4pl, STYPE = int, INITCOND = '0'
-               )"],
+               )",
         )
         .await;
         assert_eq!(
@@ -793,11 +767,11 @@ fn initialize_refuses_inbound_foreign_keys_in_extension_ddl() {
              )"
         );
         assert_eq!(
-            PgStore::initialize_with_migrations(
+            PgStore::initialize_with_schema(
                 env.admin.clone(),
                 &env.schema,
                 capacity(7),
-                &[&extension],
+                &extension,
             )
             .await
             .err(),

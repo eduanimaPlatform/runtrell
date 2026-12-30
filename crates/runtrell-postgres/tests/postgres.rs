@@ -2034,7 +2034,7 @@ async fn abandoned_transactions_are_discarded_before_reads_and_writes() {
 }
 
 #[tokio::test]
-async fn idle_connection_reuses_backend_regardless_of_legacy_probe_setting() {
+async fn idle_connection_reuses_backend_after_transaction_drop() {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
     let pool = runtrell_postgres::pool_options()
         .max_connections(1)
@@ -2044,10 +2044,6 @@ async fn idle_connection_reuses_backend_regardless_of_legacy_probe_setting() {
     let mut conn = pool.acquire().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::query("SET runtrell.pool_probe = 'active'")
-        .execute(&mut *conn)
         .await
         .unwrap();
     let tx = sqlx::Connection::begin(&mut *conn).await.unwrap();
