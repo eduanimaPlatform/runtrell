@@ -23,14 +23,52 @@ const SCHEMA: &str = include_str!("schema.sql");
 impl Store {
     /// Install the admission schema alongside the runtime schema as its owner.
     pub async fn initialize(pool: PgPool, schema: &str, capacity: Capacity) -> Result<(), Failure> {
-        PgStore::initialize_with_schema(pool, schema, capacity, SCHEMA).await?;
+        Self::initialize_with_schema(pool, schema, capacity, "").await
+    }
+
+    /// [`Self::initialize`] with trusted host DDL in the same definition and
+    /// transaction. `{{schema}}` in `host_sql` is replaced with the quoted
+    /// schema name. The host DDL is part of the recorded definition, and every
+    /// later start must supply the same text.
+    pub async fn initialize_with_schema(
+        pool: PgPool,
+        schema: &str,
+        capacity: Capacity,
+        host_sql: &str,
+    ) -> Result<(), Failure> {
+        PgStore::initialize_with_schema(pool, schema, capacity, SCHEMA, host_sql).await?;
         Ok(())
     }
 
     /// Open an already initialized schema with a restricted admission login.
     pub async fn connect(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self, Failure> {
-        let runtime = PgStore::connect_with_schema(pool.clone(), schema, capacity, SCHEMA).await?;
-        runtime.verify_admission_privileges().await?;
+        Self::connect_with_schema(pool, schema, capacity, "").await
+    }
+
+    /// [`Self::connect`] for a schema installed with `host_sql`.
+    pub async fn connect_with_schema(
+        pool: PgPool,
+        schema: &str,
+        capacity: Capacity,
+        host_sql: &str,
+    ) -> Result<Self, Failure> {
+        let store = Self::connect_trusted_with_schema(pool, schema, capacity, host_sql).await?;
+        store.runtime.verify_admission_privileges().await?;
+        Ok(store)
+    }
+
+    /// Open for an admission process that the host itself trusts to write
+    /// runtime state. The definition and capacity are checked, the privileges of
+    /// the login are not: confining them is the host's responsibility. Use
+    /// [`Self::connect_with_schema`] for a restricted admission login.
+    pub async fn connect_trusted_with_schema(
+        pool: PgPool,
+        schema: &str,
+        capacity: Capacity,
+        host_sql: &str,
+    ) -> Result<Self, Failure> {
+        let runtime =
+            PgStore::connect_with_schema(pool.clone(), schema, capacity, SCHEMA, host_sql).await?;
         let schema = format!("\"{schema}\"");
         sqlx::query(&format!(
             "SELECT 1 FROM {schema}.service_admissions LIMIT 0"
@@ -45,6 +83,16 @@ impl Store {
             runtime,
             schema,
         })
+    }
+
+    /// Check that the schema is the installation of this service with
+    /// `host_sql`, for a host process that does not serve admissions.
+    pub async fn verify_schema(
+        pool: PgPool,
+        schema: &str,
+        host_sql: &str,
+    ) -> Result<(), runtrell::Error> {
+        PgStore::verify_schema(pool, schema, SCHEMA, host_sql).await
     }
 
     pub(crate) async fn submit(

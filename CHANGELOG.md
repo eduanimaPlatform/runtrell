@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.13.0-rc.27
+
+- Install trusted host DDL with the runtime and the execution service in one
+  definition and transaction through
+  `runtrell_service::Store::initialize_with_schema`. The host DDL is part of the
+  recorded fingerprint, and a start with another host DDL is refused.
+  `Store::verify_schema` checks the definition for processes that do not serve
+  admissions.
+- The admission privilege check covers the objects of the runtime and service
+  definitions, recorded at installation, and the views and rules that use their
+  relations. Writes on host objects are accepted. Schema `CREATE`, ownership,
+  role attributes and reachable roles stay refused.
+- Add `Store::connect_trusted_with_schema` for a host whose admission process is
+  itself trusted to write runtime state. It checks the definition and capacity
+  without checking the privileges of the login.
+- Schemas installed by earlier releases are not accepted. Install into an empty
+  schema.
+
 ## 0.13.0-rc.26
 
 - Install the PostgreSQL runtime and execution-service definitions into an empty
