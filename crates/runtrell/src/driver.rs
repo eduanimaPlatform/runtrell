@@ -308,7 +308,17 @@ impl<
             .await?;
         }
         bx(|| self.reconcile_operations(c, Some("cancel"))).await?;
-        let r = bx(|| self.store.get(&c.run)).await?;
+        let mut r = bx(|| self.store.get(&c.run)).await?;
+        if matches!(r.state, RunState::Terminal(Terminal::Cancelled(_)))
+            && r.pending_phase().is_some()
+        {
+            // Finish the sealed phase's payload erasure. No later phase opens.
+            match bx(|| self.resume_phase(c, r.clone())).await {
+                Ok(run) => r = run,
+                Err(Error::Pending(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
         bx(|| self.observe_run(&r)).await;
         Ok(r)
     }

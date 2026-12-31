@@ -26,6 +26,8 @@
 - Record Watch events through database triggers and project terminal events
   from the stored Run. Match a completion to settlement by tenant, Run ID,
   and completion ID.
+- Open the next phase after cancelling a Run in a sealed phase so that payload
+  erasure completes. Keep selecting a Run until its last seal is purged.
 
 ## 0.13.0-rc.25
 

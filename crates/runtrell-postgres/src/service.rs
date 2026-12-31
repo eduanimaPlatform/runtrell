@@ -9,12 +9,14 @@ use sqlx::{Acquire, Postgres, Transaction};
 
 // A terminal cancellation may still need transcript cleanup after the last
 // claim released its slot. Attempt it once per revision if the purge is blocked.
+// A sealed phase keeps retrying until the host confirms its payload erasure.
 const UNFINISHED: &str = "(NOT (r.state ? 'Terminal') OR r.stop IN ('\"Pending\"','\"Unknown\"')
     OR r.cleanup IN ('\"Pending\"','\"Unknown\"')
     OR r.settlement IN ('\"Pending\"','\"Unknown\"')
     OR (r.state->'Terminal' ? 'Cancelled' AND r.cancel IS NOT NULL AND r.transcript_purge IS NULL
         AND r.spec->>'transcript' IN ('purge_on_failure', 'purge_on_terminal')
-        AND (s.yield_revision IS NULL OR r.revision > s.yield_revision)))";
+        AND (s.yield_revision IS NULL OR r.revision > s.yield_revision
+            OR r.phase->'seals'->-1->'purged_at' = 'null'::jsonb)))";
 
 const ELIGIBLE: &str =
     "r.erasure IS NULL AND (r.lease_until IS NULL OR r.lease_until <= $1::text::numeric)

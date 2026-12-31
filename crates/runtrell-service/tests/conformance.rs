@@ -2387,15 +2387,143 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
 
 #[tokio::test]
 async fn cancel_settled_run_allows_erasure_after_restart() {
-    cancel_without_work_allows_erasure("cancel_settled", false).await;
+    cancel_without_work_allows_erasure("cancel_settled", CancelPoint::Settled).await;
 }
 
 #[tokio::test]
 async fn cancel_after_prior_phase_purge_allows_erasure_after_restart() {
-    cancel_without_work_allows_erasure("cancel_after_phase", true).await;
+    cancel_without_work_allows_erasure("cancel_after_phase", CancelPoint::Opened).await;
 }
 
-async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
+#[tokio::test]
+async fn cancel_after_phase_seal_retries_purge_until_it_releases_capacity() {
+    cancel_without_work_allows_erasure("cancel_sealed_phase", CancelPoint::Sealed).await;
+}
+
+#[derive(PartialEq)]
+enum CancelPoint {
+    Settled,
+    Sealed,
+    Opened,
+}
+
+struct PhaseCleanup {
+    store: PgStore,
+    data: runtrell::data::DataStore,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl runtrell::Finalizer for PhaseCleanup {
+    fn finalize(
+        &self,
+        _: &runtrell::RunRecord,
+        _: serde_json::Value,
+        _: runtrell::ValidationReceipt,
+    ) -> runtrell::Result<runtrell::Completion> {
+        panic!("cancellation cannot finalize a Run")
+    }
+
+    fn prepare_next_phase(
+        &self,
+        run: &runtrell::RunRecord,
+        seal: &runtrell::PhaseSeal,
+    ) -> runtrell::Result<runtrell::PhaseInput> {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        assert_eq!(seal.phase, "capture");
+        assert!(matches!(
+            run.state,
+            runtrell::RunState::Terminal(runtrell::Terminal::Cancelled(_))
+        ));
+        let call = self.calls.fetch_add(1, SeqCst);
+        if call == 0 {
+            return Err(runtrell::Error::Pending("phase payload purge".into()));
+        }
+        self.data.erase_run(&run.handle)?;
+        if call == 1 {
+            // Interrupt confirmation after the payload deletion has committed.
+            self.store.fail_next_write();
+        }
+        Ok(runtrell::PhaseInput {
+            input: "must not open the next phase".into(),
+            ..Default::default()
+        })
+    }
+}
+
+async fn retry_cancelled_phase_purge(
+    worker: &PgStore,
+    run: &RunHandle,
+    data: runtrell::data::DataStore,
+    check_full: impl AsyncFn(),
+) {
+    use runtrell::data::{Access, Namespace, WorkspaceStore};
+    use runtrell_testkit::{DecisionValidator, FakeModel, FakePolicy, TestClock};
+    use std::sync::{Arc, atomic::Ordering::SeqCst};
+
+    let clock = TestClock::default();
+    let runtime = runtrell::Runtime {
+        store: Arc::new(worker.clone()),
+        model: FakeModel::scripted(vec![]),
+        tools: Vec::<runtrell_testkit::BusinessTool>::new(),
+        policy: FakePolicy::default(),
+        clock: clock.clone(),
+        validator: Arc::new(DecisionValidator::default()),
+        finalizer: Arc::new(PhaseCleanup {
+            store: worker.clone(),
+            data: data.clone(),
+            calls: 0.into(),
+        }),
+    };
+    let first = worker.claim_next("first", 16, 10).await.unwrap().unwrap();
+    assert_eq!(&first.run, run);
+    clock.set(16);
+    let pending = runtime.drive_claimed(&first, &|| false).await.unwrap();
+    assert_eq!(runtime.finalizer.calls.load(SeqCst), 1);
+    assert!(pending.pending_phase().is_some());
+    worker.handoff(&first, "phase purge", 17, 16).await.unwrap();
+    check_full().await;
+
+    let interrupted = worker.claim_next("second", 17, 10).await.unwrap().unwrap();
+    assert_eq!(&interrupted.run, run);
+    clock.set(17);
+    assert_eq!(
+        runtime
+            .drive_claimed(&interrupted, &|| false)
+            .await
+            .unwrap_err(),
+        runtrell::Error::Storage
+    );
+    assert_eq!(runtime.finalizer.calls.load(SeqCst), 2);
+    assert!(worker.get(run).await.unwrap().pending_phase().is_some());
+    let access = Access::owner(Namespace {
+        owner: run.clone(),
+        agent: "fixture".into(),
+    });
+    assert_eq!(
+        data.snapshot(&access).await.unwrap_err(),
+        runtrell::Error::Closed
+    );
+    // Lose the worker after payload deletion, before purge confirmation or handoff.
+    check_full().await;
+    assert!(worker.claim_next("early", 26, 10).await.unwrap().is_none());
+    let takeover = worker
+        .claim_next("replacement", 27, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&takeover.run, run);
+    clock.set(27);
+    let purged = runtime.drive_claimed(&takeover, &|| false).await.unwrap();
+    assert_eq!(runtime.finalizer.calls.load(SeqCst), 3);
+    assert!(purged.transcript_purged());
+    assert!(purged.spec.input.is_empty());
+    assert_eq!(purged.phase.unwrap().seals[0].purged_at, Some(27));
+    worker.handoff(&takeover, "terminal", 27, 27).await.unwrap();
+    assert!(worker.claim_next("done", 28, 10).await.unwrap().is_none());
+}
+
+async fn cancel_without_work_allows_erasure(schema: &str, point: CancelPoint) {
     use runtrell::data::{Access, DataStore, Namespace, StoragePolicy, WorkspaceStore};
 
     let outcomes = runtrell::test_outcomes::guard();
@@ -2431,6 +2559,7 @@ async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
     grant_payload_cleanup(&pool, schema, &eraser_role).await;
     let eraser_login = admission_pool(&pool, &eraser_role).await;
 
+    let phased = point != CancelPoint::Settled;
     let mut spec = RunSpec::new("tenant", "business-key", account, "first phase body");
     spec.principal = "principal".into();
     spec.transcript = runtrell::TranscriptPolicy::PurgeOnFailure;
@@ -2512,6 +2641,8 @@ async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
             .seal_phase(&claim, revision, completion.output, completion.receipt, 4)
             .await
             .unwrap();
+    }
+    if point == CancelPoint::Opened {
         let next = worker.claim(&run, "worker", 5, 10).await.unwrap();
         let revision = worker.get(&run).await.unwrap().revision;
         let opened = worker
@@ -2604,6 +2735,17 @@ async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
         );
         assert_ne!(admit("next").fetch_one(&login).await.unwrap(), run.id);
     }
+    if point == CancelPoint::Sealed {
+        retry_cancelled_phase_purge(&worker, &run, data.clone(), async || {
+            let full = admit("next").fetch_one(&login).await.unwrap_err();
+            assert_eq!(
+                full.as_database_error().unwrap().code().as_deref(),
+                Some("RT001")
+            );
+        })
+        .await;
+        assert_ne!(admit("next").fetch_one(&login).await.unwrap(), run.id);
+    }
     sqlx::query(&format!(
         "SELECT {schema}.request_service_erasure('tenant',$1,'principal','source')"
     ))
@@ -2631,7 +2773,7 @@ async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
         data.snapshot(&access).await.unwrap_err(),
         runtrell::Error::Closed
     );
-    if phased {
+    if point == CancelPoint::Opened {
         assert_ne!(admit("next").fetch_one(&login).await.unwrap(), run.id);
     }
 
