@@ -273,6 +273,10 @@ specification. It issues the Run ID and records the registration, queue entries
 and initial event atomically. Replays with the same tenant, principal, source,
 key and digest return the original ID, including at capacity. The database
 serializes new admissions and applies global, tenant and principal limits.
+The admission function checks the JSON shape and numeric bounds of both the
+requested and effective runtime specifications, including nested types. An
+integer field requires an integer in the persisted JSON representation.
+Invalid specifications fail with SQLSTATE `22023` before the Run is inserted.
 A holder of the admission login can cause real submissions, cancellations and
 erasure requests on behalf of a Run owner. The service authenticates that owner.
 
@@ -337,6 +341,7 @@ PostgreSQL invokes trigger functions through installed triggers.
 | immutable_owner_receipt | yes | yes | yes | yes |
 | set_service_capacity_wait | - | yes | - | yes |
 | clear_terminal_service_wait | - | - | - | yes |
+| service_run_spec_valid | - | - | - | yes |
 | create_service_run | - | - | - | yes |
 | lock_run_tree | - | - | - | yes |
 | request_run_erasure | - | - | - | yes |

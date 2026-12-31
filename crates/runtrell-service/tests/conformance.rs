@@ -1686,6 +1686,8 @@ async fn business_key_is_independent_of_service_receipts_and_embedded_admission(
 
 #[path = "conformance/acceptance_boundary.rs"]
 mod acceptance_boundary;
+#[path = "conformance/run_spec.rs"]
+mod run_spec;
 
 #[tokio::test]
 async fn storage_byte_limit_is_visible_as_terminal_failure() {
@@ -2526,6 +2528,10 @@ async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
             .unwrap();
         assert_eq!(opened.phase.unwrap().seals[0].purged_at, Some(6));
     }
+    if !phased {
+        // A settled Run can be canceled after the last worker yielded its slot.
+        worker.handoff(&claim, "waiting", 8, 7).await.unwrap();
+    }
     let full = admit("next").fetch_one(&login).await.unwrap_err();
     assert_eq!(
         full.as_database_error().unwrap().code().as_deref(),
@@ -2567,6 +2573,30 @@ async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
         runtrell::RunState::Terminal(runtrell::Terminal::Cancelled("client_canceled".into()))
     );
     assert_eq!(canceled.cleanup, runtrell::Progress::NotRequired);
+    if !phased {
+        let cleanup_claim = worker.claim_next("cleanup", 16, 10).await.unwrap().unwrap();
+        assert_eq!(cleanup_claim.run, run);
+        let purged = worker.get(&run).await.unwrap();
+        assert!(purged.transcript_purged());
+        assert!(purged.spec.input.is_empty());
+        assert!(
+            worker.list_operations(&run).await.unwrap()[0]
+                .request
+                .input
+                .is_null()
+        );
+        worker
+            .handoff(&cleanup_claim, "terminal", 17, 17)
+            .await
+            .unwrap();
+        assert!(
+            worker
+                .claim_next("cleanup", 18, 10)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     sqlx::query(&format!(
         "SELECT {schema}.request_service_erasure('tenant',$1,'principal','source')"
     ))
@@ -2609,7 +2639,7 @@ async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
 }
 
 #[tokio::test]
-async fn admission_validates_dispatch_numbers() {
+async fn admission_validates_run_specs() {
     use serde_json::{Value, json};
 
     let pool = runtrell_postgres::pool_options()
@@ -2631,11 +2661,12 @@ async fn admission_validates_dispatch_numbers() {
     let admission = create_admission_fixture(&pool, schema, capacity).await;
     let login = admission_pool(&pool, "admission_numbers_login").await;
     let valid = json!(RunSpec::new("tenant", "business-key", account, "input"));
-    let admit = |spec: Value, key: String| {
+    let admit = |requested: Value, effective: Value, key: String| {
         sqlx::query_scalar::<_, String>(
-            "SELECT admission_numbers.admit_run($1,$1,'fingerprint',NULL,'source',$2,'digest','input-revision',0)",
+            "SELECT admission_numbers.admit_run($1,$2,'fingerprint',NULL,'source',$3,'digest','input-revision',0)",
         )
-        .bind(spec)
+        .bind(requested)
+        .bind(effective)
         .bind(key)
     };
 
@@ -2654,6 +2685,7 @@ async fn admission_validates_dispatch_numbers() {
         ("/deadline", json!(1.5)),
         ("/deadline", json!(u64::MAX as f64)),
         ("/context_revision", json!("0")),
+        ("/basis_revision", json!("0")),
         ("/budget", json!({"Wait":{"until":"1"}})),
         (
             "/budget",
@@ -2665,7 +2697,7 @@ async fn admission_validates_dispatch_numbers() {
     {
         let mut spec = valid.clone();
         *spec.pointer_mut(path).unwrap() = value.clone();
-        let error = admit(spec, format!("invalid-{index}"))
+        let error = admit(spec.clone(), spec, format!("invalid-{index}"))
             .fetch_one(&login)
             .await
             .expect_err(path);
@@ -2675,6 +2707,54 @@ async fn admission_validates_dispatch_numbers() {
             "{path} = {value}"
         );
     }
+    let full = json!(run_spec::complete(
+        valid["account"].as_str().unwrap().into()
+    ));
+    for (index, (path, invalid)) in run_spec::invalid_fields(&full).into_iter().enumerate() {
+        let mut spec = full.clone();
+        *spec.pointer_mut(&path).unwrap() = invalid;
+        assert_eq!(
+            admit(spec.clone(), spec, format!("type-{index}"))
+                .fetch_one(&login)
+                .await
+                .expect_err(&path)
+                .as_database_error()
+                .unwrap()
+                .code()
+                .as_deref(),
+            Some("22023"),
+            "{path}"
+        );
+    }
+    admit(full.clone(), full, "complete".into())
+        .fetch_one(&login)
+        .await
+        .unwrap();
+
+    let mut shrink = valid.clone();
+    shrink["budget"] = json!(runtrell::ReservationPolicy::Shrink {
+        min_output_budget_tokens: u64::MAX,
+    });
+    admit(shrink.clone(), shrink, "shrink".into())
+        .fetch_one(&login)
+        .await
+        .unwrap();
+
+    let mut requested = valid.clone();
+    requested["scheduling"]["priority"] = json!(1);
+    let mut effective = requested.clone();
+    effective["scheduling"]["priority"] = json!(1.0);
+    assert_eq!(
+        admit(requested, effective, "decimal".into())
+            .fetch_one(&login)
+            .await
+            .unwrap_err()
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("22023")
+    );
     for (key, priority, weight, deadline) in [
         ("lower", i32::MIN, 1, None),
         ("upper", i32::MAX, u16::MAX, Some(u64::MAX)),
@@ -2682,9 +2762,89 @@ async fn admission_validates_dispatch_numbers() {
         let mut spec = valid.clone();
         spec["scheduling"] = json!({"priority": priority, "weight": weight});
         spec["deadline"] = json!(deadline);
-        admit(spec, key.into()).fetch_one(&login).await.unwrap();
+        admit(spec.clone(), spec, key.into())
+            .fetch_one(&login)
+            .await
+            .unwrap();
     }
     assert!(worker.claim_next("worker", 1, 10).await.unwrap().is_some());
+
+    drop(admission);
+    login.close().await;
+    drop_admission_fixture(&pool, schema).await;
+}
+
+#[tokio::test]
+async fn dispatch_skips_unreadable_run_specs() {
+    use serde_json::json;
+
+    let pool = runtrell_postgres::pool_options()
+        .connect(&std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("isolated test database"))
+        .await
+        .unwrap();
+    let schema = "unreadable_specs";
+    let capacity = Capacity::default();
+    Store::initialize(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let worker = PgStore::connect(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let account = worker
+        .create_account("tenant", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let admission = create_admission_fixture(&pool, schema, capacity).await;
+    let login = admission_pool(&pool, "unreadable_specs_login").await;
+    let mut ids = Vec::new();
+    for key in ["priority", "effective", "requested", "deadline", "valid"] {
+        let spec = json!(RunSpec::new("tenant", key, account.clone(), "input"));
+        let id: String = sqlx::query_scalar(
+            "SELECT unreadable_specs.admit_run($1,$1,$2,NULL,'source',$2,'digest','input-revision',0)",
+        )
+        .bind(spec)
+        .bind(key)
+        .fetch_one(&login)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+
+    // Introduce unreadable stored data through the fixture owner, after admission.
+    for (id, column, path, value) in [
+        (
+            &ids[0],
+            "spec",
+            vec!["scheduling", "priority"],
+            json!("invalid"),
+        ),
+        (&ids[1], "spec", vec!["basis_revision"], json!("invalid")),
+        (
+            &ids[2],
+            "request_spec",
+            vec!["basis_revision"],
+            json!("invalid"),
+        ),
+        (&ids[3], "spec", vec!["deadline"], json!("invalid")),
+    ] {
+        sqlx::query(&format!(
+            "UPDATE {schema}.runs SET {column}=jsonb_set({column},$2,$3) WHERE id=$1"
+        ))
+        .bind(id)
+        .bind(path)
+        .bind(value)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE unreadable_specs.service_runs SET capacity_scopes='{}' WHERE run_id=$1")
+        .bind(&ids[3])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let claim = worker.claim_next("worker", 1, 10).await.unwrap().unwrap();
+    assert_eq!(claim.run.id, ids[4]);
+    assert!(worker.claim_next("worker", 2, 10).await.unwrap().is_none());
 
     drop(admission);
     login.close().await;

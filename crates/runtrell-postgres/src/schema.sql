@@ -318,6 +318,123 @@ CREATE TABLE {{schema}}.service_admission_gate (
 );
 INSERT INTO {{schema}}.service_admission_gate VALUES (true);
 
+-- Wire shape of the Rust RunSpec and its nested types. The conformance
+-- fixture constructs the Rust types explicitly and checks each field.
+CREATE FUNCTION {{schema}}.service_run_spec_valid(spec jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+    WITH RECURSIVE inventory AS (
+        SELECT '{
+            "RunSpec": {
+                "tenant":"string", "principal":"string", "request_key":"string",
+                "account":"string", "parent":"?RunHandle", "session":"?string",
+                "context_revision":"u64", "basis_revision":"u64",
+                "config_version":"string", "input":"string", "images":"[]ImageReference",
+                "purpose":"string", "deadline":"?u64", "trigger":"Trigger",
+                "validator":"string", "validator_version":"string",
+                "budget":"ReservationPolicy", "scheduling":"SchedulingPolicy",
+                "continuation":"ContinuationPolicy", "compaction":"?CompactionPolicy",
+                "completion":"~CompletionPolicy", "transcript":"~TranscriptPolicy",
+                "phases":"~[]PhaseConfig", "max_repeated_reads":"?nonzero_u64"
+            },
+            "RunHandle": {"tenant":"string", "id":"string"},
+            "SchedulingPolicy": {"priority":"i32", "weight":"nonzero_u16"},
+            "ContinuationPolicy": {"instruction":"string", "max_continuations":"?u64"},
+            "CompactionPolicy": {
+                "min_remaining_tokens":"u64", "preserve_progress":"~boolean",
+                "max_without_progress":"?nonzero_u64"
+            },
+            "CompletionPolicy": {
+                "mode":"CompletionMode", "validation_tool":"?string",
+                "output_schema":"?json", "provider_format":"boolean"
+            },
+            "PhaseConfig": {"id":"string", "tools":"[]string", "completion":"CompletionPolicy"},
+            "Namespace": {"owner":"RunHandle", "agent":"string"},
+            "FileVersion": {
+                "path":"string", "revision":"u64", "hash":"string", "bytes":"u64", "media_type":"?string"
+            },
+            "ArtifactRef": {
+                "owner":"Namespace", "id":"string", "revision":"u64", "hash":"string",
+                "bytes":"u64", "manifest":"[]FileVersion", "retention_until":"u64",
+                "class":"DataClass", "media_type":"string"
+            },
+            "WorkspaceImage": {"namespace":"Namespace", "file":"FileVersion", "mime_type":"string"},
+            "PdfWorkspace": {"namespace":"Namespace", "file":"FileVersion"},
+            "PdfSelection": {"source":"PdfSelectionSource", "pages":"PageRange", "hash":"string", "bytes":"u64"},
+            "PageRange": {"first":"u32", "last":"u32"},
+            "Wait": {"until":"nonzero_u64"},
+            "Shrink": {"min_output_budget_tokens":"nonzero_u64"}
+        }'::jsonb AS records, '{
+            "ImageReference": {"Artifact":"ArtifactRef", "Workspace":"WorkspaceImage", "PdfSelection":"PdfSelection"},
+            "PdfSelectionSource": {"Artifact":"ArtifactRef", "Workspace":"PdfWorkspace"},
+            "ReservationPolicy": {"Wait":"Wait", "Shrink":"Shrink"}
+        }'::jsonb AS variants, '{
+            "ReservationPolicy": ["EndRun","EndAccount"],
+            "Trigger": ["Api","Event","Schedule","CaseAppend"],
+            "CompletionMode": ["final_submission","validated_ack"],
+            "TranscriptPolicy": ["retain","purge_on_success","purge_on_failure","purge_on_terminal"],
+            "DataClass": ["Workspace","Intermediate","Final","Checkpoint","Log"]
+        }'::jsonb AS enums
+    ), integers(kind, minimum, maximum) AS (
+        VALUES ('i32', -2147483648::numeric, 2147483647::numeric),
+               ('u32', 0, 4294967295),
+               ('nonzero_u16', 1, 65535),
+               ('u64', 0, 18446744073709551615),
+               ('nonzero_u64', 1, 18446744073709551615)
+    ), nodes(value, rule, depth) AS (
+        VALUES (spec, 'RunSpec'::text, 0)
+        UNION ALL
+        SELECT child.value, child.rule, n.depth + 1
+        FROM nodes n CROSS JOIN inventory i
+        CROSS JOIN LATERAL (SELECT ltrim(n.rule, '?~') AS kind, jsonb_typeof(n.value) AS tag) t
+        CROSS JOIN LATERAL (
+            SELECT n.value->field.name, field.rule
+            FROM jsonb_each_text(i.records->t.kind) AS field(name, rule)
+            WHERE t.tag = 'object'
+            UNION ALL
+            SELECT item.value, i.variants->t.kind->>item.name
+            FROM jsonb_each(CASE WHEN t.tag = 'object' AND i.variants ? t.kind THEN n.value END)
+                AS item(name, value)
+            UNION ALL
+            SELECT item.value, substring(t.kind FROM 3)
+            FROM jsonb_array_elements(CASE WHEN t.tag = 'array' AND left(t.kind, 2) = '[]' THEN n.value END) item
+            UNION ALL
+            SELECT item.value, 'json'
+            FROM jsonb_array_elements(CASE WHEN t.tag = 'array' AND t.kind = 'json' THEN n.value END) item
+            UNION ALL
+            SELECT item.value, 'json'
+            FROM jsonb_each(CASE WHEN t.tag = 'object' AND t.kind = 'json' THEN n.value END) item
+        ) AS child(value, rule)
+        WHERE n.depth < 126
+    )
+    SELECT NOT EXISTS (
+        SELECT FROM nodes n CROSS JOIN inventory i
+        CROSS JOIN LATERAL (SELECT ltrim(n.rule, '?~') AS kind, jsonb_typeof(n.value) AS tag) t
+        LEFT JOIN integers b ON b.kind = t.kind
+        -- ? allows omission or null. ~ allows omission for a serde default.
+        -- serde_json accepts 127 nested containers, including the Run row.
+        WHERE (n.depth = 126 AND t.tag IN ('object', 'array')) OR (CASE
+            WHEN n.value IS NULL THEN left(n.rule, 1) IN ('?', '~')
+            WHEN t.tag = 'null' AND left(n.rule, 1) = '?' THEN true
+            WHEN b.kind IS NOT NULL THEN
+                CASE WHEN t.tag = 'number' AND n.value::text ~ '^-?[0-9]+$'
+                    THEN n.value::numeric BETWEEN b.minimum AND b.maximum ELSE false END
+            WHEN t.kind = 'json' THEN
+                -- Arbitrary JSON still needs numbers representable by serde_json.
+                CASE WHEN t.tag = 'number' THEN abs(n.value::numeric) <= 1.7976931348623157e308
+                    ELSE true END
+            WHEN t.kind IN ('string', 'boolean') THEN t.tag = t.kind
+            WHEN left(t.kind, 2) = '[]' THEN t.tag = 'array'
+            WHEN i.records ? t.kind AND t.tag = 'object' THEN
+                n.value - ARRAY(SELECT jsonb_object_keys(i.records->t.kind)) = '{}'::jsonb
+            WHEN i.variants ? t.kind AND t.tag = 'object' THEN
+                (SELECT count(*) = 1 FROM jsonb_object_keys(n.value))
+            WHEN i.enums ? t.kind AND t.tag = 'string' THEN i.enums->t.kind @> n.value
+            ELSE false
+        END) IS NOT TRUE
+    )
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.service_run_spec_valid(jsonb) FROM PUBLIC;
+
 -- Internal entry point shared by service receipts and trusted embedded hosts.
 CREATE FUNCTION {{schema}}.create_service_run(
     requested jsonb, effective jsonb, fingerprint text, phase_digest text, source text, ready_at numeric
@@ -341,25 +458,9 @@ BEGIN
        OR (requested - 'completion') IS DISTINCT FROM (effective - 'completion') THEN
         RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'invalid service Run';
     END IF;
-    -- Validate JSON integers before storing values read by dispatch and the runtime.
-    IF EXISTS (
-        SELECT FROM (VALUES
-            (requested #> '{scheduling,priority}', -2147483648::numeric, 2147483647::numeric, true),
-            (requested #> '{scheduling,weight}', 1, 65535, true),
-            (NULLIF(requested->'deadline', 'null'), 0, 18446744073709551615, false),
-            (requested->'context_revision', 0, 18446744073709551615, true),
-            (requested #> '{budget,Wait,until}', 1, 18446744073709551615, requested->'budget' ? 'Wait'),
-            (requested #> '{budget,Shrink,min_output_budget_tokens}', 1, 18446744073709551615,
-             requested->'budget' ? 'Shrink')
-        ) AS bounds(value, minimum, maximum, required)
-        WHERE CASE
-            WHEN value IS NULL THEN required
-            WHEN jsonb_typeof(value) = 'number' AND value::text ~ '^-?[0-9]+$'
-                THEN value::numeric NOT BETWEEN minimum AND maximum
-            ELSE true
-        END
-    ) THEN
-        RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'invalid service Run numeric field';
+    IF NOT {{schema}}.service_run_spec_valid(requested)
+       OR NOT {{schema}}.service_run_spec_valid(effective) THEN
+        RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'invalid service Run specification';
     END IF;
     PERFORM FROM {{schema}}.budget_accounts WHERE id = requested->>'account' AND tenant = target_tenant;
     IF NOT FOUND THEN
