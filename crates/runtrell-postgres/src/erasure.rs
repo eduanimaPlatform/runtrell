@@ -383,8 +383,11 @@ impl PgStore {
         conn: &mut PgConnection,
         root: &RunHandle,
     ) -> Result<Vec<(RunRecord, Option<String>)>> {
-        let values: Vec<Value> = sqlx::query_scalar(&format!(
-            "SELECT {}.lock_erasure_targets($1,$2)",
+        // Read the effective specification as a separate JSON document, as in
+        // the ordinary Run loader. Erasure needs no copy of the request spec.
+        let values: Vec<(Value, Value)> = sqlx::query_as(&format!(
+            "SELECT target - ARRAY['spec','request_spec'], target->'spec'
+             FROM {}.lock_erasure_targets($1,$2) AS locked(target)",
             self.schema
         ))
         .bind(&root.tenant)
@@ -394,8 +397,9 @@ impl PgStore {
         .map_err(|e| storage("PgStore::lock_erasure_targets", e))?;
         values
             .into_iter()
-            .map(|value| {
+            .map(|(mut value, spec)| {
                 let marker = decode(value["erasure"].clone())?;
+                value["spec"] = spec;
                 Ok((decode(value)?, marker))
             })
             .collect()

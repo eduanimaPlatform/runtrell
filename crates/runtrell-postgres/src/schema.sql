@@ -404,23 +404,25 @@ RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS 
             SELECT item.value, 'json'
             FROM jsonb_each(CASE WHEN t.tag = 'object' AND t.kind = 'json' THEN n.value END) item
         ) AS child(value, rule)
-        WHERE n.depth < 126
+        WHERE n.depth < 127
     )
     SELECT NOT EXISTS (
         SELECT FROM nodes n CROSS JOIN inventory i
         CROSS JOIN LATERAL (SELECT ltrim(n.rule, '?~') AS kind, jsonb_typeof(n.value) AS tag) t
         LEFT JOIN integers b ON b.kind = t.kind
         -- ? allows omission or null. ~ allows omission for a serde default.
-        -- serde_json accepts 127 nested containers, including the Run row.
-        WHERE (n.depth = 126 AND t.tag IN ('object', 'array')) OR (CASE
+        -- serde_json accepts 127 nested containers including the RunSpec at depth zero.
+        WHERE (n.depth = 127 AND t.tag IN ('object', 'array')) OR (CASE
             WHEN n.value IS NULL THEN left(n.rule, 1) IN ('?', '~')
             WHEN t.tag = 'null' AND left(n.rule, 1) = '?' THEN true
             WHEN b.kind IS NOT NULL THEN
                 CASE WHEN t.tag = 'number' AND n.value::text ~ '^-?[0-9]+$'
                     THEN n.value::numeric BETWEEN b.minimum AND b.maximum ELSE false END
             WHEN t.kind = 'json' THEN
-                -- Arbitrary JSON still needs numbers representable by serde_json.
-                CASE WHEN t.tag = 'number' THEN abs(n.value::numeric) <= 1.7976931348623157e308
+                -- The float parser rounds finite values near the overflow boundary.
+                -- serde_json also accepts underflow to zero.
+                CASE WHEN t.tag = 'number' THEN abs(n.value::numeric) <= 1
+                    OR pg_input_is_valid(n.value::text, 'double precision')
                     ELSE true END
             WHEN t.kind IN ('string', 'boolean') THEN t.tag = t.kind
             WHEN left(t.kind, 2) = '[]' THEN t.tag = 'array'
@@ -477,7 +479,10 @@ BEGIN
     INTO occupancy
     FROM {{schema}}.service_runs s JOIN {{schema}}.runs r ON (r.tenant,r.id) = (s.tenant,s.run_id)
     WHERE NOT (r.state ? 'Terminal') OR r.stop IN ('"Pending"','"Unknown"')
-       OR r.cleanup IN ('"Pending"','"Unknown"') OR r.settlement IN ('"Pending"','"Unknown"');
+       OR r.cleanup IN ('"Pending"','"Unknown"') OR r.settlement IN ('"Pending"','"Unknown"')
+       -- A worker can yield its retry without finishing transcript cleanup.
+       OR (r.state->'Terminal' ? 'Cancelled' AND r.cancel IS NOT NULL AND r.transcript_purge IS NULL
+           AND r.spec->>'transcript' IN ('purge_on_failure', 'purge_on_terminal'));
     IF occupancy.total >= (limits->>'queue')::bigint
        OR occupancy.tenant >= (limits->>'tenant_queue')::bigint
        OR occupancy.principal >= (limits->>'service_principal_queue')::bigint THEN

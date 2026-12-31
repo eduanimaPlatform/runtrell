@@ -2574,6 +2574,12 @@ async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
     );
     assert_eq!(canceled.cleanup, runtrell::Progress::NotRequired);
     if !phased {
+        let full = admit("next").fetch_one(&login).await.unwrap_err();
+        assert_eq!(
+            full.as_database_error().unwrap().code().as_deref(),
+            Some("RT001"),
+            "waiting for transcript purge still occupies the service queue"
+        );
         let cleanup_claim = worker.claim_next("cleanup", 16, 10).await.unwrap().unwrap();
         assert_eq!(cleanup_claim.run, run);
         let purged = worker.get(&run).await.unwrap();
@@ -2596,6 +2602,7 @@ async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
                 .unwrap()
                 .is_none()
         );
+        assert_ne!(admit("next").fetch_one(&login).await.unwrap(), run.id);
     }
     sqlx::query(&format!(
         "SELECT {schema}.request_service_erasure('tenant',$1,'principal','source')"
@@ -2624,7 +2631,9 @@ async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
         data.snapshot(&access).await.unwrap_err(),
         runtrell::Error::Closed
     );
-    assert_ne!(admit("next").fetch_one(&login).await.unwrap(), run.id);
+    if phased {
+        assert_ne!(admit("next").fetch_one(&login).await.unwrap(), run.id);
+    }
 
     drop(outcomes);
     login.close().await;
@@ -2772,6 +2781,118 @@ async fn admission_validates_run_specs() {
     drop(admission);
     login.close().await;
     drop_admission_fixture(&pool, schema).await;
+}
+
+#[tokio::test]
+async fn admission_matches_runtime_json_boundaries() {
+    let pool = runtrell_postgres::pool_options()
+        .connect(&std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("isolated test database"))
+        .await
+        .unwrap();
+    let schema = "admission_json_boundaries";
+    let capacity = Capacity {
+        queue: 64,
+        tenant_queue: 64,
+        service_principal_queue: 64,
+        ..Capacity::default()
+    };
+    Store::initialize(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let worker = PgStore::connect(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let account = worker
+        .create_account("tenant", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let admission = create_admission_fixture(&pool, schema, capacity).await;
+    let login = admission_pool(&pool, "admission_json_boundaries_login").await;
+    let mut spec = RunSpec::new("tenant", "business-key", account, "input");
+    spec.completion.output_schema = Some(serde_json::json!("schema placeholder"));
+    let raw = serde_json::to_string(&spec).unwrap();
+    let mut vectors = Vec::new();
+    for (depth, accepted) in [(126, true), (127, true), (128, false)] {
+        // RunSpec and CompletionPolicy account for the outer two containers.
+        for (open, close, shape) in [("[", "]", "array"), ("{\"next\":", "}", "object")] {
+            let nested = format!("{}0{}", open.repeat(depth - 2), close.repeat(depth - 2));
+            vectors.push((format!("{shape} depth {depth}"), nested, accepted));
+        }
+    }
+    for (magnitude, accepted) in [
+        ("1.7976931348623157e308", true),
+        ("1.797693134862315705e308", true),
+        ("1.797693134862315807e308", true),
+        ("1.797693134862315808e308", false),
+        ("1e309", false),
+        ("5e-324", true),
+        ("1e-400", true),
+    ] {
+        for sign in ["", "-"] {
+            let number = format!("{sign}{magnitude}");
+            vectors.push((number.clone(), number, accepted));
+        }
+    }
+
+    let mut mismatches = Vec::new();
+    for (index, (name, value, accepted)) in vectors.into_iter().enumerate() {
+        let candidate = raw.replace("\"schema placeholder\"", &value);
+        // Decode the JSONB text read by dispatch. Bind the original bytes as
+        // text so Rust does not round the number before admission sees it.
+        let persisted: String = sqlx::query_scalar("SELECT $1::text::jsonb::text")
+            .bind(&candidate)
+            .fetch_one(&login)
+            .await
+            .unwrap();
+        let runtime_accepts = serde_json::from_str::<RunSpec>(&persisted).is_ok();
+        assert_eq!(runtime_accepts, accepted, "runtime: {name}");
+        assert_eq!(
+            serde_json::from_str::<RunSpec>(&candidate).is_ok(),
+            accepted,
+            "input: {name}"
+        );
+        for (side, requested, effective) in [
+            ("requested", &candidate, &raw),
+            ("effective", &raw, &candidate),
+        ] {
+            let result = sqlx::query_scalar::<_, String>(
+                "SELECT admission_json_boundaries.admit_run($1::text::jsonb,$2::text::jsonb,
+                    'fingerprint',NULL,'source',$3,'digest','input-revision',0)",
+            )
+            .bind(requested)
+            .bind(effective)
+            .bind(format!("{side}-{index}"))
+            .fetch_one(&login)
+            .await;
+            if let Err(error) = &result {
+                assert_eq!(
+                    error.as_database_error().unwrap().code().as_deref(),
+                    Some("22023"),
+                    "{name} ({side})"
+                );
+            }
+            if result.is_ok() != runtime_accepts {
+                mismatches.push(format!("{name} ({side})"));
+            }
+            if let Ok(id) = result
+                && let Err(error) = worker
+                    .get(&RunHandle {
+                        tenant: spec.tenant.clone(),
+                        id,
+                    })
+                    .await
+            {
+                mismatches.push(format!("{name} ({side}) could not be loaded: {error}"));
+            }
+        }
+    }
+    drop(admission);
+    login.close().await;
+    drop_admission_fixture(&pool, schema).await;
+    assert!(
+        mismatches.is_empty(),
+        "admission differs from Rust: {mismatches:?}"
+    );
 }
 
 #[tokio::test]

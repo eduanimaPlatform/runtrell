@@ -307,23 +307,33 @@ impl PgStore {
         args: &[&str],
         lock: bool,
     ) -> Result<Vec<Value>> {
-        let projection = if table == "attempts" {
-            self.attempt_projection("t")
-        } else {
-            "to_jsonb(t)".to_owned()
+        let projection = match table {
+            "attempts" => self.attempt_projection("t"),
+            // Decode each specification as its own document so the row
+            // wrapper does not consume a level of the JSON depth limit.
+            "runs" => "to_jsonb(t) - ARRAY['spec','request_spec'], t.spec, t.request_spec".into(),
+            _ => "to_jsonb(t)".into(),
         };
         let sql = format!(
             "SELECT {projection} FROM {}.{table} t WHERE {filter}{}",
             self.schema,
             if lock { " FOR UPDATE" } else { "" }
         );
-        let mut q = sqlx::query_scalar::<_, Value>(&sql);
+        let mut q = sqlx::query(&sql);
         for arg in args {
             q = q.bind(*arg);
         }
-        q.fetch_all(conn)
-            .await
-            .map_err(|e| storage("PgStore::rows", e))
+        q.try_map(|row: sqlx::postgres::PgRow| {
+            let mut value: Value = row.try_get(0)?;
+            if table == "runs" {
+                value["spec"] = row.try_get::<Value, _>(1)?;
+                value["request_spec"] = row.try_get::<Value, _>(2)?;
+            }
+            Ok(value)
+        })
+        .fetch_all(conn)
+        .await
+        .map_err(|e| storage("PgStore::rows", e))
     }
     pub(crate) fn attempt_projection(&self, alias: &str) -> String {
         // Shadowed bodies are only needed by SQL when comparing stored values.

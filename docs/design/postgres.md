@@ -273,9 +273,14 @@ specification. It issues the Run ID and records the registration, queue entries
 and initial event atomically. Replays with the same tenant, principal, source,
 key and digest return the original ID, including at capacity. The database
 serializes new admissions and applies global, tenant and principal limits.
+Canceled Runs awaiting their configured transcript purge count toward these
+limits until the purge is recorded or the Run is scrubbed by erasure.
 The admission function checks the JSON shape and numeric bounds of both the
 requested and effective runtime specifications, including nested types. An
 integer field requires an integer in the persisted JSON representation.
+Each specification allows up to 127 nested JSON containers, including the
+specification object itself. Arbitrary JSON numbers must round to a finite
+binary64 value when read by the runtime.
 Invalid specifications fail with SQLSTATE `22023` before the Run is inserted.
 A holder of the admission login can cause real submissions, cancellations and
 erasure requests on behalf of a Run owner. The service authenticates that owner.
