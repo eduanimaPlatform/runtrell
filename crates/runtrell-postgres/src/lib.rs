@@ -193,8 +193,17 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
-        let fresh =
-            schema::prepare(&mut tx, schema, &store.schema, extension_sql, host_sql).await?;
+        let prepared =
+            schema::prepare(&mut tx, schema, &store.schema, extension_sql, host_sql).await;
+        let fresh = match prepared {
+            Ok(fresh) => fresh,
+            Err(refused) => {
+                tx.rollback()
+                    .await
+                    .map_err(|e| storage("PgStore::initialize", e))?;
+                return Err(refused);
+            }
+        };
         let config = capacity_value(&store.capacity);
         if fresh {
             sqlx::query(&format!(

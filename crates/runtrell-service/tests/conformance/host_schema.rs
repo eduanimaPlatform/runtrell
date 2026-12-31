@@ -260,6 +260,11 @@ async fn refused_check_leaves_no_open_transaction() {
             .await
             .is_err()
     );
+    assert!(
+        Store::initialize_with_schema(refused_pool.clone(), schema, Capacity::default(), "")
+            .await
+            .is_err()
+    );
     // Observe from another runtime while this one is blocked, so nothing can
     // finish the refused transactions after the calls have returned.
     let open = std::thread::spawn(move || {
