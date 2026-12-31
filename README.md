@@ -107,6 +107,10 @@ Mount both transports from a single
 `runtrell_service::Service` with a host policy that authenticates callers,
 derives runtime specifications from verified submission bodies and authorizes artifact references.
 
+A host with its own tables or triggers on the runtime installs them in the same
+definition with `Store::initialize_with_schema`. See
+[trusted host DDL](docs/design/postgres.md#trusted-host-ddl).
+
 Run `runtrell_postgres::run_worker` against the same schema with a dedicated
 bounded control pool and a separate bounded handler pool. Supply a host
 `RunHandler` to drive claimed Runs, and use Unix milliseconds for worker clocks.

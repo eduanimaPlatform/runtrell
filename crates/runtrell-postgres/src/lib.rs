@@ -103,6 +103,16 @@ struct QueueWire {
     deadline: u64,
 }
 
+/// Ends a read-only inspection, also when it refused: a dropped transaction
+/// keeps its locks until the connection happens to be used again.
+async fn end_inspection<T>(
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    checked: Result<T>,
+) -> Result<T> {
+    tx.rollback().await.map_err(connect_error)?;
+    checked
+}
+
 impl PgStore {
     fn new(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
         if schema.is_empty()
@@ -148,17 +158,20 @@ impl PgStore {
     /// Processes that only attach use [`PgStore::connect`].
     /// Permit-backed limits must fit a PostgreSQL `bigint`.
     pub async fn initialize(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
-        Self::initialize_with_schema(pool, schema, capacity, "").await
+        Self::initialize_with_schema(pool, schema, capacity, "", "").await
     }
 
-    /// Installs trusted service DDL in the runtime initialization transaction.
-    /// The extension definition receives the same validated `{{schema}}` substitution.
+    /// Installs trusted service and host DDL in the runtime initialization
+    /// transaction. Both receive the same validated `{{schema}}` substitution.
+    /// Objects of `host_sql` are part of the recorded definition and are not the
+    /// runtime's own for [`PgStore::verify_admission_privileges`].
     #[doc(hidden)]
     pub async fn initialize_with_schema(
         pool: PgPool,
         schema: &str,
         capacity: Capacity,
         extension_sql: &str,
+        host_sql: &str,
     ) -> Result<Self> {
         let store = Self::new(pool, schema, capacity)?;
         let mut tx = store
@@ -180,7 +193,17 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
-        let fresh = schema::prepare(&mut tx, schema, &store.schema, extension_sql).await?;
+        let prepared =
+            schema::prepare(&mut tx, schema, &store.schema, extension_sql, host_sql).await;
+        let fresh = match prepared {
+            Ok(fresh) => fresh,
+            Err(refused) => {
+                tx.rollback()
+                    .await
+                    .map_err(|e| storage("PgStore::initialize", e))?;
+                return Err(refused);
+            }
+        };
         let config = capacity_value(&store.capacity);
         if fresh {
             sqlx::query(&format!(
@@ -242,19 +265,61 @@ impl PgStore {
     /// `Conflict` when `capacity` differs; `Invalid` for an invalid schema
     /// name or a permit-backed limit that exceeds `bigint`.
     pub async fn connect(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
-        Self::connect_with_schema(pool, schema, capacity, "").await
+        Self::connect_with_schema(pool, schema, capacity, "", "").await
     }
 
-    /// Attaches to a runtime installed with the specified service DDL.
+    /// Attaches to a runtime installed with the specified service and host DDL.
     #[doc(hidden)]
     pub async fn connect_with_schema(
         pool: PgPool,
         schema: &str,
         capacity: Capacity,
         extension_sql: &str,
+        host_sql: &str,
     ) -> Result<Self> {
         let store = Self::new(pool, schema, capacity)?;
-        let mut tx = store
+        let mut tx = store.inspect().await?;
+        let checked = async {
+            schema::verify(&mut tx, schema, extension_sql, host_sql, "PgStore::connect").await?;
+            let row: Option<Value> = sqlx::query_scalar(&format!(
+                "SELECT capacity FROM {}.schema_config WHERE singleton",
+                store.schema
+            ))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(connect_error)?;
+            let saved = row.ok_or(Error::NotFound)?;
+            if saved != capacity_value(&store.capacity) {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        }
+        .await;
+        end_inspection(tx, checked).await?;
+        #[cfg(feature = "test-support")]
+        store.track_test_outcomes();
+        Ok(store)
+    }
+
+    /// Checks the installed definition without comparing capacity, for a process
+    /// that only runs its own statements against the schema.
+    #[doc(hidden)]
+    pub async fn verify_schema(
+        pool: PgPool,
+        schema: &str,
+        extension_sql: &str,
+        host_sql: &str,
+    ) -> Result<()> {
+        let store = Self::new(pool, schema, Capacity::default())?;
+        let mut tx = store.inspect().await?;
+        let checked =
+            schema::verify(&mut tx, schema, extension_sql, host_sql, "PgStore::connect").await;
+        end_inspection(tx, checked).await
+    }
+
+    /// A read-only transaction whose catalog output matches initialization.
+    async fn inspect(&self) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut tx = self
             .pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
@@ -266,46 +331,33 @@ impl PgStore {
         )
         .await
         .map_err(|e| storage("PgStore::connect", e))?;
-        schema::verify(&mut tx, schema, extension_sql, "PgStore::connect").await?;
-        let row: Option<Value> = sqlx::query_scalar(&format!(
-            "SELECT capacity FROM {}.schema_config WHERE singleton",
-            store.schema
-        ))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(connect_error)?;
-        let saved = row.ok_or(Error::NotFound)?;
-        if saved != capacity_value(&store.capacity) {
-            return Err(Error::Conflict);
-        }
-        // Nothing was written; the read-only transaction ends by rollback.
-        tx.rollback()
-            .await
-            .map_err(|e| storage("PgStore::connect", e))?;
-        #[cfg(feature = "test-support")]
-        store.track_test_outcomes();
-        Ok(store)
+        Ok(tx)
     }
 
     /// Reject an admission login with privileges that can bypass the Run or
     /// service journal write boundary. Call this at admission host startup.
+    ///
+    /// Writes and function execution are checked on the runtime's and service's
+    /// own objects, and writes on relations whose views or rules use them. Host
+    /// objects are the host's responsibility. Schema `CREATE`, ownership of any
+    /// object in the schema, role attributes and roles reachable by `SET ROLE`
+    /// are checked regardless.
     pub async fn verify_admission_privileges(&self) -> Result<()> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN READ ONLY")
-            .await
-            .map_err(connect_error)?;
-        sqlx::query("SET LOCAL search_path = pg_catalog, pg_temp")
-            .execute(&mut *tx)
-            .await
-            .map_err(connect_error)?;
-        let can_bypass: bool = sqlx::query_scalar(include_str!("admission_privileges.sql"))
-            .bind(self.schema.trim_matches('"'))
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(connect_error)?;
-        tx.rollback().await.map_err(connect_error)?;
-        if can_bypass {
+        let mut tx = self.inspect().await?;
+        let schema = self.schema.trim_matches('"');
+        let checked = async {
+            let (relations, routines) =
+                schema::own_objects(&mut tx, schema, "PgStore::connect").await?;
+            sqlx::query_scalar::<_, bool>(include_str!("admission_privileges.sql"))
+                .bind(schema)
+                .bind(relations)
+                .bind(routines)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(connect_error)
+        }
+        .await;
+        if end_inspection(tx, checked).await? {
             return Err(Error::PermissionDenied);
         }
         Ok(())

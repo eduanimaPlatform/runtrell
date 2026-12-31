@@ -1686,6 +1686,8 @@ async fn business_key_is_independent_of_service_receipts_and_embedded_admission(
 
 #[path = "conformance/acceptance_boundary.rs"]
 mod acceptance_boundary;
+#[path = "conformance/host_schema.rs"]
+mod host_schema;
 #[path = "conformance/run_spec.rs"]
 mod run_spec;
 

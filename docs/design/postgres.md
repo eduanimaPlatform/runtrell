@@ -208,12 +208,12 @@ and owner-authorized settlement retain their existing lifecycle.
 capacity in `schema_config`. It compares the catalog definition with the
 fingerprint recorded during initialization. The comparison covers relation,
 column, constraint, index, view, routine and trigger definitions. Hosts can
-grant access and add independent host tables after installation without
-changing the fingerprint. Changes to runtime objects, such as triggers on
+grant access and add independent tables after installation without changing
+the fingerprint. Changes to runtime objects, such as triggers on
 runtime tables, are checked. An installation without the recorded definition
 requires an empty schema initialized with this release.
 
-Foreign keys from tables in other schemas to runtime tables are refused.
+Foreign keys to installed tables from tables added after installation are refused.
 Runtime columns, defaults and checks cannot depend on user-defined types
 (including domains), functions or operators. Aggregate routines in the
 runtime schema are refused. Installed runtime functions use a fixed
@@ -226,6 +226,47 @@ fields for those operations. The trusted worker role can write execution
 outcomes. A compromised admission login can still cancel or erase Runs. The
 service authenticates and authorizes its callers before invoking those operations.
 
+### Trusted host DDL
+
+A host that adds tables, constraints, functions or triggers to the runtime
+installs them with `runtrell_service::Store::initialize_with_schema`. Runtime,
+service and host DDL run in one transaction, and `{{schema}}` in the host DDL is
+replaced with the quoted schema name. The host DDL and the resulting catalog are
+part of the recorded definition. `initialize_with_schema`,
+`connect_with_schema`, `connect_trusted_with_schema` and `verify_schema` refuse
+another host DDL, and every start refuses drift of a host object installed this
+way. `initialize` and `connect` are the same calls with no host DDL.
+`PgStore::initialize` and `PgStore::connect` attach to the runtime of any
+installation. They verify the whole recorded catalog but do not compare the
+host DDL text. The rules above for column types, expressions, aggregates and
+`PUBLIC` `SECURITY DEFINER` functions apply to host objects too, so a host
+revokes `PUBLIC` execution from its `SECURITY DEFINER` functions, trigger
+functions included.
+
+The installation records which relations and routines belong to the runtime and
+service. The admission privilege check protects those. It also rejects writes on
+any view or relation with a rule that uses one of those relations, because
+PostgreSQL applies such access with the owner's rights. Privileges on other host
+objects are accepted. The host remains responsible for what its objects do with
+the owner's rights:
+
+- trigger functions, on runtime tables (they run for every write, including
+  those of `admit_run` and `cancel_run`) and on host tables that a restricted
+  login can write, in particular `SECURITY DEFINER` ones;
+- `SECURITY DEFINER` functions that it grants to a restricted login;
+- what views let a login read;
+- host DDL that changes runtime objects, such as a referential action on a
+  runtime table that follows writes to a host table.
+
+Schema `CREATE`, ownership of any relation or routine in the schema, elevated
+role attributes and roles reachable by `SET ROLE` are rejected for host objects
+as well.
+
+A host whose own admission process writes runtime state, for example one that
+embeds `PgStore` next to the service, opens the service with
+`Store::connect_trusted_with_schema`. That call does not check the privileges of
+the login, and the host is responsible for confining it.
+
 Open the execution service with `runtrell_service::Store::connect` using the
 admission login. Hosts using `PgStore` for admission call
 `verify_admission_privileges` at startup. The check rejects direct Run and
@@ -237,7 +278,7 @@ for every connection in the pool. Run owner initialization separately.
 |---|---|
 | The schema, `schema_config` table or config row is missing | `NotFound` |
 | Missing schema `USAGE` or `schema_config` `SELECT` | `PermissionDenied` |
-| The recorded definition is absent or differs from the release or catalog | `Unsupported("postgres schema")` |
+| The recorded definition is absent or differs from the release, the supplied host DDL or the catalog | `Unsupported("postgres schema")` |
 | Runtime schema contains an aggregate routine or a column, default or check depends on a user-defined type, function or operator | `Unsupported` with the reason |
 | Supplied capacity differs from stored capacity | `Conflict` |
 | Invalid schema identifier or permit-backed capacity above `bigint` | `Invalid` before SQL execution |

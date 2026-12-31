@@ -1,5 +1,5 @@
 {
-  "release": "0.13.0-rc.26",
+  "release": "0.13.0-rc.27",
   "postgres_schema": {
     "runtime": "crates/runtrell-postgres/src/schema.sql",
     "service_extension": "crates/runtrell-service/src/schema.sql"

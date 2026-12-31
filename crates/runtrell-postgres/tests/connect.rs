@@ -719,6 +719,7 @@ fn initialize_refuses_untracked_column_and_expression_dependencies() {
                     env.admin.clone(),
                     &env.schema,
                     capacity(7),
+                    "",
                     &extension,
                 )
                 .await
@@ -740,6 +741,7 @@ fn initialize_refuses_aggregates_with_a_schema_error() {
             env.admin.clone(),
             &env.schema,
             capacity(7),
+            "",
             "CREATE AGGREGATE {{schema}}.total(int) (
                    SFUNC = pg_catalog.int4pl, STYPE = int, INITCOND = '0'
                )",
@@ -771,6 +773,7 @@ fn initialize_refuses_inbound_foreign_keys_in_extension_ddl() {
                 env.admin.clone(),
                 &env.schema,
                 capacity(7),
+                "",
                 &extension,
             )
             .await
