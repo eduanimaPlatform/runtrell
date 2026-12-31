@@ -98,7 +98,7 @@ and timestamped claim logs are needed to establish ordering.
 ```bash
 sql -v run="$RUN" <<'SQL'
 BEGIN READ ONLY;
-SELECT clock_timestamp(), version FROM :"schema".schema_config;
+SELECT clock_timestamp(), capacity FROM :"schema".schema_config;
 SELECT tenant, id, generation, owner_worker, owner_generation, lease_until,
        revision, completion, stop, cleanup, settlement
   FROM :"schema".runs WHERE id = :'run';
@@ -192,6 +192,23 @@ Exactly one effect, one business publication and one settlement commit occur.
 Repeated result reads return the same completion ID and fixed Artifact
 references.
 
+The contract workflow exercises both OCI process-loss fixtures with Ubuntu
+24.04 and 26.04 worker images against the same PostgreSQL 18 service. The
+worker checks its release and database version. Both images use the runner's
+kernel. Target worker identity, storage and journals still need the trial
+above.
+
+## ES-07 — Cancellation during dispatch and finalization
+
+Use the target execution backend and a fixture operation that stays active
+until stopped. Pause at dispatch and finalization in separate trials. Race
+cancellation against release of each gate, force a worker takeover while
+reconciliation is pending, and repeat cancellation on the replacement.
+Record stop and collection evidence from the backend as well as the status
+and attempt rows. Require one terminal outcome, one settlement, no repeat
+send, and no remaining execution resources. The local database race covers
+the durable outcome; backend stop and collection depend on the target.
+
 ## ES-09 — Host authorization and isolation
 
 **Setup.** In actor `a`'s tenant, create a `private` Run and synthetic
@@ -223,8 +240,11 @@ readers receive no private marker, Artifact reference, budget or credential
 data, cached response or unauthorized existence signal. Check that only the
 allowed account is charged and that resumed work reauthorizes before accessing
 revoked data or dispatching with a revoked route. For arbitrary-code profiles,
-require the target backend's isolation and recovery suite and evidence under
-OPS-07 before accepting that profile.
+run the isolation and recovery suite under OPS-07 on the target backend.
+Give the sandbox a fixture-owned readable marker and use separate synthetic
+markers for restricted inputs, another Run, credential routing and a test
+control endpoint. Record the allowed read and the denied accesses from the
+isolated payload, plus the absence of any control or accounting change.
 
 ## ES-10 — Wake, PostgreSQL outage and scale-out
 
@@ -350,7 +370,7 @@ its frozen versions; the second records the new configuration.
 
 **Setup.** Prepare a release manifest mapping consumers and container roles
 to checked source revisions, package versions and expected immutable images.
-Use the [consumer pin checker](../adoption/consumer-compatibility.md) for
+Use the [consumer pin checker](../adoption/release-manifest.md) for
 applicable Rust consumers.
 
 **Inject.** Roll out the test worker image using the command in OPS-06 and
@@ -401,7 +421,7 @@ sql -c 'SELECT current_database()'
 k apply -f "$INIT_MANIFEST"
 k wait --for=condition=complete job/runtrell-init --timeout=180s
 sql <<'SQL'
-SELECT version FROM :"schema".schema_config WHERE singleton;
+SELECT capacity FROM :"schema".schema_config WHERE singleton;
 SQL
 ```
 
@@ -414,7 +434,7 @@ Sandbox profile, run the applicable target isolation and recovery fixtures
 identified by the [isolation workflow](../../.github/workflows/ci.yml).
 
 **Observe and pass.** Startup before initialization fails explicitly, the
-initializer creates schema 13 for this baseline, and both roles connect
+initializer installs the current definition, and both roles connect
 after it. The canary and its replay produce one durable admission and
 completion. Reinitialization preserves the canary. Incompatible startup
 does not serve against or change the older schema. Record the fixture
@@ -445,6 +465,43 @@ is linked to that release and its fixed result digest matches the fetched
 Artifact bytes. Record both build outputs and explain any digest difference
 using build provenance. Apply byte-for-byte equality if the release claims
 reproducible images.
+
+## Execution and provider acceptance
+
+- **A26.** On each advertised backend, revoke the grant while acquisition is
+  gated before the environment becomes usable. Then run a separate trial
+  that revokes a retained environment after a different worker takes over.
+  Release the gate and record the bound process identity, stop confirmation
+  and reclamation of its mounts, execution group or equivalent resources.
+  Require any attempted continuation to be refused and all resources
+  belonging to the revoked execution to be collected. The local policy
+  fixtures observe calls into the backend; physical reclamation depends on
+  the target backend.
+- **RES-06.** On the target host, record management CPU and memory headroom
+  and the maximum acceptable control latency before the trial. Fill all
+  execution permits with active, acquiring or cleanup-pending environments.
+  Include idle prewarmed environments if supplied. Sample management CPU,
+  RSS and control latency while cancelling one environment. Verify that
+  stop, collection and permit release stay within the declared bounds and
+  that only the reclaimed permit admits a waiting environment. The local
+  permit test cannot measure host headroom.
+- **RES-07.** Exercise the host's automatic reviewer launches and enumerate
+  its routed compaction, review and media operations, including enabled
+  retries. Match each outgoing attempt to its priced reservation and
+  settlement. To verify retries inside the provider, correlate provider
+  request IDs with usage and billing exports from the target account and
+  reconcile the totals, including incomplete responses. Loopback fixtures
+  see sends from the adapter and the usage returned to it. The application
+  owns the automatic reviewer launch and the provider owns its internal
+  retry and billing records.
+- **SEC-02.** On Ubuntu 24.04 and 26.04 hosts, run the named Linux isolation
+  suites from the [workflow](../../.github/workflows/ci.yml), including the
+  unprivileged process test and acquisition crash cases. Prepare AppArmor
+  user namespaces, bounded tmpfs and a writable delegated cgroup v2 subtree
+  on each host, and require every named result and group reclamation. On
+  macOS run the named Seatbelt suite and record the same result checks
+  where applicable. OCI worker images cannot exercise a different host
+  kernel, AppArmor configuration or Seatbelt.
 
 ## Close the run
 

@@ -100,12 +100,24 @@ jobs:
               --include-ignored
           sh tools/protocol-interop/a2a/run.sh
           bash tools/protocol-interop/dap/run.sh
-      - name: Restore a claimed run after OCI process loss
+      - name: Recover OCI workers on Ubuntu 24.04 and 26.04
         if: matrix.feature == 'default'
         run: |
-          docker pull ubuntu:24.04
-          cargo test -p runtrell-postgres --locked --test service_oci -- \
-            --exact killed_owner_is_replaced_in_another_container --include-ignored
+          set -euo pipefail
+          failed=0
+          for ubuntu in 24.04 26.04; do
+            if ! docker pull "ubuntu:$ubuntu"; then
+              failed=1
+              continue
+            fi
+            for test_name in killed_owner_is_replaced_in_another_container \
+              receipt::lost_owner_receipt_is_recovered_from_another_container; do
+              RUNTRELL_OCI_UBUNTU_VERSION="$ubuntu" \
+                cargo test -p runtrell-postgres --locked --test service_oci -- \
+                  --exact "$test_name" --include-ignored || failed=1
+            done
+          done
+          exit "$failed"
       - name: Public examples
         run: |
           cargo run -p runtrell-testkit --locked ${{ matrix.example_args }} --example support_decision
@@ -121,7 +133,7 @@ jobs:
       - name: Package inventory
         if: matrix.feature == 'default'
         run: cargo package --workspace --list --locked
-      - name: Consumer compatibility manifest and Git pin check
+      - name: Release manifest and consumer Git pin check
         if: matrix.feature == 'default'
         run: cargo test -p xtask --locked consumer_pin
 

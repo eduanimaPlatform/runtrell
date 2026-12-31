@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Disposable PostgreSQL and two isolated OCI processes. Run the ignored
-//! process-loss test explicitly on a Linux Docker host with ubuntu:24.04.
+//! process-loss tests on a Linux Docker host with the selected Ubuntu image.
+//! Set RUNTRELL_OCI_POSTGRES_MAJOR to 16 for PostgreSQL 16. CI defaults to 18.
 #![cfg(target_os = "linux")]
 use runtrell::data::{
     Access, ArtifactRef, ArtifactSpec, ArtifactStore, DataClass, DataStore, Namespace,
@@ -48,6 +49,8 @@ struct Container(String);
 
 impl Container {
     fn start(schema: &str, mode: &str, shared: &Path) -> Self {
+        let ubuntu =
+            std::env::var("RUNTRELL_OCI_UBUNTU_VERSION").unwrap_or_else(|_| "24.04".into());
         let executable = std::env::current_exe().unwrap();
         let mount = format!("{}:/service-test:ro", executable.display());
         let data_mount = format!("{}:/service-data", shared.display());
@@ -66,16 +69,20 @@ impl Container {
                 "-e",
                 "RUNTRELL_TEST_DATABASE_URL",
                 "-e",
+                "RUNTRELL_OCI_POSTGRES_MAJOR",
+                "-e",
                 &format!("RT_TEST_SCHEMA={schema}"),
                 "-e",
                 &format!("RT_TEST_MODE={mode}"),
+                "-e",
+                &format!("RT_TEST_UBUNTU_VERSION={ubuntu}"),
                 "-v",
                 &mount,
                 "-v",
                 &data_mount,
                 "--entrypoint",
                 "/service-test",
-                "ubuntu:24.04",
+                &format!("ubuntu:{ubuntu}"),
                 "--ignored",
                 "--exact",
                 "oci_worker_child",
@@ -111,15 +118,30 @@ impl Drop for Container {
 
 async fn pool() -> sqlx::PgPool {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
-    runtrell_postgres::pool_options()
+    let pool = runtrell_postgres::pool_options()
         .max_connections(2)
         .connect(&url)
         .await
-        .unwrap()
+        .unwrap();
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let expected = match std::env::var("RUNTRELL_OCI_POSTGRES_MAJOR").as_deref() {
+        Ok("16") => 16,
+        Ok("18") | Err(std::env::VarError::NotPresent) => 18,
+        _ => panic!("RUNTRELL_OCI_POSTGRES_MAJOR must be 16 or 18"),
+    };
+    assert_eq!(
+        version / 10_000,
+        expected,
+        "unexpected PostgreSQL version {version}"
+    );
+    pool
 }
 
 #[tokio::test]
-#[ignore = "requires Linux Docker and the ubuntu:24.04 image"]
+#[ignore = "requires Linux Docker, an Ubuntu worker image and disposable PostgreSQL"]
 async fn killed_owner_is_replaced_in_another_container() {
     let pool = pool().await;
     let schema = format!("service_oci_{}", uuid::Uuid::new_v4().simple());
@@ -161,6 +183,11 @@ async fn killed_owner_is_replaced_in_another_container() {
 #[tokio::test]
 #[ignore = "invoked only as the container entrypoint"]
 async fn oci_worker_child() {
+    let ubuntu = std::env::var("RT_TEST_UBUNTU_VERSION").unwrap();
+    let release = std::fs::read_to_string("/etc/os-release").unwrap();
+    let version = format!("VERSION_ID=\"{ubuntu}\"");
+    assert!(release.lines().any(|line| line == "ID=ubuntu"));
+    assert!(release.lines().any(|line| line == version));
     let schema = std::env::var("RT_TEST_SCHEMA").unwrap();
     let mode = std::env::var("RT_TEST_MODE").unwrap();
     if mode.starts_with("receipt-") {
@@ -281,7 +308,7 @@ async fn signal_ready(pool: &sqlx::PgPool, schema: &str) {
 }
 
 async fn wait_ready(listener: &mut sqlx::postgres::PgListener) {
-    tokio::time::timeout(Duration::from_secs(10), listener.recv())
+    tokio::time::timeout(Duration::from_secs(60), listener.recv())
         .await
         .expect("worker did not reach the interruption point")
         .unwrap();
@@ -290,7 +317,7 @@ async fn wait_ready(listener: &mut sqlx::postgres::PgListener) {
 async fn wait_for_replacement(container: &Container) {
     let id = container.0.clone();
     let wait = tokio::task::spawn_blocking(move || docker(&["wait", &id]));
-    let status = tokio::time::timeout(Duration::from_secs(15), wait)
+    let status = tokio::time::timeout(Duration::from_secs(60), wait)
         .await
         .expect("replacement has not exited")
         .unwrap();

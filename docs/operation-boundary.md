@@ -1,4 +1,4 @@
-# Migrating tool outcome evidence
+# Tool outcome evidence
 
 Tool adapters can return
 `ExternalResult::operation_unknown(context.operation.clone(), context.attempt, boundary)`
@@ -9,14 +9,12 @@ validated against the operation. Both cases require evidence of the specific
 boundary from the adapter or the service.
 
 During lookup, return the same typed result in `Lookup::Found` when the service
-reports such evidence. Continue to return `Lookup::Unavailable` for a failed
+reports such evidence. Return `Lookup::Unavailable` for a failed
 lookup and a known result for a confirmed rejection. A missing reply to a
 lookup does not establish a commit or a receipt problem. Keep querying the
 original operation and attempt while its effect is unresolved. When a same-claim
-tool send has no saved result, the `dispatch` error for `Lookup::Unavailable`
-changes from `Error::UsageUnknown` to `Error::Pending("external reconciliation")`.
-Callers should continue reconciliation using the original operation ID and attempt
-number.
+tool send has no saved result, `dispatch` returns
+`Error::Pending("external reconciliation")` for `Lookup::Unavailable`.
 
 The runtime records `OperationBoundary::DispatchInterrupted` when a successor
 cannot resolve a send released by an earlier claim and finds no saved result
@@ -36,14 +34,9 @@ results that are still awaiting settlement. When `accepts_result_update`
 returns `Ok(false)`, call `Operation::retain_additional_acceptance` in the same
 transaction to save the first tool receipt ID alongside stronger boundary
 evidence. A saved `Operation::accepted_external_id` prevents proof-based replay,
-including when acceptance arrives after boundary evidence. Update explicit
-`Operation` struct literals to initialize the optional field. PostgreSQL
-deployments provision a fresh schema version 13 with the new attempt column.
+including when acceptance arrives after boundary evidence.
 
-Update exhaustive matches on `AmbiguityEvidence` to handle
-`OperationBoundary { operation, attempt, boundary }`. When projecting a tool
-outcome, read this evidence from the dispatch result or the recorded
-`Operation`. Run terminal text is a summary. The existing
-`AmbiguityReason` remains available for coarse classification. Consumers which
-deserialize operation results should deploy support for the new evidence before
-writers emit it. PostgreSQL stores it in the existing result JSON.
+Project `AmbiguityEvidence::OperationBoundary { operation, attempt, boundary }`
+from the dispatch result or the recorded `Operation`. Use `AmbiguityReason`
+for coarse classification. The PostgreSQL store persists boundary evidence in
+the attempt result.

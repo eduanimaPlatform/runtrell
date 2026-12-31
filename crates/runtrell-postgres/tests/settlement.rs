@@ -185,7 +185,7 @@ fn wait_follows_the_lookup_window() {
 }
 
 #[test]
-fn initialize_adds_settlement_columns_to_an_existing_runtime_and_connect_requires_them() {
+fn connect_requires_settlement_columns() {
     let _outcomes = runtrell::test_outcomes::guard();
     support::block_on(async {
         let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("test DB required");
@@ -199,9 +199,8 @@ fn initialize_adds_settlement_columns_to_an_existing_runtime_and_connect_require
             .await
             .unwrap();
         for (table, column) in [("attempts", "recovery"), ("late_results", "rejected")] {
-            // Recreate the table layout before this column was installed.
             sqlx::query(&format!(
-                "ALTER TABLE \"{schema}\".{table} DROP COLUMN {column}"
+                "ALTER TABLE \"{schema}\".{table} RENAME COLUMN {column} TO missing_column"
             ))
             .execute(&pool)
             .await
@@ -210,17 +209,16 @@ fn initialize_adds_settlement_columns_to_an_existing_runtime_and_connect_require
                 PgStore::connect(pool.clone(), &schema, Capacity::default())
                     .await
                     .err(),
-                Some(Error::NotFound)
+                Some(Error::Unsupported("postgres schema".into()))
             );
-            PgStore::initialize(pool.clone(), &schema, Capacity::default())
-                .await
-                .unwrap();
-            PgStore::connect(pool.clone(), &schema, Capacity::default())
-                .await
-                .unwrap();
+            sqlx::query(&format!(
+                "ALTER TABLE \"{schema}\".{table} RENAME COLUMN missing_column TO {column}"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
         }
-        // Re-running initialization is a no-op for the existing columns.
-        PgStore::initialize(pool, &schema, Capacity::default())
+        PgStore::connect(pool, &schema, Capacity::default())
             .await
             .unwrap();
     });

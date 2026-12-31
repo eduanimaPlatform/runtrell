@@ -160,8 +160,7 @@ async fn run(scenario: Scenario, outputs: Vec<Vec<Value>>) -> RunResult {
     if matches!(scenario, Scenario::EstimateExceeded) {
         responses.push(json!({"object":"response.input_tokens","input_tokens":19_999}));
     }
-    let minimum = responses.len();
-    let (endpoint, server) = raw_server_with_replies(responses, minimum).await;
+    let (endpoint, server) = raw_server_with_replies(responses).await;
 
     let store = Arc::new(MemoryStore::default());
     let account = store

@@ -74,7 +74,7 @@ In 2a, tool authorization denial ends the Run with a reason. An invocation trans
 
 ## runtrell-2c-fix: PostgreSQL schema 2
 
-`crates/runtrell-postgres/src/engine.rs` retained the 2a Apache-2.0 transitions and removed the single control lock and whole-ledger restore. `migrations/0001.sql` initialized schema 2 in an empty database. `src/persistence.rs` implemented scoped Run, attempt, and ancestor-account queries, ascending account locks, bounded permits, and a SKIP LOCKED queue. It required no new dependencies or changes to other crates.
+`crates/runtrell-postgres/src/engine.rs` retained the 2a Apache-2.0 transitions and removed the single control lock and whole-ledger restore. `src/schema.sql` defines the current runtime layout. `src/persistence.rs` implemented scoped Run, attempt, and ancestor-account queries, ascending account locks, bounded permits, and a SKIP LOCKED queue. It required no new dependencies or changes to other crates.
 
 See the [PostgreSQL design](../design/postgres.md) for verification. Coverage included 51 shared cases each on Memory and PostgreSQL, 17 existing PostgreSQL-specific cases, and seven additions. Version 2e added the ExecutionLedger.
 
@@ -99,4 +99,4 @@ Version 2e removed RegisterBackend, Program::Registers, Instruction, evaluate, a
 
 FakeExecutionBackend replaced 12 lifecycle cases from 2d while retaining acquisition, cancellation, delays, unknown cost, and cleanup assertions. The fake does not evaluate programs. Separate client and external-inventory registry objects let the tests verify recovery. See the [test map](test-map.md).
 
-PgStore added ExecutionLedger and the executions table to schema 2's 0001 migration. Memory and PostgreSQL share ExecutionRecord::advance and six contract cases each. PostgreSQL also checks SQL rollback and concurrent CAS. Tests distinguish lookup through a fresh backend client from loss of the entire registry, which leaves Unknown. ProcessBackend tests cover quarantine of leftover scratch. Schema 2 requires a fresh database.
+PgStore implements ExecutionLedger with the executions table. Memory and PostgreSQL share ExecutionRecord::advance and six contract cases each. PostgreSQL also checks SQL rollback and concurrent CAS. Tests distinguish lookup through a fresh backend client from loss of the entire registry, which leaves Unknown. ProcessBackend tests cover quarantine of leftover scratch. Schema 2 requires a fresh database.

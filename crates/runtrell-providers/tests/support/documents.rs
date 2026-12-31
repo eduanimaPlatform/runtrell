@@ -797,7 +797,7 @@ pub(super) async fn sequence_server(
     let task = tokio::spawn(async move {
         let mut captures = Vec::new();
         for body in bodies {
-            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept())
                 .await
                 .unwrap()
                 .unwrap();

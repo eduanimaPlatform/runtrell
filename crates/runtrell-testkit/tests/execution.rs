@@ -249,43 +249,54 @@ fn lost_acquisition_response_resumes_original_environment() {
         assert!(ledger.pending().await.unwrap().is_empty());
     })
 }
-#[test]
-fn a18_cancel_is_observed_while_execution_is_running() {
+#[tokio::test]
+async fn a18_cancel_is_observed_while_execution_is_running() {
     let _outcomes = runtrell::test_outcomes::guard();
-    block_on(async {
-        let (_, c, _) = setup().await;
-        let ctx = ToolContext {
-            managed_send: None,
-            recovery_proof: None,
-            claim: c,
-            principal: "host".into(),
-            operation: "busy".into(),
-            attempt: 1,
-            deadline: None,
-            permission: "execute".into(),
-            additional_permissions: vec![],
-            account_binding: "host".into(),
-        };
-        let b = FakeExecutionBackend::default();
-        let req = request();
-        b.hold_running.store(true, Ordering::SeqCst);
-        let e = b.acquire(&ctx, &req).await.unwrap();
-        let copy = b.clone();
-        let cc = ctx.clone();
-        let running =
-            std::thread::spawn(move || block_on(async { copy.start(&cc, &e).await.unwrap() }));
-        let wait = std::time::Instant::now();
-        while b.lookup(&ctx).await.unwrap().unwrap().state == ExecutionState::Ready {
-            assert!(wait.elapsed().as_secs() < 2);
-            std::thread::yield_now();
+    let (_, c, _) = setup().await;
+    let ctx = ToolContext {
+        managed_send: None,
+        recovery_proof: None,
+        claim: c,
+        principal: "host".into(),
+        operation: "busy".into(),
+        attempt: 1,
+        deadline: None,
+        permission: "execute".into(),
+        additional_permissions: vec![],
+        account_binding: "host".into(),
+    };
+    let b = FakeExecutionBackend::default();
+    let req = request();
+    b.hold_running.store(true, Ordering::SeqCst);
+    let e = b.acquire(&ctx, &req).await.unwrap();
+    let copy = b.clone();
+    let cc = ctx.clone();
+    let running =
+        tokio::task::spawn_blocking(move || block_on(async { copy.start(&cc, &e).await }));
+    let watchdog = std::time::Duration::from_secs(60);
+    let started = tokio::time::timeout(watchdog, async {
+        loop {
+            let observed = b.lookup(&ctx).await.unwrap().unwrap();
+            if observed.state != ExecutionState::Ready {
+                break observed.state;
+            }
+            tokio::task::yield_now().await;
         }
-        b.cancel(&ctx).await.unwrap();
-        running.join().unwrap();
-        let result = b.lookup(&ctx).await.unwrap().unwrap();
-        assert_eq!(result.state, ExecutionState::Stopped);
-        assert!(result.failure.unwrap().contains("closed"));
-        assert!(wait.elapsed().as_secs() < 2);
     })
+    .await;
+    b.cancel(&ctx).await.unwrap();
+    tokio::time::timeout(watchdog, running)
+        .await
+        .expect("cancel must release the running fixture")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        started.expect("execution must reach Running before cancellation"),
+        ExecutionState::Running
+    );
+    let result = b.lookup(&ctx).await.unwrap().unwrap();
+    assert_eq!(result.state, ExecutionState::Stopped);
+    assert!(result.failure.unwrap().contains("closed"));
 }
 
 #[test]

@@ -7,11 +7,19 @@ use crate::{
 };
 use sqlx::{Acquire, Postgres, Transaction};
 
+// A terminal cancellation may still need transcript cleanup after the last
+// claim released its slot. Attempt it once per revision if the purge is blocked.
+// A sealed phase keeps retrying until the host confirms its payload erasure.
 const UNFINISHED: &str = "(NOT (r.state ? 'Terminal') OR r.stop IN ('\"Pending\"','\"Unknown\"')
     OR r.cleanup IN ('\"Pending\"','\"Unknown\"')
-    OR r.settlement IN ('\"Pending\"','\"Unknown\"'))";
+    OR r.settlement IN ('\"Pending\"','\"Unknown\"')
+    OR (r.state->'Terminal' ? 'Cancelled' AND r.cancel IS NOT NULL AND r.transcript_purge IS NULL
+        AND r.spec->>'transcript' IN ('purge_on_failure', 'purge_on_terminal')
+        AND (s.yield_revision IS NULL OR r.revision > s.yield_revision
+            OR r.phase->'seals'->-1->'purged_at' = 'null'::jsonb)))";
 
-const ELIGIBLE: &str = "(r.lease_until IS NULL OR r.lease_until <= $1::text::numeric)
+const ELIGIBLE: &str =
+    "r.erasure IS NULL AND (r.lease_until IS NULL OR r.lease_until <= $1::text::numeric)
     AND (r.cancel IS NOT NULL OR r.state->>'Waiting' IS DISTINCT FROM $2)";
 pub(crate) const SERVICE_READY_CHANNEL: &str = "runtrell_service_ready";
 
@@ -21,7 +29,10 @@ pub(crate) const SERVICE_READY_CHANNEL: &str = "runtrell_service_ready";
 fn readiness(schema: &str) -> String {
     format!(
         "({SETTLEMENT_DUE} AND (CASE WHEN s.capacity_scopes IS NULL THEN s.ready_at <= $1::text::numeric
-         ELSE (COALESCE(LEAST((r.spec->>'deadline')::numeric, s.capacity_deadline) <= $1::text::numeric, false) OR NOT EXISTS (
+         ELSE (COALESCE(LEAST(
+            CASE WHEN pg_input_is_valid(r.spec->>'deadline', 'numeric')
+                 THEN (r.spec->>'deadline')::numeric END,
+            s.capacity_deadline) <= $1::text::numeric, false) OR NOT EXISTS (
            SELECT 1 FROM jsonb_each_text(s.capacity_scopes) AS required(scope, capacity)
            WHERE required.capacity::bigint <=
              (SELECT count(*) FROM {schema}.capacity_slots slot
@@ -37,10 +48,8 @@ fn readiness(schema: &str) -> String {
 }
 
 impl PgStore {
-    /// Register a service Run in the host admission transaction, alongside its
-    /// immutable specification and scoped idempotency receipt. Each call stages
-    /// a new root Run; the host must resolve receipt replays before calling this.
-    /// The runtime request key remains part of the immutable specification.
+    /// Stage a root Run in a trusted host transaction. The execution-service
+    /// admission login uses its own durable receipt function.
     pub async fn start_service_in(
         &self,
         outer: &mut Transaction<'_, Postgres>,
@@ -48,55 +57,34 @@ impl PgStore {
         source: &str,
         now: u64,
     ) -> Result<RunHandle> {
-        if source.is_empty() {
-            return Err(Error::Invalid("empty request source".into()));
-        }
         let mut tx = outer
             .begin()
             .await
             .map_err(|e| storage("service admission", e))?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("{}:service-admission", self.schema))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| storage("service admission lock", e))?;
-        let principal = spec.principal.clone();
-        let run = self.start_service_root_in(&mut tx, spec).await?;
-        let (total, tenant, principal_occupancy): (i64, i64, i64) = sqlx::query_as(&format!(
-            "SELECT count(*), count(*) FILTER (WHERE s.tenant=$1),
-                    count(*) FILTER (WHERE s.tenant=$1 AND r.principal=$2)
-             FROM {0}.service_runs s JOIN {0}.runs r ON (r.tenant,r.id)=(s.tenant,s.run_id)
-             WHERE {UNFINISHED}",
+        let mut spec = spec;
+        let requested = json!(spec);
+        let phase = spec.initialize_phases()?;
+        let fingerprint = digest(&requested);
+        let run_id = sqlx::query_scalar(&format!(
+            "SELECT {}.create_service_run($1,$2,$3,$4,$5,$6::text::numeric)",
             self.schema,
         ))
-        .bind(&run.tenant)
-        .bind(principal)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| storage("service occupancy", e))?;
-        if total as usize >= self.capacity.queue
-            || tenant as usize >= self.capacity.tenant_queue
-            || principal_occupancy as usize >= self.capacity.service_principal_queue
-        {
-            return Err(Error::Backpressure);
-        }
-        sqlx::query(&format!(
-            "INSERT INTO {}.service_runs (tenant,run_id,source,ready_at)
-             VALUES ($1,$2,$3,$4::text::numeric)",
-            self.schema,
-        ))
-        .bind(&run.tenant)
-        .bind(&run.id)
+        .bind(&requested)
+        .bind(json!(spec))
+        .bind(&fingerprint)
+        .bind(phase.as_ref().map(|_| fingerprint.as_str()))
         .bind(source)
         .bind(now.to_string())
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| storage("service admission", e))?;
-        self.notify_service_ready(&mut tx).await?;
         tx.commit()
             .await
             .map_err(|e| storage("service admission", e))?;
-        Ok(run)
+        Ok(RunHandle {
+            tenant: spec.tenant,
+            id: run_id,
+        })
     }
 
     pub(crate) async fn register_service_child(
@@ -236,7 +224,9 @@ impl PgStore {
                        AND (SELECT count(*) FROM active WHERE tenant=s.tenant AND principal=r.principal) < $4::text::numeric
                     ))
              ORDER BY l.last_tenant NULLS FIRST,s.tenant,l.last_source NULLS FIRST,
-                      s.source,(r.spec->'scheduling'->>'priority')::int DESC,s.position",
+                      s.source, CASE WHEN pg_input_is_valid(r.spec #>> '{{scheduling,priority}}', 'integer')
+                                     THEN (r.spec #>> '{{scheduling,priority}}')::int END DESC NULLS LAST,
+                      s.position",
             self.schema,
         ))
         .bind(now.to_string())
@@ -258,8 +248,8 @@ impl PgStore {
                 .await
                 .map_err(|e| storage("service candidate", e))?;
             let run = RunHandle { tenant, id };
-            let locked: Option<bool> = sqlx::query_scalar(&format!(
-                "SELECT r.owner IS NOT NULL FROM {0}.runs r
+            let locked: Option<(bool, String, String)> = sqlx::query_as(&format!(
+                "SELECT r.owner IS NOT NULL, r.spec::text, r.request_spec::text FROM {0}.runs r
                  JOIN {0}.service_runs s ON (r.tenant,r.id)=(s.tenant,s.run_id)
                  WHERE r.tenant=$3 AND r.id=$4 AND {ready} AND {ELIGIBLE}
                  AND ({UNFINISHED} OR EXISTS (
@@ -276,12 +266,23 @@ impl PgStore {
             .fetch_optional(&mut *pick)
             .await
             .map_err(|e| storage("service candidate lock", e))?;
-            let Some(takeover) = locked else {
+            let Some((takeover, spec, request_spec)) = locked else {
                 pick.rollback()
                     .await
                     .map_err(|e| storage("service candidate", e))?;
                 continue;
             };
+            // Keep invalid stored specifications local to the candidate. SQL
+            // and transaction errors still propagate to the worker.
+            if let Err(error) = serde_json::from_str::<RunSpec>(&spec)
+                .and_then(|_| serde_json::from_str::<RunSpec>(&request_spec))
+            {
+                storage("service candidate specification", error);
+                pick.rollback()
+                    .await
+                    .map_err(|e| storage("service candidate", e))?;
+                continue;
+            }
             let claim = match self
                 .write_scoped(&mut pick, Scope::Run(&run, Mode::Claim), |s| {
                     claim_run(s, &run, worker, now, lease)

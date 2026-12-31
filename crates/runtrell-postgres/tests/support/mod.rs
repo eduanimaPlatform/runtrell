@@ -29,9 +29,17 @@ impl TestPg {
         block_on(async {
             let url = std::env::var("RUNTRELL_TEST_DATABASE_URL")
                 .expect("RUNTRELL_TEST_DATABASE_URL is required; Pg tests never skip");
+            // Contract tests assert durable results while running independent schemas concurrently.
+            let options = url
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .expect("valid test database options")
+                .options([
+                    ("runtrell.write_lock_timeout", "60s"),
+                    ("runtrell.write_statement_timeout", "60s"),
+                ]);
             let pool = runtrell_postgres::pool_options()
                 .max_connections(4)
-                .connect(&url)
+                .connect_with(options)
                 .await
                 .unwrap();
             Self(

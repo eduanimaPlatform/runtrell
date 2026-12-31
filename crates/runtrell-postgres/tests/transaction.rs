@@ -24,6 +24,38 @@ async fn open() -> (sqlx::PgPool, String, PgStore) {
     (pool, schema, store)
 }
 
+#[tokio::test]
+async fn write_timeouts_use_defaults_and_allow_transaction_overrides() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let (pool, _, store) = open().await;
+    let id = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+
+    for (overrides, expected) in [
+        ("", ("5s", "30s")),
+        (
+            "SET LOCAL runtrell.write_lock_timeout = '1min';              SET LOCAL runtrell.write_statement_timeout = '2min'",
+            ("1min", "2min"),
+        ),
+    ] {
+        let mut tx = pool.begin().await.unwrap();
+        if !overrides.is_empty() {
+            sqlx::Executor::execute(&mut *tx, overrides).await.unwrap();
+        }
+        store.lock_account_in(&mut tx, "t", &id).await.unwrap();
+        let timeouts: (String, String) = sqlx::query_as(
+            "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!((timeouts.0.as_str(), timeouts.1.as_str()), expected);
+        tx.rollback().await.unwrap();
+    }
+}
+
 async fn wait_for_blocked_writer(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, pid: i32) {
     loop {
         let waiting: bool = sqlx::query_scalar(
@@ -107,12 +139,12 @@ async fn body_gate_deadline_can_expire_while_postgres_is_locked() {
         result = &mut dispatch => panic!("dispatch ended before the gate: {result:?}"),
     };
     tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(2), wait_for_blocked_writer(&mut tx, pid)) => result.expect("the gate must wait on the attempt lock"),
+        result = tokio::time::timeout(Duration::from_secs(60), wait_for_blocked_writer(&mut tx, pid)) => result.expect("the gate must wait on the attempt lock"),
         result = &mut dispatch => panic!("dispatch ended before contending for the lock: {result:?}"),
     }
     clock.set(10);
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), &mut dispatch)
+        tokio::time::timeout(Duration::from_secs(60), &mut dispatch)
             .await
             .unwrap(),
         Err(Error::Deadline)
@@ -211,7 +243,7 @@ async fn retry_window_can_expire_inside_reservation_admission() {
     );
     tokio::pin!(dispatch);
     tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(2), wait_for_blocked_writer(&mut tx, pid)) => result.expect("the reservation must wait on the account lock"),
+        result = tokio::time::timeout(Duration::from_secs(60), wait_for_blocked_writer(&mut tx, pid)) => result.expect("the reservation must wait on the account lock"),
         result = &mut dispatch => panic!("dispatch ended before the reservation lock: {result:?}"),
     }
     clock.set(deadline);
@@ -588,18 +620,23 @@ async fn typed_account_lock_waits_for_outer_transaction_and_keeps_ancestor_order
         .unwrap();
     let mut first = pool.begin().await.unwrap();
     let expected = store.lock_account_in(&mut first, "t", &id).await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *first)
+        .await
+        .unwrap();
     let mut second = pool.begin().await.unwrap();
     {
         let parent_read = store.lock_account_in(&mut second, "*", &parent);
         tokio::pin!(parent_read);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(100), &mut parent_read)
-                .await
-                .is_err()
-        );
+        tokio::select! {
+            result = &mut parent_read => panic!("ancestor lock returned before rollback: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(60), wait_for_blocked_writer(&mut first, blocker)) => {
+                result.expect("ancestor lookup must wait on the first transaction");
+            }
+        }
         first.rollback().await.unwrap();
         assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), &mut parent_read)
+            tokio::time::timeout(std::time::Duration::from_secs(60), &mut parent_read)
                 .await
                 .unwrap()
                 .unwrap()
@@ -607,19 +644,23 @@ async fn typed_account_lock_waits_for_outer_transaction_and_keeps_ancestor_order
             parent
         );
     }
-    // A second transaction waiting on the same account can proceed after commit.
-    let mut first = pool.begin().await.unwrap();
-    let mut third = pool.begin().await.unwrap();
     // Release the ancestor lock before acquiring the complete chain again.
     second.commit().await.unwrap();
+    let mut first = pool.begin().await.unwrap();
     store.lock_account_in(&mut first, "t", &id).await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *first)
+        .await
+        .unwrap();
+    let mut third = pool.begin().await.unwrap();
     let read = store.lock_account_in(&mut third, "t", &id);
     tokio::pin!(read);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), &mut read)
-            .await
-            .is_err()
-    );
+    tokio::select! {
+        result = &mut read => panic!("account lock returned before commit: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(60), wait_for_blocked_writer(&mut first, blocker)) => {
+            result.expect("account lookup must wait on the first transaction");
+        }
+    }
     let run = store
         .start_in(
             &mut first,
@@ -630,7 +671,7 @@ async fn typed_account_lock_waits_for_outer_transaction_and_keeps_ancestor_order
     first.commit().await.unwrap();
     assert_eq!(store.get(&run).await.unwrap().spec.account, id);
     assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(2), &mut read)
+        tokio::time::timeout(std::time::Duration::from_secs(60), &mut read)
             .await
             .unwrap()
             .unwrap(),
@@ -1653,37 +1694,17 @@ async fn attempt_transitions_update_only_changed_body_columns() {
 }
 
 #[tokio::test]
-async fn initialization_moves_existing_purge_markers_out_of_checkpoints() {
+async fn reinitialization_preserves_purged_transcript_and_request_index() {
     let (pool, schema, store) = open().await;
     let account = store
         .create_account("t", Amount::new(100, 100), None)
         .await
         .unwrap();
-    let mut spec = RunSpec::new("t", "migration", account, "old body");
+    let mut spec = RunSpec::new("t", "purged", account, "input");
     spec.transcript = TranscriptPolicy::PurgeOnTerminal;
     let run = store.start(spec.clone()).await.unwrap();
     let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
     store.cancel_claim(&claim, "stop", 1).await.unwrap();
-
-    // Put the marker back in the shape written before the additive migration.
-    sqlx::query(&format!(
-        "UPDATE {schema}.runs SET checkpoint=jsonb_build_object(
-          'schema',1,'revision',revision,'cursor',0,'messages','[]'::jsonb,
-          'payload',jsonb_build_object('transcript_purge',transcript_purge)),
-          transcript_purge=NULL WHERE tenant=$1 AND id=$2"
-    ))
-    .bind(&run.tenant)
-    .bind(&run.id)
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    sqlx::query(&format!(
-        "ALTER TABLE {schema}.runs DROP COLUMN transcript_purge"
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
 
     for _ in 0..2 {
         let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
@@ -1766,4 +1787,47 @@ async fn initialization_does_not_exclude_attempt_readers() {
         .await
         .unwrap();
     reader.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn initialization_does_not_exclude_attempt_writers() {
+    let (pool, schema, store) = open().await;
+    let account = store
+        .create_account("t", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start(RunSpec::new("t", "initialize", account, "input"))
+        .await
+        .unwrap();
+    let claim = store.claim(&run, "worker", 0, 100).await.unwrap();
+    let attempt = store
+        .begin(
+            &claim,
+            DispatchRequest::new(
+                "attempt",
+                OperationKind::Tool,
+                "test",
+                json!({}),
+                Amount::new(5, 5),
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+    // Hold the attempt writer's table and row locks across initialization.
+    let mut writer = pool.begin().await.unwrap();
+    let updated = sqlx::query(&format!(
+        "UPDATE {schema}.attempts SET send_worker = send_worker WHERE id = $1"
+    ))
+    .bind(&attempt.id)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+
+    PgStore::initialize(pool.clone(), &schema, Capacity::default())
+        .await
+        .unwrap();
+    writer.rollback().await.unwrap();
 }

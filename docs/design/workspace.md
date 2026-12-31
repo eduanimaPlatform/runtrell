@@ -70,7 +70,9 @@ namespace set and durable tombstone. Later data transactions return `Closed`.
 A lost acknowledgement can be reconciled by observing or retrying the
 tombstone. An object put and the metadata CAS have separate commit boundaries.
 
-External `NamespaceBackend` cannot enumerate stored keys. The Run envelope format requires a fresh backend prefix isolated from legacy namespace keys, or an empty backend. Reusing the prior prefix would make old bodies undiscoverable and impossible to erase through this backend. Payloads specify the Run envelope schema and reject other formats.
+External `NamespaceBackend` cannot enumerate stored keys. Allocate an empty
+backend or a dedicated, unused prefix for Run envelopes. Payloads specify the
+Run envelope schema and reject other formats.
 
 ## Raw-byte storage with stable IDs (rt-3f)
 
@@ -80,9 +82,9 @@ Stable IDs are scoped to a tenant, Run, and Agent namespace. The same string in 
 
 After a stage or save response, reopening a client resumes the same ID from persisted state. The same ID can also be retried after an external CAS response is lost. Durability depends on the backend. Expired unpublished staging removed by GC and explicitly deleted artifacts no longer retain ID records. Reopening Memory reconnects to shared in-process state. Local and fake external stores share client reopen tests. A separate Local test exits a child without destructors immediately after each stage or save reply and reopens from another process. SIGKILL and power loss are outside those tests. PostgreSQL provides the control ledger only.
 
-Schema 3 introduced explicit media types in `Staged` and `ArtifactRef`.
-Schema 4 retains these fields and can persist external body metadata. The
-control and checkpoint schema versions are independent.
+Workspace schema 4 records explicit media types in `Staged` and `ArtifactRef`
+and supports external body metadata. The workspace, control, and checkpoint
+definitions are independent.
 
 ## rt-5: Selected copies for code execution
 
@@ -172,5 +174,5 @@ The separate `max_bytes` argument limits the serialized result page.
 
 Create a fresh namespace store for schema 4 and relink originals before
 starting new Runs. Schema 3 metadata is rejected. PostgreSQL control and
-queue schema 13 is initialized separately. Neither the range source nor a PostgreSQL body
+queue schema is initialized separately. Neither the range source nor a PostgreSQL body
 table is required for hosts using inline storage only.

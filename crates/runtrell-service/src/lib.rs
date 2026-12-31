@@ -110,7 +110,16 @@ impl From<Kind> for Failure {
 
 impl From<sqlx::Error> for Failure {
     fn from(error: sqlx::Error) -> Self {
-        runtrell_postgres::storage_error("runtrell_service::sqlx", error).into()
+        match error
+            .as_database_error()
+            .and_then(|db| db.code())
+            .as_deref()
+        {
+            Some("22023") => Kind::Invalid.into(),
+            Some("23505") => Kind::Conflict.into(),
+            Some("42501") => Kind::Denied.into(),
+            _ => runtrell_postgres::storage_error("runtrell_service::sqlx", error).into(),
+        }
     }
 }
 
@@ -186,7 +195,7 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn status(self, id: &str) -> RunStatus {
+    fn status(self, id: &str, completion: Option<String>) -> RunStatus {
         let (phase, reason) = match self.state {
             StatusState::Queued => (Phase::Queued, ""),
             StatusState::Running => (Phase::Running, ""),
@@ -217,6 +226,11 @@ impl Snapshot {
             cleanup: progress(self.cleanup),
             settlement: progress(self.settlement),
             latest_sequence: 0,
+            completion_id: if phase == Phase::Succeeded {
+                completion.unwrap_or_default()
+            } else {
+                String::new()
+            },
         }
     }
 }
@@ -315,10 +329,10 @@ impl<P: Policy> Service<P> {
     }
 
     async fn cancel(&self, headers: &HeaderMap, reference: RunRef) -> Result<RunStatus, Failure> {
-        let (_, handle, _) = self
+        let (caller, handle, _) = self
             .owned(headers, Action::Cancel, &reference.run_id)
             .await?;
-        self.store.cancel(&handle).await?;
+        self.store.cancel(&caller, &handle).await?;
         self.store.status(&handle).await
     }
 
@@ -331,8 +345,15 @@ impl<P: Policy> Service<P> {
             return Err(Kind::Pending.into());
         }
         let artifacts = self.policy.artifacts(&caller, &record).await?;
+        let completion_id = match (record.completion, record.state) {
+            (Some(id), _) => id,
+            (None, RunState::Terminal(runtrell::Terminal::Succeeded)) => {
+                return Err(Kind::StorageFailure.into());
+            }
+            (None, _) => handle.id.clone(),
+        };
         Ok(RunResult {
-            completion_id: record.completion.unwrap_or_else(|| handle.id.clone()),
+            completion_id,
             specification_digest: admission.specification_digest,
             input_revision: admission.input_revision,
             configuration_revision: record.spec.config_version,

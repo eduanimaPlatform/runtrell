@@ -18,34 +18,19 @@ pub struct Store {
     schema: String,
 }
 
+const SCHEMA: &str = include_str!("schema.sql");
+
 impl Store {
-    /// Install the admission schema alongside the runtime schema before serving traffic.
-    pub async fn initialize(
-        pool: PgPool,
-        schema: &str,
-        capacity: Capacity,
-    ) -> Result<Self, Failure> {
-        let runtime = PgStore::initialize(pool.clone(), schema, capacity).await?;
-        // PgStore has already validated the identifier.
-        let schema = format!("\"{schema}\"");
-        let mut transaction = pool.begin().await?;
-        sqlx::raw_sql(&include_str!("storage.sql").replace("{{schema}}", &schema))
-            .execute(&mut *transaction)
-            .await?;
-        sqlx::raw_sql(&include_str!("storage_byte_limit.sql").replace("{{schema}}", &schema))
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await?;
-        Ok(Self {
-            pool,
-            runtime,
-            schema,
-        })
+    /// Install the admission schema alongside the runtime schema as its owner.
+    pub async fn initialize(pool: PgPool, schema: &str, capacity: Capacity) -> Result<(), Failure> {
+        PgStore::initialize_with_schema(pool, schema, capacity, SCHEMA).await?;
+        Ok(())
     }
 
-    /// Open an already initialized admission and runtime schema.
+    /// Open an already initialized schema with a restricted admission login.
     pub async fn connect(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self, Failure> {
-        let runtime = PgStore::connect(pool.clone(), schema, capacity).await?;
+        let runtime = PgStore::connect_with_schema(pool.clone(), schema, capacity, SCHEMA).await?;
+        runtime.verify_admission_privileges().await?;
         let schema = format!("\"{schema}\"");
         sqlx::query(&format!(
             "SELECT 1 FROM {schema}.service_admissions LIMIT 0"
@@ -67,79 +52,31 @@ impl Store {
         caller: &Caller,
         idempotency_key: &str,
         digest: &str,
-        resolved: Resolved,
+        mut resolved: Resolved,
     ) -> Result<RunRef, Failure> {
-        let schema = &self.schema;
-        let mut transaction = self.pool.begin().await?;
-        let scope = serde_json::to_string(&(
-            &caller.tenant,
-            &caller.principal,
-            &caller.request_source,
-            idempotency_key,
-        ))
-        .map_err(|_| Kind::StorageFailure)?;
-        // Serialize this key before testing capacity. Hash collisions merely
-        // serialize otherwise independent submissions.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(&scope)
-            .execute(&mut *transaction)
-            .await?;
-        let existing = sqlx::query(&format!(
-            "SELECT run_id, specification_digest FROM {schema}.service_admissions
-             WHERE tenant=$1 AND principal=$2 AND request_source=$3 AND idempotency_key=$4"
-        ))
-        .bind(&caller.tenant)
-        .bind(&caller.principal)
-        .bind(&caller.request_source)
-        .bind(idempotency_key)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if let Some(row) = existing {
-            if row.try_get::<String, _>("specification_digest")? != digest {
-                return Err(Kind::Conflict.into());
-            }
-            let run_id = row.try_get("run_id")?;
-            transaction.commit().await?;
-            return Ok(RunRef { run_id });
-        }
+        let requested = serde_json::json!(resolved.spec);
+        let phase = resolved.spec.initialize_phases()?;
+        let fingerprint = runtrell::digest(&requested);
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Kind::StorageFailure)?;
         let now_ms = u64::try_from(elapsed.as_millis()).map_err(|_| Kind::StorageFailure)?;
-        let handle = self
-            .runtime
-            .start_service_in(
-                &mut transaction,
-                resolved.spec,
-                &caller.request_source,
-                now_ms,
-            )
-            .await?;
-        sqlx::query(&format!(
-            "INSERT INTO {schema}.service_admissions
-             (tenant, principal, request_source, idempotency_key, specification_digest, input_revision, run_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7)"
+        let run_id = sqlx::query_scalar(&format!(
+            "SELECT {}.admit_run($1,$2,$3,$4,$5,$6,$7,$8,$9::text::numeric)",
+            self.schema
         ))
-        .bind(&caller.tenant)
-        .bind(&caller.principal)
+        .bind(&requested)
+        .bind(serde_json::json!(resolved.spec))
+        .bind(&fingerprint)
+        .bind(phase.as_ref().map(|_| fingerprint.as_str()))
         .bind(&caller.request_source)
         .bind(idempotency_key)
         .bind(digest)
         .bind(&resolved.input_revision)
-        .bind(&handle.id)
-        .execute(&mut *transaction)
+        .bind(now_ms.to_string())
+        .fetch_one(&self.pool)
         .await?;
-        sqlx::query(&format!(
-            "INSERT INTO {schema}.service_events
-             SELECT tenant, id, 1, {schema}.service_snapshot(state, cancel, stop, cleanup, settlement)
-             FROM {schema}.runs WHERE tenant=$1 AND id=$2"
-        ))
-        .bind(&handle.tenant)
-        .bind(&handle.id)
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(RunRef { run_id: handle.id })
+        Ok(RunRef { run_id })
     }
 
     pub(crate) async fn owned(&self, caller: &Caller, id: &str) -> Result<Admission, Failure> {
@@ -165,18 +102,25 @@ impl Store {
         Ok(self.runtime.get(handle).await?)
     }
 
-    pub(crate) async fn cancel(&self, handle: &RunHandle) -> Result<(), Failure> {
-        match self.runtime.cancel(handle, "client_canceled").await {
-            Ok(()) | Err(runtrell::Error::Closed) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+    pub(crate) async fn cancel(&self, caller: &Caller, handle: &RunHandle) -> Result<(), Failure> {
+        sqlx::query(&format!("SELECT {}.cancel_run($1,$2,$3,$4)", self.schema))
+            .bind(&handle.tenant)
+            .bind(&handle.id)
+            .bind(&caller.principal)
+            .bind(&caller.request_source)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn status(&self, handle: &RunHandle) -> Result<RunStatus, Failure> {
         let row = sqlx::query(&format!(
-            "SELECT run_id, sequence, snapshot FROM {}.service_events
-             WHERE tenant=$1 AND run_id=$2 ORDER BY sequence DESC LIMIT 1",
-            self.schema
+            "SELECT r.id AS run_id, event.sequence, r.completion,
+                    {schema}.service_snapshot(r.state, r.cancel, r.stop, r.cleanup, r.settlement) AS snapshot
+             FROM {schema}.runs r
+             JOIN {schema}.service_events event ON (event.tenant, event.run_id) = (r.tenant, r.id)
+             WHERE r.tenant=$1 AND r.id=$2 ORDER BY event.sequence DESC LIMIT 1",
+            schema = self.schema
         ))
         .bind(&handle.tenant)
         .bind(&handle.id)
@@ -194,15 +138,22 @@ impl Store {
         let after = i64::try_from(after).map_err(|_| Kind::Cursor)?;
         let rows = sqlx::query(&format!(
             "WITH retained AS (
-                SELECT run_id, sequence, snapshot FROM {}.service_events WHERE tenant=$1 AND run_id=$2
+                SELECT run_id, sequence, snapshot FROM {schema}.service_events WHERE tenant=$1 AND run_id=$2
              ), bounds AS (
                 SELECT min(sequence) AS first, max(sequence) AS last FROM retained
              )
-             SELECT first, last, event.run_id, event.sequence, event.snapshot FROM bounds
+             SELECT first, last, event.run_id, event.sequence,
+                    COALESCE(event.snapshot, {schema}.service_snapshot(
+                        r.state, r.cancel, r.stop, r.cleanup, r.settlement
+                    )) AS snapshot,
+                    CASE WHEN event.snapshot IS NULL AND r.state->'Terminal' ? 'Succeeded'
+                         THEN r.completion END AS completion
+             FROM bounds
+             LEFT JOIN {schema}.runs r ON r.tenant=$1 AND r.id=$2
              LEFT JOIN LATERAL (
                 SELECT run_id, sequence, snapshot FROM retained WHERE sequence > $3 ORDER BY sequence LIMIT 64
              ) event ON true ORDER BY event.sequence",
-            self.schema
+            schema = self.schema
         ))
         .bind(&handle.tenant)
         .bind(&handle.id)
@@ -232,7 +183,7 @@ impl Store {
 fn status_from_row(row: &sqlx::postgres::PgRow) -> Result<RunStatus, Failure> {
     let value: Value = row.try_get("snapshot")?;
     let snapshot: Snapshot = serde_json::from_value(value).map_err(|_| Kind::StorageFailure)?;
-    let mut status = snapshot.status(row.try_get("run_id")?);
+    let mut status = snapshot.status(row.try_get("run_id")?, row.try_get("completion")?);
     status.latest_sequence = row.try_get::<i64, _>("sequence")? as u64;
     Ok(status)
 }

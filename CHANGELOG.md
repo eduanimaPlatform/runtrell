@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+## 0.13.0-rc.26
+
+- Install the PostgreSQL runtime and execution-service definitions into an empty
+  schema. The recorded source and catalog fingerprints identify the layout.
+  Each startup verifies the definition in one transaction.
+- Reject aggregate routines, inbound foreign keys from outside the runtime
+  relations, and columns, defaults or checks that depend on user-defined types,
+  functions or operators. Runtime and service functions fix their search path to
+  `pg_catalog, pg_temp`.
+- Use `PgStore::initialize_with_schema` and `PgStore::connect_with_schema` with
+  one SQL definition for a trusted extension.
+- Use the `text` document tag for UTF-8 content and `base64` for encoded bytes.
+  Document and media sources reject the old `string` tag.
+- Return the stored completion ID in successful execution-service status
+  responses over gRPC and HTTP, even if the result body is unavailable.
+- Create execution-service Runs and idempotency receipts atomically under the
+  database admission limits. Cancellation checks the recorded owner and
+  derives stop and cleanup requirements from locked work records.
+- Grant the admission login direct reads and execution of the three service
+  entry points. A worker stages SQL erasure and a separate payload executor
+  records completion for the saved Run tree after deleting external payloads.
+- Record Watch events through database triggers and project terminal events
+  from the stored Run. Match a completion to settlement by tenant, Run ID,
+  and completion ID.
+- Open the next phase after cancelling a Run in a sealed phase so that payload
+  erasure completes. Keep selecting a Run until its last seal is purged.
+
 ## 0.13.0-rc.25
 
 - Exhaust token-limited accounts when valid token usage overflows during

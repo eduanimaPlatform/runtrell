@@ -1,4 +1,4 @@
-# PostgreSQL adapter (schema 13)
+# PostgreSQL adapter
 
 Phase seals are stored on the Run row. The seal transaction retires previous
 attempt payloads under the Run lock, releases the old claim and slot, and queues
@@ -46,11 +46,9 @@ is full. In particular, `runs.transcript_purge`, `attempts.control_result` and
 `attempts.usage_receipt` carry purge and accounting metadata. Keep charging
 retained bodies until they are removed. A rejected admission has no Run to end.
 
-Rerun `Store::initialize` on schema 13 before starting workers with this release.
-It installs the control columns and moves existing transcript purge markers from
-checkpoints into their Run rows. Migration `0011_late_result_rejection.sql`
-marks existing observations as awaiting review. `PgStore::connect` checks the
-required columns and rejects a schema missing any of them.
+Provision an empty schema to install the storage control columns and
+the late-result rejection status. `PgStore::connect` checks the required
+columns and rejects a schema missing any of them.
 
 ## Service capacity waits
 
@@ -67,8 +65,8 @@ replay. Lookup-only requests wake on the other applicable limits or permit
 availability. An attempt timeout starts when the reservation is made and
 applies to send-slot acquisition for that attempt.
 
-Rerun initialization to add this field before connecting workers. Permit
-allocation remains atomic and fences still check the claim generation.
+Fresh initialization installs the capacity fields. Permit allocation remains
+atomic and fences still check the claim generation.
 Admission and permit releases send PostgreSQL
 notifications on commit. Workers use a dedicated listener connection and
 recheck the durable queue on a timer. The notification connection needs
@@ -77,7 +75,7 @@ PostgreSQL session affinity for `LISTEN`.
 ## Model outcome recovery
 
 `PgStore::initialize` applies `0006_outcome_retry.sql` when provisioning the schema.
-The migration adds `attempts.superseded_by_outcome_retry`, which records that a
+`attempts.superseded_by_outcome_retry` records that a
 separately reserved attempt can supply the logical result. The original attempt
 remains available for reconciliation. Read-only `PgStore::connect` checks for
 the column, so initialize the schema with an owner role before connecting
@@ -86,11 +84,9 @@ of the original attempt.
 
 ## Owner commands
 
-`initialize` applies `0001.sql`, then the additive `0002_owner_receipts.sql` and
-`0003_erasure.sql` in its
-schema-initialization transaction. An owner
-must initialize this extension before deploying the new adapter; read-only
-`connect` requires `owner_receipts` and the Run `erasure` column and never installs them.
+Fresh initialization applies `0001.sql`, `0002_owner_receipts.sql` and
+`0003_erasure.sql` in the same transaction. Read-only `connect` requires
+`owner_receipts` and the Run `erasure` column.
 
 ## Run erasure
 
@@ -175,12 +171,17 @@ The host owns the `PgPool` and tracing subscriber. It must disable sqlx statemen
 
 For example, a `tracing_subscriber::filter::Targets` filter can set `sqlx` to `LevelFilter::OFF` while enabling `runtrell_postgres::storage` at `LevelFilter::ERROR`. The `sqlx` target prefix covers query and `sqlx::postgres::notice` events. `storage_canary_host_filter_suppresses_sqlx_query_and_notice` exercises this at a TRACE default level with both canary SQL and a PostgreSQL warning.
 
-Provision database schema version 13 in an empty schema. The Run and checkpoint wire schema remains version 1.
+Provision the database layout in an empty schema. The Run and checkpoint wire schema is version 1.
 
-Call `PgStore::initialize` with a schema owner role to apply migrations, store
-the capacity configuration and seed shared permits in one transaction. To
-change capacity on an existing schema of the same version, stop processes
-using the old configuration and call `initialize` with the new settings. Then
+Call `PgStore::initialize` with a schema owner role to install the schema definition, store
+the capacity configuration and seed shared permits in one transaction. The
+transaction also records the fingerprint of the installed catalog definition
+in the `schema_config` table comment. Service initialization includes
+admission and event DDL in that transaction. On an existing installation,
+initialization verifies the definition and schema ownership before updating
+capacity, without replaying DDL. To change capacity on an existing
+installation, stop processes using the old configuration and call
+`initialize` with the new settings. Then
 attach all processes with the new settings. Held permits count against the new
 limit until released by their normal lifecycle. Parked capacity waits are
 eligible to retry with the new settings.
@@ -190,7 +191,7 @@ or underscore, have at most 63 bytes and cannot begin with `pg_`. The adapter
 validates and quotes identifiers and binds values. The host supplies the pool
 and manages the PostgreSQL deployment.
 
-Schema 11 adds the nullable `runs.settlement_retry` record. A terminal
+The nullable `runs.settlement_retry` record tracks the next settlement claim. A terminal
 Run with outstanding settlement is immediately eligible for its first recovery
 claim. Each such claim records the earliest time of the next claim and doubles
 the interval, starting at 4 seconds and capped at 120 seconds. A live lease
@@ -203,16 +204,41 @@ and owner-authorized settlement retain their existing lifecycle.
 
 ## Connecting to an existing schema and required privileges
 
-`connect(pool, schema, capacity)` verifies schema version 13 and matching
-capacity in `schema_config`. It checks for the required tables, columns, and
-service wait routines through the PostgreSQL catalog. Missing required objects
-return `NotFound`. Initialize version 13 in a fresh schema.
+`connect(pool, schema, capacity)` verifies the schema definition and matching
+capacity in `schema_config`. It compares the catalog definition with the
+fingerprint recorded during initialization. The comparison covers relation,
+column, constraint, index, view, routine and trigger definitions. Hosts can
+grant access and add independent host tables after installation without
+changing the fingerprint. Changes to runtime objects, such as triggers on
+runtime tables, are checked. An installation without the recorded definition
+requires an empty schema initialized with this release.
+
+Foreign keys from tables in other schemas to runtime tables are refused.
+Runtime columns, defaults and checks cannot depend on user-defined types
+(including domains), functions or operators. Aggregate routines in the
+runtime schema are refused. Installed runtime functions use a fixed
+`pg_catalog, pg_temp` search path.
+
+Use separate PostgreSQL roles for admission, execution, and schema ownership.
+The admission login can insert initial queued Runs and can cancel or erase
+existing Runs through narrowly scoped functions. The database derives lifecycle
+fields for those operations. The trusted worker role can write execution
+outcomes. A compromised admission login can still cancel or erase Runs. The
+service authenticates and authorizes its callers before invoking those operations.
+
+Open the execution service with `runtrell_service::Store::connect` using the
+admission login. Hosts using `PgStore` for admission call
+`verify_admission_privileges` at startup. The check rejects direct Run and
+journal writes, broad privileges on the installed schema, and privileges
+inherited or accessible through role changes. Use the same restricted login
+for every connection in the pool. Run owner initialization separately.
 
 | Condition | Result |
 |---|---|
-| A required schema object or `schema_config` row is missing | `NotFound` |
+| The schema, `schema_config` table or config row is missing | `NotFound` |
 | Missing schema `USAGE` or `schema_config` `SELECT` | `PermissionDenied` |
-| Version differs from 13 | `Unsupported("postgres schema")` |
+| The recorded definition is absent or differs from the release or catalog | `Unsupported("postgres schema")` |
+| Runtime schema contains an aggregate routine or a column, default or check depends on a user-defined type, function or operator | `Unsupported` with the reason |
 | Supplied capacity differs from stored capacity | `Conflict` |
 | Invalid schema identifier or permit-backed capacity above `bigint` | `Invalid` before SQL execution |
 
@@ -225,49 +251,179 @@ Subsequent operations require privileges on their tables. For example, `get` nee
 
 ### Service wait privileges
 
-Apply migration 0012 as the schema owner before attaching the service. An
-`AFTER UPDATE` trigger clears capacity wait fields on the Run's first terminal
+An `AFTER UPDATE` trigger clears capacity wait fields on the Run's first terminal
 transition, in the same transaction and for the same tenant and Run. This
 covers cancellation and deadline expiry, including an unleased Run.
 The API authorizes the tenant, principal and request source before cancellation.
 An API that only admits, reads and cancels service Runs needs no direct
 `UPDATE` on `service_runs` or `EXECUTE` on either wait function.
+Both `initialize` and `connect` reject `PUBLIC` execution privileges on any
+`SECURITY DEFINER` routine in the runtime schema.
 
-The SQL below illustrates the service queue grants. Substitute your initialized
-schema and existing logins. As with the other runtime tables, use dedicated
-logins without schema ownership or inherited broader privileges.
+### Execution-service database roles
 
-The worker login is trusted with every Run in the schema: it takes claims and
-updates `runs` directly. Worker names and generations keep concurrent workers
-apart; they are not a security boundary between holders of that login. Use
-separate schemas for workers that must not affect each other's Runs.
+Initialize the schema as its owner. Use separate logins for admission, workers
+and the payload executor. Grants can go directly to a login or through
+membership. The admission service rejects write access to runtime tables and
+unexpected access to privileged functions, including grants usable through
+inheritance or `SET ROLE`. Revoke previous grants before applying this matrix.
+
+`admit_run` derives the tenant and principal from the authenticated service's
+specification. It issues the Run ID and records the registration, queue entries
+and initial event atomically. Replays with the same tenant, principal, source,
+key and digest return the original ID, including at capacity. The database
+serializes new admissions and applies global, tenant and principal limits.
+Canceled Runs awaiting their configured transcript purge count toward these
+limits until the purge is recorded or the Run is scrubbed by erasure.
+The admission function checks the JSON shape and numeric bounds of both the
+requested and effective runtime specifications, including nested types. An
+integer field requires an integer in the persisted JSON representation.
+Each specification allows up to 127 nested JSON containers, including the
+specification object itself. Arbitrary JSON numbers must round to a finite
+binary64 value when read by the runtime.
+Invalid specifications fail with SQLSTATE `22023` before the Run is inserted.
+A holder of the admission login can cause real submissions, cancellations and
+erasure requests on behalf of a Run owner. The service authenticates that owner.
+
+`cancel_run` checks the registered tenant, Run, principal and source. It locks
+the Run tree and its attempt records before deriving cleanup requirements.
+`request_service_erasure` checks the same ownership binding and stores the
+terminal Run tree in `run_erasure_requests`. A trusted worker calls
+`PgStore::stage_erasure` to fence the tree and scrub the SQL copies. A payload
+executor calls `PgStore::erase_staged_payloads` with the root and all external
+payload backends. It reads the saved list, deletes the payloads and passes the
+same list to `finish_run_erasure`. The payload executor is trusted to report real
+deletion. Retry an incomplete request with the same root. The erasure marker
+becomes `pending` when SQL scrubbing is staged and `done` after payload deletion.
+
+Workers are trusted to write execution and accounting state within the schema.
+Worker IDs and generations distinguish concurrent claims. Use separate schemas
+for workers that must be isolated from each other.
+
+#### Table, view and sequence privileges
+
+The owner has all object privileges. `-` denotes no privilege.
+Abbreviations are S (SELECT), I (INSERT), U (UPDATE), D (DELETE) and
+USAGE (sequence usage). Parentheses restrict a grant to the listed columns.
+
+| Object | Admission | Worker | Payload executor | Owner |
+|---|---|---|---|---|
+| schema_config | S | S | S | all |
+| runs | S | S,I(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge request_fingerprint),U(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge) | - | all |
+| sessions | - | S,I,U | - | all |
+| budget_accounts | - | S,I,U | - | all |
+| attempts | - | S,I,U | - | all |
+| attempt_accounts | - | S,I,D | - | all |
+| budget_entries | - | S | - | all |
+| slots | - | S,I,U,D | - | all |
+| queue_tenants | - | S,I,U | - | all |
+| queue_entries | - | S,I,U,D | - | all |
+| queue_entries_position_seq | - | USAGE | - | all |
+| capacity_slots | - | S,I,U(holder) | - | all |
+| late_results | - | S,I,U,D | - | all |
+| queue_policy | - | S,U | - | all |
+| executions | - | S,I,U,D | - | all |
+| owner_receipts | - | S,I,U(receipt) | - | all |
+| allowance_periods | - | S,I,U(consumed) | - | all |
+| allowance_receipts | - | S,I | - | all |
+| service_runs | - | S,I(tenant run_id source ready_at),U(last_claim takeovers ready_at yield_revision capacity_scopes capacity_deadline) | - | all |
+| service_runs_position_seq | - | USAGE | - | all |
+| service_admission_gate | - | - | - | all |
+| run_erasure_requests | - | S | - | all |
+| service_admissions | S | - | - | all |
+| service_events | S | - | - | all |
+
+#### Function execute privileges
+
+The owner can execute all functions. The projection and receipt-redaction
+helpers and the receipt immutability trigger have public execution access.
+PostgreSQL invokes trigger functions through installed triggers.
+
+| Function | Admission | Worker | Payload executor | Owner |
+|---|---|---|---|---|
+| erase_svg_reported | yes | yes | yes | yes |
+| erase_receipt_payload | yes | yes | yes | yes |
+| immutable_owner_receipt | yes | yes | yes | yes |
+| set_service_capacity_wait | - | yes | - | yes |
+| clear_terminal_service_wait | - | - | - | yes |
+| service_run_spec_valid | - | - | - | yes |
+| create_service_run | - | - | - | yes |
+| lock_run_tree | - | - | - | yes |
+| request_run_erasure | - | - | - | yes |
+| lock_erasure_targets | - | yes | - | yes |
+| stage_run_erasure | - | yes | - | yes |
+| ready_erasure_targets | - | - | yes | yes |
+| finish_run_erasure | - | - | yes | yes |
+| service_snapshot | yes | yes | yes | yes |
+| service_record_event | - | - | - | yes |
+| admit_run | yes | - | - | yes |
+| owns_service_run | - | - | - | yes |
+| request_service_erasure | yes | - | - | yes |
+| clear_run_spec_transcript | - | - | - | yes |
+| cancel_run | yes | - | - | yes |
+
+#### Admission grants
 
 ```sql
-GRANT USAGE ON SCHEMA runtime TO runtime_api, runtime_worker;
-GRANT SELECT ON runtime.service_runs TO runtime_api, runtime_worker;
-GRANT INSERT (tenant, run_id, source, ready_at) ON runtime.service_runs
-    TO runtime_api, runtime_worker;
-GRANT USAGE ON SEQUENCE runtime.service_runs_position_seq TO runtime_api, runtime_worker;
-GRANT UPDATE (last_claim, takeovers, ready_at, yield_revision, capacity_scopes, capacity_deadline)
-    ON runtime.service_runs TO runtime_worker;
-GRANT EXECUTE ON FUNCTION runtime.set_service_capacity_wait(
-    text, text, text, numeric, numeric, jsonb, numeric
-) TO runtime_worker;
+GRANT USAGE ON SCHEMA runtime TO runtime_api;
+GRANT SELECT ON runtime.schema_config, runtime.runs, runtime.service_admissions,
+    runtime.service_events TO runtime_api;
+GRANT EXECUTE ON FUNCTION
+    runtime.admit_run(jsonb,jsonb,text,text,text,text,text,text,numeric),
+    runtime.cancel_run(text,text,text,text),
+    runtime.request_service_erasure(text,text,text,text) TO runtime_api;
 ```
 
-Revoke old table-level and column-level `UPDATE` grants on `service_runs` from
-the API login and its inherited roles before using this split. Grant the
-separate Run, queue, event and budget privileges required by the host's
-operations. Workers write scheduling fields during claim and handoff. The
-wait function locks the Run and checks tenant, Run ID, worker, generation,
-lease and eligibility before recording or clearing wait fields.
+#### Worker grants
+
+```sql
+GRANT USAGE ON SCHEMA runtime TO runtime_worker;
+GRANT SELECT ON runtime.schema_config, runtime.budget_entries TO runtime_worker;
+GRANT SELECT,
+    INSERT (handle, spec, request_spec, service_root, schema, revision, sequence, owner,
+        generation, state, checkpoint, cancel, stop, cleanup, settlement, settlement_retry,
+        delivery, output, receipt, completion, phase, transcript_purge, request_fingerprint),
+    UPDATE (handle, spec, request_spec, service_root, schema, revision, sequence, owner,
+        generation, state, checkpoint, cancel, stop, cleanup, settlement, settlement_retry,
+        delivery, output, receipt, completion, phase, transcript_purge)
+    ON runtime.runs TO runtime_worker;
+GRANT SELECT, INSERT, UPDATE ON runtime.sessions, runtime.budget_accounts,
+    runtime.attempts, runtime.queue_tenants TO runtime_worker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON runtime.slots, runtime.queue_entries,
+    runtime.late_results, runtime.executions TO runtime_worker;
+GRANT SELECT, INSERT, DELETE ON runtime.attempt_accounts TO runtime_worker;
+GRANT SELECT, UPDATE ON runtime.queue_policy TO runtime_worker;
+GRANT SELECT, INSERT, UPDATE (holder) ON runtime.capacity_slots TO runtime_worker;
+GRANT SELECT, INSERT, UPDATE (receipt) ON runtime.owner_receipts TO runtime_worker;
+GRANT SELECT, INSERT, UPDATE (consumed) ON runtime.allowance_periods TO runtime_worker;
+GRANT SELECT, INSERT ON runtime.allowance_receipts TO runtime_worker;
+GRANT SELECT, INSERT (tenant, run_id, source, ready_at),
+    UPDATE (last_claim, takeovers, ready_at, yield_revision, capacity_scopes, capacity_deadline)
+    ON runtime.service_runs TO runtime_worker;
+GRANT USAGE ON SEQUENCE runtime.queue_entries_position_seq, runtime.service_runs_position_seq
+    TO runtime_worker;
+GRANT EXECUTE ON FUNCTION runtime.set_service_capacity_wait(text,text,text,numeric,numeric,jsonb,numeric)
+    TO runtime_worker;
+GRANT SELECT ON runtime.run_erasure_requests TO runtime_worker;
+GRANT EXECUTE ON FUNCTION runtime.lock_erasure_targets(text,text),
+    runtime.stage_run_erasure(text,text,jsonb) TO runtime_worker;
+```
+
+#### Payload executor grants
+
+```sql
+GRANT USAGE ON SCHEMA runtime TO runtime_eraser;
+GRANT SELECT ON runtime.schema_config TO runtime_eraser;
+GRANT EXECUTE ON FUNCTION runtime.ready_erasure_targets(text,text),
+    runtime.finish_run_erasure(text,text,jsonb) TO runtime_eraser;
+```
 
 ## Schema and query scope
 
 | Table | Authoritative data and indexes |
 |---|---|
 | executions | Owning Run and operation composite PK, pinned request and Workspace input JSONB, numeric revision, cancellation intent, latest observation, per-resource conditions and receipts, and reclamation status. Partial index for unreclaimed rows |
-| schema_config | Schema version and configured capacity. Normal updates do not lock this row. `initialize` can change capacity |
+| schema_config | Configured capacity and definition metadata in the table comment. Normal updates do not lock this row. `initialize` can change capacity |
 | runs | Original `request_spec` before inherited deadline, effective spec, per-Run revision, generation, owner and lease, checkpoint, terminal, stop, reclamation, settlement, delivery, and receipt state. Tenant/ID PK, unique tenant/principal/request key, parent index, and unfinished Session sequence index |
 | sessions | Unique tenant/Session key, admission sequence, and `context_revision` |
 | attempts | Stable attempt ID, intent and request, send generation and count, result, external ID, usage observations, and `unsettled_result`. Unique Run/operation key/attempt, direct Run FK, and unsettled Run index. A logical operation can have multiple paid attempts |
@@ -279,7 +435,7 @@ lease and eligibility before recording or clearing wait fields.
 | queue_entries | Stable key, insertion sequence, tenant, priority, and deadline. Indexes for tenant/priority/order and deadline |
 | queue_tenants / queue_policy | Tenant candidates, last tenant, and consecutive priority selections. Used for dispatch ordering |
 | late_results | Observations keyed by attempt, stale generation, worker, and digest, with time, result, and rejection status |
-| attempts.recovery | `settle_recovered` audit evidence, including prior usage, pricing, new usage, amount, and time. JSONB or NULL. `initialize` adds the column if absent and only locks for the addition |
+| attempts.recovery | `settle_recovered` audit evidence, including prior usage, pricing, new usage, amount, and time. JSONB or NULL |
 | attempts.superseded_by_outcome_retry | Separates settlement of an unknown attempt from selection of the logical result. |
 
 Unreleased attempts carry their reservation generation and fixed preparation
@@ -345,7 +501,11 @@ Database transactions close before external model or tool I/O.
 `synchronous_commit=on` requires WAL flush before a successful write response.
 Use the stable operation identity to look up the outcome of an ambiguous
 connection or COMMIT failure. The store does not automatically replay writes.
-Updates use a five-second lock timeout and a 30-second statement timeout.
+Write transactions for the ControlStore and ExecutionLedger default to a
+five-second lock timeout and a 30-second statement timeout. The host can set
+`runtrell.write_lock_timeout` and `runtrell.write_statement_timeout` on its
+PostgreSQL session or in the surrounding host transaction. These settings take
+PostgreSQL timeout values, for example `'1min'`.
 Disk loss, asynchronous failover and exactly-once effects against arbitrary
 external APIs remain outside the storage contract.
 
@@ -385,6 +545,15 @@ The benchmark baseline included 51 shared tests each on Memory and PostgreSQL an
 
 The dedicated PostgreSQL 18.6 benchmark used 24 Runs with 20 renewals each, 480 updates per condition, at concurrency 1, 8, and 24. It measured that environment only. Large long-lived ledgers, DB kill, disk failure, and asynchronous failover were outside this run. Permit rows scale with configured capacity and used scopes. Idle tenant and Run permit rows have no garbage collector.
 
+Normal tests verify the number of renewals, claim identities and lease
+deadlines. To compare worker throughput, run the dedicated benchmark below or
+run the opt-in one-worker versus two-worker comparison on an idle test host.
+
+```sh
+cargo test -p runtrell-postgres --locked --test service_queue -- \
+  --exact two_workers_finish_the_same_batch_faster_when_run_slots_limit --ignored --nocapture
+```
+
 ### Results from 2026-10-25
 
 The dedicated database passed all 102 shared Memory and PostgreSQL cases (51 each, 89.03 seconds) and all 24 PostgreSQL-specific cases. Workspace totals were 609 passed, zero failed, and one ignored real-isolation case. Build, Clippy, formatting, hashes, and `cargo package --list --allow-dirty` passed. The historical hash check verified headers and baseline evidence for 87 adopted files. It checked zero upstream source hashes because `RIG_SNAPSHOT` was unset. Package metadata warnings remained.
@@ -407,9 +576,10 @@ PgStore implements `ExecutionStore` and supplies its own `ExecutionLedger` from 
 
 Owner, `context_operation`, and request are immutable. Indexed generated owner columns support tenant and Run lookup without loading all records. Insert is idempotent only for equal requests with the same primary key. CAS locks the target row and uses the shared `ExecutionRecord::advance` logic to verify revision, cancellation, observations, and the resource conditions and receipts. The transaction computes `reclaimed` from resources. `pending()` can query a partial index for unreclaimed rows. `resources` holds release conditions and confirmation, and `observation` holds the latest backend and cost evidence. Cancellation alone releases nothing.
 
-Ledger writes use `synchronous_commit=on`, a five-second lock timeout and a
-30-second statement timeout. SQL failures and unknown COMMIT outcomes return
-classified storage errors. Look up the result using the original identity.
+Ledger writes use `synchronous_commit=on` and the
+[write transaction timeouts](#transaction-and-persistence-boundaries).
+SQL failures and unknown COMMIT outcomes return classified storage errors.
+Look up the result using the original identity.
 The SQL fault-injection hook also applies to ledger inserts and CAS writes.
 The ledger is an independent host contract without foreign keys to Runs or
 attempts. The host binds the Run and operation and must authorize the claim
@@ -432,7 +602,7 @@ runtime clock. Release and settlement lock the stored accounts in the same order
 replacement settlement can also lock the original attempt's accounts.
 Run policy lives in the spec. Priority and fairness weight live in
 `queue_entries.scheduling`. The scheduler uses the same `budget::queue_index`
-as the memory store. Provision schema 13 in an empty namespace.
+as the memory store. Initialize the runtime in an empty schema.
 
 ## Host-owned transaction
 

@@ -18,6 +18,7 @@ mod erasure;
 mod execution;
 mod observation;
 mod owner;
+mod schema;
 mod service;
 pub use service::ServiceMetrics;
 mod worker;
@@ -101,27 +102,6 @@ struct QueueWire {
     scheduling: SchedulingPolicy,
     deadline: u64,
 }
-/// Tables the schema creates; `connect` requires every one.
-const SCHEMA_TABLES: [&str; 17] = [
-    "owner_receipts",
-    "schema_config",
-    "runs",
-    "sessions",
-    "budget_accounts",
-    "allowance_periods",
-    "allowance_receipts",
-    "attempts",
-    "attempt_accounts",
-    "slots",
-    "queue_tenants",
-    "queue_entries",
-    "capacity_slots",
-    "late_results",
-    "queue_policy",
-    "executions",
-    "service_runs",
-];
-const SCHEMA_VERSION: i32 = 13;
 
 impl PgStore {
     fn new(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
@@ -160,163 +140,65 @@ impl PgStore {
         })
     }
 
-    /// Explicitly creates or completes the host-owned schema: runs the migration
-    /// DDL, writes `schema_config` and seeds shared capacity permits. Use a role
-    /// that may create and alter the schema. To change capacity, stop processes
-    /// using the old configuration, call this method, then attach with the new
-    /// settings. Existing holders count toward the new limits until released.
+    /// Installs the runtime in an empty schema owned by the current role.
+    /// For an existing installation, verifies the recorded definition without
+    /// replaying DDL. To change capacity, stop processes using the old settings,
+    /// call this method, then attach with the new settings. Existing holders
+    /// count toward the new limits until released.
     /// Processes that only attach use [`PgStore::connect`].
     /// Permit-backed limits must fit a PostgreSQL `bigint`.
     pub async fn initialize(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
+        Self::initialize_with_schema(pool, schema, capacity, "").await
+    }
+
+    /// Installs trusted service DDL in the runtime initialization transaction.
+    /// The extension definition receives the same validated `{{schema}}` substitution.
+    #[doc(hidden)]
+    pub async fn initialize_with_schema(
+        pool: PgPool,
+        schema: &str,
+        capacity: Capacity,
+        extension_sql: &str,
+    ) -> Result<Self> {
         let store = Self::new(pool, schema, capacity)?;
         let mut tx = store
             .pool
-            .begin()
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::Executor::execute(&mut *tx, "SET LOCAL synchronous_commit = on; SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'").await.map_err(|e| storage("PgStore::initialize", e))?;
-        // Serialize concurrent initializers, including CREATE SCHEMA/INDEX catalog writes.
+        sqlx::Executor::execute(
+            &mut *tx,
+            "SET LOCAL synchronous_commit = on; SET LOCAL lock_timeout = '5s';
+             SET LOCAL statement_timeout = '30s'; SET LOCAL search_path = pg_catalog, pg_temp;
+             SET LOCAL quote_all_identifiers = on; SET LOCAL default_table_access_method = heap",
+        )
+        .await
+        .map_err(|e| storage("PgStore::initialize", e))?;
+        // Serialize concurrent initializers before inspecting or creating the schema.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("runtrell-schema:{}", store.schema))
             .execute(&mut *tx)
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
-        let has_config: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-            .bind(format!("{}.schema_config", store.schema))
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| storage("PgStore::initialize", e))?;
-        let version: Option<i32> = if has_config {
-            sqlx::query_scalar(&format!(
-                "SELECT version FROM {}.schema_config WHERE singleton",
-                store.schema,
+        let fresh = schema::prepare(&mut tx, schema, &store.schema, extension_sql).await?;
+        let config = capacity_value(&store.capacity);
+        if fresh {
+            sqlx::query(&format!(
+                "INSERT INTO {}.schema_config(singleton,capacity) VALUES (true,$1)",
+                store.schema
             ))
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| storage("PgStore::initialize", e))?
-        } else {
-            None
-        };
-        if version.is_some_and(|version| version != SCHEMA_VERSION) {
-            return Err(Error::Unsupported("postgres schema".into()));
-        }
-        sqlx::Executor::execute(
-            &mut *tx,
-            format!("CREATE SCHEMA IF NOT EXISTS {}", store.schema).as_str(),
-        )
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::Executor::execute(
-            &mut *tx,
-            include_str!("../migrations/0001.sql")
-                .replace("{{schema}}", &store.schema)
-                .as_str(),
-        )
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::Executor::execute(
-            &mut *tx,
-            include_str!("../migrations/0002_owner_receipts.sql")
-                .replace("{{schema}}", &store.schema)
-                .as_str(),
-        )
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::Executor::execute(
-            &mut *tx,
-            include_str!("../migrations/0003_erasure.sql")
-                .replace("{{schema}}", &store.schema)
-                .as_str(),
-        )
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::Executor::execute(
-            &mut *tx,
-            include_str!("../migrations/0004_allowances.sql")
-                .replace("{{schema}}", &store.schema)
-                .as_str(),
-        )
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0005_service_runs.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0006_outcome_retry.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0007_capacity_wait.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        // Reopening an initialized schema can overlap with reservation writes.
-        if version.is_none() {
-            sqlx::raw_sql(
-                &include_str!("../migrations/0008_accepted_external_id.sql")
-                    .replace("{{schema}}", &store.schema),
-            )
+            .bind(&config)
             .execute(&mut *tx)
             .await
             .map_err(|e| storage("PgStore::initialize", e))?;
         }
-        sqlx::raw_sql(
-            &include_str!("../migrations/0009_storage_control.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0010_capacity_deadline.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0011_late_result_rejection.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0012_service_capacity_wait.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        sqlx::raw_sql(
-            &include_str!("../migrations/0013_send_worker.sql")
-                .replace("{{schema}}", &store.schema),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::initialize", e))?;
-        let config = capacity_value(&store.capacity);
-        sqlx::query(&format!("INSERT INTO {}.schema_config(singleton,version,capacity) VALUES(true,{SCHEMA_VERSION},$1) ON CONFLICT DO NOTHING", store.schema))
-            .bind(&config).execute(&mut *tx).await.map_err(|e| storage("PgStore::initialize", e))?;
-        let (version, saved): (i32, Value) = sqlx::query_as(&format!(
-            "SELECT version,capacity FROM {}.schema_config WHERE singleton",
+        let saved: Value = sqlx::query_scalar(&format!(
+            "SELECT capacity FROM {}.schema_config WHERE singleton",
             store.schema
         ))
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| storage("PgStore::initialize", e))?;
-        if version != SCHEMA_VERSION {
-            return Err(Error::Unsupported("postgres schema".into()));
-        }
         if saved != config {
             sqlx::query(&format!(
                 "UPDATE {}.schema_config SET capacity=$1 WHERE singleton",
@@ -350,111 +232,49 @@ impl PgStore {
     /// changing it: one `READ ONLY` transaction, no DDL, and no write to
     /// `schema_config` or the capacity permits. Intended for least-privilege roles.
     ///
-    /// Required privileges for this call: `USAGE` on the schema and `SELECT` on
-    /// `schema_config` (existence of the other tables is checked through the
-    /// catalog and needs nothing more). Operations performed on the returned store
-    /// need the DML privileges of the tables they touch; see `docs/design/postgres.md`.
+    /// Required privileges: `USAGE` on the schema and `SELECT` on
+    /// `schema_config`. The catalog check needs no additional grants.
+    /// See `docs/design/postgres.md` for grants for subsequent operations.
     ///
-    /// Errors: `NotFound` when the schema, a table or the config row is missing;
-    /// `PermissionDenied` when the role lacks the privileges above;
-    /// `Unsupported("postgres schema")` for another schema version; `Conflict`
-    /// when `capacity` differs from the stored configuration; `Invalid` for an
-    /// invalid schema name or a permit-backed limit that exceeds `bigint`.
+    /// Errors: `NotFound` when the schema or config is absent;
+    /// `PermissionDenied` when the role lacks the required privileges;
+    /// `Unsupported("postgres schema")` for a mismatched definition;
+    /// `Conflict` when `capacity` differs; `Invalid` for an invalid schema
+    /// name or a permit-backed limit that exceeds `bigint`.
     pub async fn connect(pool: PgPool, schema: &str, capacity: Capacity) -> Result<Self> {
+        Self::connect_with_schema(pool, schema, capacity, "").await
+    }
+
+    /// Attaches to a runtime installed with the specified service DDL.
+    #[doc(hidden)]
+    pub async fn connect_with_schema(
+        pool: PgPool,
+        schema: &str,
+        capacity: Capacity,
+        extension_sql: &str,
+    ) -> Result<Self> {
         let store = Self::new(pool, schema, capacity)?;
         let mut tx = store
             .pool
-            .begin_with("BEGIN READ ONLY")
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .map_err(|e| storage("PgStore::connect", e))?;
         sqlx::Executor::execute(
             &mut *tx,
-            "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'",
+            "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s';
+             SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL quote_all_identifiers = on",
         )
         .await
         .map_err(|e| storage("PgStore::connect", e))?;
-        let row: Option<(i32, Value)> = sqlx::query_as(&format!(
-            "SELECT version,capacity FROM {}.schema_config WHERE singleton",
+        schema::verify(&mut tx, schema, extension_sql, "PgStore::connect").await?;
+        let row: Option<Value> = sqlx::query_scalar(&format!(
+            "SELECT capacity FROM {}.schema_config WHERE singleton",
             store.schema
         ))
         .fetch_optional(&mut *tx)
         .await
         .map_err(connect_error)?;
-        let (version, saved) = row.ok_or(Error::NotFound)?;
-        if version != SCHEMA_VERSION {
-            return Err(Error::Unsupported("postgres schema".into()));
-        }
-        for table in SCHEMA_TABLES {
-            let present: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-                .bind(format!("{}.{table}", store.schema))
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| storage("PgStore::connect", e))?;
-            if !present {
-                return Err(Error::NotFound);
-            }
-        }
-        let has_attempt_columns: bool = sqlx::query_scalar(
-            "SELECT count(*) = 9 FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname IN ('recovery', 'approvals', 'superseded_by_outcome_retry', 'body_admission', 'releases', 'accepted_external_id', 'control_result', 'usage_receipt', 'send_worker') AND NOT attisdropped",
-        )
-        .bind(format!("{}.attempts", store.schema))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::connect", e))?;
-        if !has_attempt_columns {
-            return Err(Error::NotFound);
-        }
-        let has_run_columns: bool = sqlx::query_scalar(
-            "SELECT count(*) = 3 FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname IN ('erasure', 'settlement_retry', 'transcript_purge') AND NOT attisdropped",
-        )
-        .bind(format!("{}.runs", store.schema))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::connect", e))?;
-        if !has_run_columns {
-            return Err(Error::NotFound);
-        }
-        let has_capacity_scopes: bool = sqlx::query_scalar(
-            "SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname IN ('capacity_scopes', 'capacity_deadline') AND NOT attisdropped",
-        )
-        .bind(format!("{}.service_runs", store.schema))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::connect", e))?;
-        if !has_capacity_scopes {
-            return Err(Error::NotFound);
-        }
-        let has_late_result_rejection: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid = to_regclass($1) \
-             AND attname = 'rejected' AND NOT attisdropped)",
-        )
-        .bind(format!("{}.late_results", store.schema))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| storage("PgStore::connect", e))?;
-        if !has_late_result_rejection {
-            return Err(Error::NotFound);
-        }
-        let has_service_wait_guards: bool = sqlx::query_scalar(
-            "SELECT to_regprocedure($1) IS NOT NULL AND EXISTS (
-                SELECT FROM pg_trigger WHERE tgrelid = to_regclass($2)
-                AND tgname = 'clear_terminal_service_wait' AND tgenabled IN ('O','A')
-            )",
-        )
-        .bind(format!(
-            "{}.set_service_capacity_wait(text,text,text,numeric,numeric,jsonb,numeric)",
-            store.schema
-        ))
-        .bind(format!("{}.runs", store.schema))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(connect_error)?;
-        if !has_service_wait_guards {
-            return Err(Error::NotFound);
-        }
+        let saved = row.ok_or(Error::NotFound)?;
         if saved != capacity_value(&store.capacity) {
             return Err(Error::Conflict);
         }
@@ -465,6 +285,30 @@ impl PgStore {
         #[cfg(feature = "test-support")]
         store.track_test_outcomes();
         Ok(store)
+    }
+
+    /// Reject an admission login with privileges that can bypass the Run or
+    /// service journal write boundary. Call this at admission host startup.
+    pub async fn verify_admission_privileges(&self) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN READ ONLY")
+            .await
+            .map_err(connect_error)?;
+        sqlx::query("SET LOCAL search_path = pg_catalog, pg_temp")
+            .execute(&mut *tx)
+            .await
+            .map_err(connect_error)?;
+        let can_bypass: bool = sqlx::query_scalar(include_str!("admission_privileges.sql"))
+            .bind(self.schema.trim_matches('"'))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(connect_error)?;
+        tx.rollback().await.map_err(connect_error)?;
+        if can_bypass {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
     }
 
     /// Inject an actual SQL failure after all staged writes, before COMMIT.

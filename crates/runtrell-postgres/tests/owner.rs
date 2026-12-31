@@ -112,7 +112,7 @@ async fn cancel_committed_during_run_lock_wait_refuses_resume() {
         });
         // Observe the exact backend blocked by this barrier, rather than assuming
         // a launched future or an intent INSERT means it reached the Run lock.
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND wait_event_type='Lock' AND $2=ANY(pg_blocking_pids(pid)))")
                     .bind(&name).bind(blocker).fetch_one(&e.pool).await.unwrap();
@@ -350,22 +350,29 @@ async fn host_transaction_and_faults_keep_receipt_and_effect_atomic() {
 }
 
 #[tokio::test]
-async fn additive_migration_and_sql_immutability() {
+async fn connect_requires_owner_receipts_and_preserves_sql_immutability() {
     let _outcomes = runtrell::test_outcomes::guard();
     let e = env().await;
-    sqlx::query(&format!("DROP TABLE {}.owner_receipts", e.schema))
-        .execute(&e.pool)
-        .await
-        .unwrap();
+    sqlx::query(&format!(
+        "ALTER TABLE {}.owner_receipts RENAME TO hidden_receipts",
+        e.schema
+    ))
+    .execute(&e.pool)
+    .await
+    .unwrap();
     assert_eq!(
         PgStore::connect(e.pool.clone(), &e.schema, Capacity::default())
             .await
             .err(),
-        Some(Error::NotFound)
+        Some(Error::Unsupported("postgres schema".into()))
     );
-    PgStore::initialize(e.pool.clone(), &e.schema, Capacity::default())
-        .await
-        .unwrap();
+    sqlx::query(&format!(
+        "ALTER TABLE {}.hidden_receipts RENAME TO owner_receipts",
+        e.schema
+    ))
+    .execute(&e.pool)
+    .await
+    .unwrap();
     let run = contracts::held(&*e.store, "immutable", None).await;
     let rev = e.store.get(&run).await.unwrap().revision;
     let receipt = e

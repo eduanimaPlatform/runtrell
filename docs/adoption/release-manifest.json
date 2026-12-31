@@ -1,6 +1,9 @@
 {
-  "release": "0.13.0-rc.25",
-  "postgres_schema": 13,
+  "release": "0.13.0-rc.26",
+  "postgres_schema": {
+    "runtime": "crates/runtrell-postgres/src/schema.sql",
+    "service_extension": "crates/runtrell-service/src/schema.sql"
+  },
   "workspace_schema": 4,
   "crates": [
     "runtrell",

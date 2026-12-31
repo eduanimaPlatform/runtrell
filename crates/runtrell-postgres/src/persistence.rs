@@ -30,8 +30,8 @@ pub(crate) enum Mode {
 #[derive(Clone, Copy)]
 pub(crate) enum Scope<'a> {
     Run(&'a RunHandle, Mode),
+    Cancel(&'a RunHandle),
     Start(&'a RunSpec),
-    ServiceStart(&'a RunSpec),
     Child(&'a RunHandle, &'a str, &'a RunSpec),
     Request(&'a RunSpec),
     Account(Option<&'a str>),
@@ -307,23 +307,33 @@ impl PgStore {
         args: &[&str],
         lock: bool,
     ) -> Result<Vec<Value>> {
-        let projection = if table == "attempts" {
-            self.attempt_projection("t")
-        } else {
-            "to_jsonb(t)".to_owned()
+        let projection = match table {
+            "attempts" => self.attempt_projection("t"),
+            // Decode each specification as its own document so the row
+            // wrapper does not consume a level of the JSON depth limit.
+            "runs" => "to_jsonb(t) - ARRAY['spec','request_spec'], t.spec, t.request_spec".into(),
+            _ => "to_jsonb(t)".into(),
         };
         let sql = format!(
             "SELECT {projection} FROM {}.{table} t WHERE {filter}{}",
             self.schema,
             if lock { " FOR UPDATE" } else { "" }
         );
-        let mut q = sqlx::query_scalar::<_, Value>(&sql);
+        let mut q = sqlx::query(&sql);
         for arg in args {
             q = q.bind(*arg);
         }
-        q.fetch_all(conn)
-            .await
-            .map_err(|e| storage("PgStore::rows", e))
+        q.try_map(|row: sqlx::postgres::PgRow| {
+            let mut value: Value = row.try_get(0)?;
+            if table == "runs" {
+                value["spec"] = row.try_get::<Value, _>(1)?;
+                value["request_spec"] = row.try_get::<Value, _>(2)?;
+            }
+            Ok(value)
+        })
+        .fetch_all(conn)
+        .await
+        .map_err(|e| storage("PgStore::rows", e))
     }
     pub(crate) fn attempt_projection(&self, alias: &str) -> String {
         // Shadowed bodies are only needed by SQL when comparing stored values.
@@ -595,11 +605,13 @@ impl PgStore {
                 },
                 Some(format!("{}:{}:{}", key(h), request.key, request.attempt)),
             ),
+            Scope::Cancel(h) => (Scope::Run(h, Mode::Tree), Selection::All, None),
             Scope::Logical(h, k) => (Scope::Run(h, Mode::Ops), Selection::Logical(k), None),
             scope => (scope, Selection::All, None),
         };
         match scope {
-            Scope::Attempt(..)
+            Scope::Cancel(..)
+            | Scope::Attempt(..)
             | Scope::Send(..)
             | Scope::Settle(..)
             | Scope::Begin(..)
@@ -637,12 +649,6 @@ impl PgStore {
                     let r = load_run(&mut s, v)?;
                     s.runs.insert(key(&r.handle), r);
                 }
-            }
-            Scope::ServiceStart(spec) => {
-                self.session(conn, &mut s, &spec.tenant, spec.session.as_deref(), write)
-                    .await?;
-                self.accounts(conn, &mut s, &[&spec.account], &[], false)
-                    .await?;
             }
             Scope::Start(spec) => {
                 // Only duplicate reception of the same identity contends on this lock.
@@ -1089,10 +1095,8 @@ impl PgStore {
     ) -> Result<()> {
         for (key, run) in &mut state.runs {
             if !run.unsuccessful_purge_candidate()
-                || before
-                    .runs
-                    .get(key)
-                    .is_some_and(|old| matches!(old.state, RunState::Terminal(_)))
+                || run.transcript_purged()
+                || before.runs.get(key) == Some(run)
                 || self.phase_children_pending(conn, &run.handle).await?
                 || self.has_unreclaimed_executions(conn, &run.handle).await?
             {
@@ -1172,7 +1176,18 @@ impl PgStore {
                     )
                     .await?;
                 } else {
-                    self.put(conn, "runs", COLUMNS, "tenant,id", new).await?;
+                    let columns = format!("{COLUMNS},request_fingerprint");
+                    let mut new = new;
+                    new["request_fingerprint"] = json!(digest(&new["request_spec"]));
+                    sqlx::query(&format!(
+                        "INSERT INTO {schema}.runs ({columns})
+                         SELECT {columns} FROM jsonb_populate_record(NULL::{schema}.runs,$1)",
+                        schema = self.schema
+                    ))
+                    .bind(new)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| storage("PgStore::insert_run", e))?;
                 }
                 if r.transcript_purged()
                     && !before.runs.get(k).is_some_and(RunRecord::transcript_purged)

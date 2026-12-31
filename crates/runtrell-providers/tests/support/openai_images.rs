@@ -20,6 +20,7 @@ async fn pending_credential_refresh_is_dropped_at_the_send_deadline() {
     )
     .await;
     let dropped = Arc::new(AtomicBool::new(false));
+    let refresh_started = Arc::new(tokio::sync::Notify::new());
     tool.provider = Images::connect(
         "openai/gpt-image-2.6-sunburst",
         models::OperationKind::RasterGenerate,
@@ -29,17 +30,20 @@ async fn pending_credential_refresh_is_dropped_at_the_send_deadline() {
             session: None,
             credentials: Arc::new({
                 let dropped = dropped.clone();
+                let refresh_started = refresh_started.clone();
                 move |_| {
                     let dropped = dropped.clone();
+                    let refresh_started = refresh_started.clone();
                     Box::pin(async move {
                         let _guard = RefreshGuard(dropped);
+                        refresh_started.notify_one();
                         std::future::pending().await
                     })
                 }
             }),
             attachment_resolver: None,
             retry_policy: RetryPolicy::default(),
-            timeout_ms: 10_000,
+            timeout_ms: 90_000,
             context_cap: None,
             input_token_cap: None,
             max_output_tokens: None,
@@ -77,8 +81,8 @@ async fn pending_credential_refresh_is_dropped_at_the_send_deadline() {
     request.account_binding = descriptor.account;
     request.pricing = tool.pricing_snapshot().map(Box::new);
     request.scope = Some(runtrell::file_tools::catalog_digest(&tool.descriptor()));
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
+    let dispatch = tokio::time::timeout(
+        Duration::from_secs(60),
         runtime.dispatch(
             &ctx.claim,
             request,
@@ -90,15 +94,25 @@ async fn pending_credential_refresh_is_dropped_at_the_send_deadline() {
                     .as_millis() as u64;
                 // Give the adapter a shorter deadline than its own configured timeout,
                 // without an outer dispatch deadline that could mask an unbounded refresh.
-                context.deadline = Some(now + 250);
+                context.deadline = Some(now + 30_000);
                 tool.invoke(&context, input).await
             },
             |_| async { panic!("an unsent request requires no lookup") },
         ),
-    )
-    .await
-    .expect("credential refresh exceeded the send deadline")
-    .unwrap();
+    );
+    tokio::pin!(dispatch);
+    tokio::select! {
+        result = &mut dispatch => panic!("dispatch finished before refreshing credentials: {result:?}"),
+        _ = refresh_started.notified() => {}
+    }
+    // Explicit advancement is required while the runtime's synthetic lease clock is polling.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(35)).await;
+    tokio::time::resume();
+    let result = dispatch
+        .await
+        .expect("credential refresh exceeded the send deadline")
+        .unwrap();
 
     assert!(
         dropped.load(Ordering::SeqCst),
@@ -686,29 +700,56 @@ async fn openai_image_timeout_after_request_body_remains_unknown() {
     let _outcomes = runtrell::test_outcomes::guard();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/test", listener.local_addr().unwrap());
+    let (received, body) = tokio::sync::oneshot::channel();
     let http = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut bytes = vec![];
-        stream.read_to_end(&mut bytes).await.unwrap();
-        String::from_utf8(bytes).unwrap()
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut content_length = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = Some(value.trim().parse().unwrap());
+            }
+        }
+        let mut bytes = vec![0; content_length.expect("fixture request has a body")];
+        stream.read_exact(&mut bytes).await.unwrap();
+        received.send(bytes).unwrap();
+        std::future::pending::<()>().await;
     });
     let mut cfg = image_config(url);
-    cfg.capabilities.limits.timeout = 250;
+    cfg.capabilities.limits.timeout = 60_000;
     let (tool, ctx) = fixture(cfg, ImageAction::Generate).await;
-    let result = tool.invoke(&ctx, json!({"prompt":"draw"})).await.unwrap();
+    let invoke = tokio::time::timeout(
+        Duration::from_secs(90),
+        tool.invoke(&ctx, json!({"prompt":"draw"})),
+    );
+    tokio::pin!(invoke);
+    let body = tokio::select! {
+        result = &mut invoke => panic!("image invocation ended before the full request: {result:?}"),
+        body = body => body.unwrap(),
+    };
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["prompt"], "draw");
+    // Hold the connection open and expire the provider request only after the body arrived.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(65)).await;
+    tokio::time::resume();
+    let result = invoke.await.expect("image invocation must time out").unwrap();
     let ExternalResult::Ambiguous(_) = &result else {
         panic!("expected an ambiguous outcome");
     };
     let diagnostic = result.provider_diagnostic().unwrap();
     assert_eq!(diagnostic.phase, ProviderFailurePhase::Send);
     assert_eq!(diagnostic.send_certainty, ProviderSendCertainty::Unknown);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(2), http)
-            .await
-            .unwrap()
-            .unwrap()
-            .contains("\"prompt\":\"draw\"")
-    );
+    http.abort();
+    assert!(http.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
@@ -748,9 +789,7 @@ async fn openai_image_diagnostics_omit_echoed_credentials_and_unsafe_ids() {
 #[tokio::test]
 async fn openai_unreachable_image_endpoint_is_a_known_no_send_failure() {
     let _outcomes = runtrell::test_outcomes::guard();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/test", listener.local_addr().unwrap());
-    drop(listener);
+    let (url, _socket) = refused_fixture();
     let (tool, ctx) = fixture(image_config(url), ImageAction::Generate).await;
     let result = tool.invoke(&ctx, json!({"prompt":"draw"})).await.unwrap();
     assert!(

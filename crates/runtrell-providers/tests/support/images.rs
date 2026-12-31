@@ -826,7 +826,7 @@ async fn pg_runtime_http_generation_reinput_edit_and_saved_reply_loss() {
     std::fs::create_dir_all(&root).unwrap();
     let root = root.canonicalize().unwrap();
     let data = DataStore::local(&root, StoragePolicy::default()).unwrap();
-    let (endpoint, http) = server_at_least(200, "", image_response(), 2).await;
+    let (endpoint, http) = server(200, "", image_response()).await;
     let mut cfg = image_config(endpoint);
     cfg.run = handle.clone();
     let clock = TestClock::default();

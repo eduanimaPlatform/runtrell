@@ -758,7 +758,6 @@ pub enum DocumentSourceKind {
     /// A file URL/URI.
     Url(String),
     /// A base-64 encoded string.
-    #[serde(alias = "string")]
     Base64(String),
     /// A provider-side uploaded file identifier.
     FileId(String),
@@ -827,7 +826,6 @@ pub struct Video {
 #[serde(tag = "type", content = "value", rename_all = "camelCase")]
 pub enum DocumentData {
     /// The document's own UTF-8 text; every wire sends it as text.
-    #[serde(alias = "string")]
     Text(String),
     /// Where the document's bytes are.
     #[serde(untagged)]

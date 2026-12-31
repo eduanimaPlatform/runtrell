@@ -435,7 +435,7 @@ impl PgStore {
         reason: &str,
         claim: Option<(&Claim, u64)>,
     ) -> Result<()> {
-        self.tx(Scope::Run(h, Mode::Tree), |s| {
+        self.tx(Scope::Cancel(h), |s| {
             if let Some((claim, now)) = claim {
                 fence(s, claim, now, false)?;
             }
@@ -1827,24 +1827,6 @@ impl PgStore {
         self.tx_in(tx, Scope::Start(&spec.clone()), |s| start(s, spec, false))
             .await
     }
-    pub(crate) async fn start_service_root_in(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        spec: RunSpec,
-    ) -> Result<RunHandle> {
-        if spec.parent.is_some() {
-            return Err(Error::Invalid(
-                "service admission requires a root run".into(),
-            ));
-        }
-        self.tx_in(tx, Scope::ServiceStart(&spec.clone()), |state| {
-            let handle = start(state, spec, false)?;
-            state.service_roots.insert(key(&handle));
-            Ok(handle)
-        })
-        .await
-    }
-
     /// Stages atomic child admission in the host transaction. Commit belongs to the host.
     pub async fn admit_child_in(
         &self,
