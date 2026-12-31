@@ -2382,3 +2382,311 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn cancel_settled_run_allows_erasure_after_restart() {
+    cancel_without_work_allows_erasure("cancel_settled", false).await;
+}
+
+#[tokio::test]
+async fn cancel_after_prior_phase_purge_allows_erasure_after_restart() {
+    cancel_without_work_allows_erasure("cancel_after_phase", true).await;
+}
+
+async fn cancel_without_work_allows_erasure(schema: &str, phased: bool) {
+    use runtrell::data::{Access, DataStore, Namespace, StoragePolicy, WorkspaceStore};
+
+    let outcomes = runtrell::test_outcomes::guard();
+    let pool = runtrell_postgres::pool_options()
+        .connect(&std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("isolated test database"))
+        .await
+        .unwrap();
+    let capacity = Capacity {
+        service_principal_queue: 1,
+        ..Capacity::default()
+    };
+    Store::initialize(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let worker_pool = runtrell_postgres::pool_options()
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let worker = PgStore::connect(worker_pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let account = worker
+        .create_account("tenant", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let admission = create_admission_fixture(&pool, schema, capacity.clone()).await;
+    let login = admission_pool(&pool, &format!("{schema}_login")).await;
+    let eraser_role = format!("{schema}_eraser");
+    sqlx::query(&format!("CREATE ROLE {eraser_role} LOGIN"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    grant_payload_cleanup(&pool, schema, &eraser_role).await;
+    let eraser_login = admission_pool(&pool, &eraser_role).await;
+
+    let mut spec = RunSpec::new("tenant", "business-key", account, "first phase body");
+    spec.principal = "principal".into();
+    spec.transcript = runtrell::TranscriptPolicy::PurgeOnFailure;
+    if phased {
+        spec.phases = ["capture", "review"]
+            .into_iter()
+            .map(|id| runtrell::PhaseConfig {
+                id: id.into(),
+                tools: ["tool".into()].into(),
+                completion: runtrell::CompletionPolicy::default(),
+            })
+            .collect();
+    }
+    let mut requested = serde_json::json!(spec);
+    if !phased {
+        let fields = requested.as_object_mut().unwrap();
+        fields.remove("session");
+        fields.remove("parent");
+    }
+    let phase = spec.initialize_phases().unwrap();
+    let effective = if phased {
+        serde_json::json!(spec)
+    } else {
+        requested.clone()
+    };
+    let fingerprint = runtrell::digest(&requested);
+    let admit_sql = format!(
+        "SELECT {schema}.admit_run($1,$2,$3,$4,'source',$5,'fixture-digest','input-revision',0)"
+    );
+    let admit = |key: &'static str| {
+        sqlx::query_scalar::<_, String>(&admit_sql)
+            .bind(requested.clone())
+            .bind(effective.clone())
+            .bind(&fingerprint)
+            .bind(phase.as_ref().map(|_| fingerprint.as_str()))
+            .bind(key)
+    };
+    let run = RunHandle {
+        tenant: spec.tenant.clone(),
+        id: admit("first").fetch_one(&login).await.unwrap(),
+    };
+    let claim = worker.claim(&run, "worker", 1, 10).await.unwrap();
+    let op = worker
+        .begin(
+            &claim,
+            runtrell::DispatchRequest::new(
+                "tool",
+                runtrell::OperationKind::Tool,
+                "tool",
+                serde_json::json!("tool input"),
+                Amount::default(),
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+    worker.mark_sent(&claim, &op.id, 2).await.unwrap();
+    worker
+        .record(
+            &claim,
+            &op.id,
+            runtrell::ExternalResult::Applied {
+                output: serde_json::json!("tool output"),
+                external_id: None,
+                usage: runtrell::Usage::measured(0, 0, 0),
+                physical_evidence: None,
+            },
+            3,
+        )
+        .await
+        .unwrap();
+    let operations = worker.list_operations(&run).await.unwrap();
+    assert_eq!(operations.len(), 1);
+    assert!(operations[0].settled);
+    if phased {
+        let revision = worker.get(&run).await.unwrap().revision;
+        let completion = completion(&spec);
+        worker
+            .seal_phase(&claim, revision, completion.output, completion.receipt, 4)
+            .await
+            .unwrap();
+        let next = worker.claim(&run, "worker", 5, 10).await.unwrap();
+        let revision = worker.get(&run).await.unwrap().revision;
+        let opened = worker
+            .open_phase(
+                &next,
+                revision,
+                runtrell::PhaseInput {
+                    input: "next phase body".into(),
+                    ..Default::default()
+                },
+                6,
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened.phase.unwrap().seals[0].purged_at, Some(6));
+    }
+    let full = admit("next").fetch_one(&login).await.unwrap_err();
+    assert_eq!(
+        full.as_database_error().unwrap().code().as_deref(),
+        Some("RT001")
+    );
+
+    let data = DataStore::memory(StoragePolicy::default());
+    let access = Access::owner(Namespace {
+        owner: run.clone(),
+        agent: "fixture".into(),
+    });
+    data.write(&access, "body.txt", None, b"run body")
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "SELECT {schema}.cancel_run('tenant',$1,'principal','source')"
+    ))
+    .bind(&run.id)
+    .execute(&login)
+    .await
+    .unwrap();
+
+    drop(admission);
+    drop(worker);
+    worker_pool.close().await;
+    let restarted_pool = runtrell_postgres::pool_options()
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let worker = PgStore::connect(restarted_pool, schema, capacity.clone())
+        .await
+        .unwrap();
+    let eraser = PgStore::connect(eraser_login.clone(), schema, capacity)
+        .await
+        .unwrap();
+    let canceled = worker.get(&run).await.unwrap();
+    assert_eq!(
+        canceled.state,
+        runtrell::RunState::Terminal(runtrell::Terminal::Cancelled("client_canceled".into()))
+    );
+    assert_eq!(canceled.cleanup, runtrell::Progress::NotRequired);
+    sqlx::query(&format!(
+        "SELECT {schema}.request_service_erasure('tenant',$1,'principal','source')"
+    ))
+    .bind(&run.id)
+    .execute(&login)
+    .await
+    .unwrap();
+    worker.stage_erasure(&run, 20).await.unwrap();
+    eraser.erase_staged_payloads(&run, &data).await.unwrap();
+    assert_eq!(
+        worker.erasure_status(&run).await.unwrap(),
+        Some(runtrell_postgres::RunErasureState::Done)
+    );
+    let scrubbed: bool = sqlx::query_scalar(&format!(
+        "SELECT spec->>'input' = '' AND request_spec->>'input' = '' AND phase IS NULL
+         FROM {schema}.runs WHERE (tenant,id)=($1,$2)"
+    ))
+    .bind(&run.tenant)
+    .bind(&run.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(scrubbed);
+    assert_eq!(
+        data.snapshot(&access).await.unwrap_err(),
+        runtrell::Error::Closed
+    );
+    assert_ne!(admit("next").fetch_one(&login).await.unwrap(), run.id);
+
+    drop(outcomes);
+    login.close().await;
+    eraser_login.close().await;
+    sqlx::raw_sql(&format!(
+        "DROP SCHEMA {schema} CASCADE; DROP ROLE {eraser_role}"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    drop_admission_fixture(&pool, schema).await;
+}
+
+#[tokio::test]
+async fn admission_validates_dispatch_numbers() {
+    use serde_json::{Value, json};
+
+    let pool = runtrell_postgres::pool_options()
+        .connect(&std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("isolated test database"))
+        .await
+        .unwrap();
+    let schema = "admission_numbers";
+    let capacity = Capacity::default();
+    Store::initialize(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let worker = PgStore::connect(pool.clone(), schema, capacity.clone())
+        .await
+        .unwrap();
+    let account = worker
+        .create_account("tenant", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let admission = create_admission_fixture(&pool, schema, capacity).await;
+    let login = admission_pool(&pool, "admission_numbers_login").await;
+    let valid = json!(RunSpec::new("tenant", "business-key", account, "input"));
+    let admit = |spec: Value, key: String| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT admission_numbers.admit_run($1,$1,'fingerprint',NULL,'source',$2,'digest','input-revision',0)",
+        )
+        .bind(spec)
+        .bind(key)
+    };
+
+    for (index, (path, value)) in [
+        ("/scheduling/priority", json!(i64::from(i32::MAX) + 1)),
+        ("/scheduling/priority", json!(i64::from(i32::MIN) - 1)),
+        ("/scheduling/priority", json!("0")),
+        ("/scheduling/priority", json!(0.5)),
+        ("/scheduling/priority", Value::Null),
+        ("/scheduling/weight", json!(u32::from(u16::MAX) + 1)),
+        ("/scheduling/weight", json!("2")),
+        ("/scheduling/weight", json!(0)),
+        ("/scheduling/weight", json!(1.5)),
+        ("/deadline", json!("NaN")),
+        ("/deadline", json!(-1)),
+        ("/deadline", json!(1.5)),
+        ("/deadline", json!(u64::MAX as f64)),
+        ("/context_revision", json!("0")),
+        ("/budget", json!({"Wait":{"until":"1"}})),
+        (
+            "/budget",
+            json!({"Shrink":{"min_output_budget_tokens":1.5}}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut spec = valid.clone();
+        *spec.pointer_mut(path).unwrap() = value.clone();
+        let error = admit(spec, format!("invalid-{index}"))
+            .fetch_one(&login)
+            .await
+            .expect_err(path);
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("22023"),
+            "{path} = {value}"
+        );
+    }
+    for (key, priority, weight, deadline) in [
+        ("lower", i32::MIN, 1, None),
+        ("upper", i32::MAX, u16::MAX, Some(u64::MAX)),
+    ] {
+        let mut spec = valid.clone();
+        spec["scheduling"] = json!({"priority": priority, "weight": weight});
+        spec["deadline"] = json!(deadline);
+        admit(spec, key.into()).fetch_one(&login).await.unwrap();
+    }
+    assert!(worker.claim_next("worker", 1, 10).await.unwrap().is_some());
+
+    drop(admission);
+    login.close().await;
+    drop_admission_fixture(&pool, schema).await;
+}

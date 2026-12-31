@@ -224,11 +224,7 @@ BEGIN
         progress := CASE WHEN work_pending THEN '"Pending"'::jsonb ELSE '"NotRequired"'::jsonb END;
         UPDATE {{schema}}.runs SET
             state = '{"Terminal":{"Cancelled":"client_canceled"}}', cancel = 'client_canceled',
-            stop = progress, cleanup = CASE
-                WHEN NOT purge_now AND current_run.transcript_purge IS NULL
-                    AND current_run.spec->>'transcript' IN ('purge_on_failure', 'purge_on_terminal')
-                    AND current_run.phase->'seals'->-1->'purged_at' IS DISTINCT FROM 'null'::jsonb
-                    THEN '"Pending"'::jsonb ELSE progress END,
+            stop = progress, cleanup = progress,
             revision = revision + 1,
             spec = CASE WHEN purge_now THEN {{schema}}.clear_run_spec_transcript(spec) ELSE spec END,
             request_spec = CASE WHEN purge_now THEN {{schema}}.clear_run_spec_transcript(request_spec) ELSE request_spec END,

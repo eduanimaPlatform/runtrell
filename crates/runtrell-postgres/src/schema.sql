@@ -338,11 +338,28 @@ BEGIN
     IF NULLIF(target_tenant, '') IS NULL OR target_principal IS NULL
        OR NULLIF(requested->>'request_key', '') IS NULL OR NULLIF(source, '') IS NULL
        OR requested->>'parent' IS NOT NULL
-       OR (requested - 'completion') IS DISTINCT FROM (effective - 'completion')
-       OR NOT COALESCE((requested->'scheduling'->>'weight')::numeric > 0, false)
-       OR (requested->'budget'->'Wait'->>'until')::numeric = 0
-       OR (requested->'budget'->'Shrink'->>'min_output_budget_tokens')::numeric = 0 THEN
+       OR (requested - 'completion') IS DISTINCT FROM (effective - 'completion') THEN
         RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'invalid service Run';
+    END IF;
+    -- Validate JSON integers before storing values read by dispatch and the runtime.
+    IF EXISTS (
+        SELECT FROM (VALUES
+            (requested #> '{scheduling,priority}', -2147483648::numeric, 2147483647::numeric, true),
+            (requested #> '{scheduling,weight}', 1, 65535, true),
+            (NULLIF(requested->'deadline', 'null'), 0, 18446744073709551615, false),
+            (requested->'context_revision', 0, 18446744073709551615, true),
+            (requested #> '{budget,Wait,until}', 1, 18446744073709551615, requested->'budget' ? 'Wait'),
+            (requested #> '{budget,Shrink,min_output_budget_tokens}', 1, 18446744073709551615,
+             requested->'budget' ? 'Shrink')
+        ) AS bounds(value, minimum, maximum, required)
+        WHERE CASE
+            WHEN value IS NULL THEN required
+            WHEN jsonb_typeof(value) = 'number' AND value::text ~ '^-?[0-9]+$'
+                THEN value::numeric NOT BETWEEN minimum AND maximum
+            ELSE true
+        END
+    ) THEN
+        RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'invalid service Run numeric field';
     END IF;
     PERFORM FROM {{schema}}.budget_accounts WHERE id = requested->>'account' AND tenant = target_tenant;
     IF NOT FOUND THEN
@@ -520,8 +537,8 @@ BEGIN
         AND scrubbed_spec->>'input' = ''
         AND (scrubbed_spec->>'tenant', scrubbed_spec->>'principal', scrubbed_spec->>'request_key',
              scrubbed_spec->>'account') = (r.spec->>'tenant', r.principal, r.request_key, r.account)
-        AND scrubbed_spec->'parent' IS NOT DISTINCT FROM r.spec->'parent'
-        AND scrubbed_spec->'session' IS NOT DISTINCT FROM r.spec->'session'
+        AND NULLIF(scrubbed_spec->'parent', 'null') IS NOT DISTINCT FROM NULLIF(r.spec->'parent', 'null')
+        AND NULLIF(scrubbed_spec->'session', 'null') IS NOT DISTINCT FROM NULLIF(r.spec->'session', 'null')
         AND EXISTS (SELECT FROM {{schema}}.run_erasure_requests e WHERE e.targets @> jsonb_build_array(r.handle));
     IF NOT FOUND THEN
         RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'invalid Run erasure stage';
