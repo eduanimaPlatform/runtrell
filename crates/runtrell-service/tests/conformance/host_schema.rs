@@ -235,3 +235,50 @@ CREATE RULE host_log_cancel AS ON INSERT TO {{schema}}.host_log
     )
     .await;
 }
+
+#[tokio::test]
+async fn refused_check_leaves_no_open_transaction() {
+    let observer = pool().await;
+    let schema = "host_refused_check";
+    Store::initialize_with_schema(observer.clone(), schema, Capacity::default(), HOST)
+        .await
+        .unwrap();
+
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").unwrap();
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let refused_pool = runtrell_postgres::pool_options()
+        .connect_with(options.application_name(schema))
+        .await
+        .unwrap();
+    assert!(
+        Store::verify_schema(refused_pool.clone(), schema, "")
+            .await
+            .is_err()
+    );
+    assert!(
+        Store::connect_with_schema(refused_pool.clone(), schema, Capacity::default(), "")
+            .await
+            .is_err()
+    );
+    // Observe from another runtime while this one is blocked, so nothing can
+    // finish the refused transactions after the calls have returned.
+    let open = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE application_name = $1 AND state <> 'idle'",
+                )
+                .bind(schema)
+                .fetch_one(&pool().await)
+                .await
+                .unwrap()
+            })
+    })
+    .join()
+    .unwrap();
+    assert_eq!(open, 0);
+}

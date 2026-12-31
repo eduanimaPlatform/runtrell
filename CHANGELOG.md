@@ -17,6 +17,8 @@
 - Add `Store::connect_trusted_with_schema` for a host whose admission process is
   itself trusted to write runtime state. It checks the definition and capacity
   without checking the privileges of the login.
+- A refused definition or privilege check ends its read-only transaction before
+  it returns, so no lock on the schema outlives the refusal.
 - Schemas installed by earlier releases are not accepted. Install into an empty
   schema.
 
