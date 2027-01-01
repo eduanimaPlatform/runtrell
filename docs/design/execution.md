@@ -169,7 +169,7 @@ Inventory distinguishes partial acquisition intents, including cases where no re
 
 ### macOS descendant execution
 
-Seatbelt denies fork. macOS ProcessBackend rejects `ExecutionRequest.requires_descendants=true` with Unsupported before acquiring resources. `real_isolation_loop_output_fork_env_and_workspace_boundaries` verifies rejection and lack of acquisition. Its Linux fork branch verifies a numeric PID in `child.pid` and confirms descendant stop. Seatbelt also denies undeclared fork attempts. Declaring descendants does not relax isolation.
+Seatbelt denies fork. macOS ProcessBackend rejects `ExecutionRequest.requires_descendants=true` with Unsupported before acquiring resources. `real_isolation_loop_output_fork_env_and_workspace_boundaries` verifies rejection and lack of acquisition. Its Linux fork branch confirms that a descendant acquires an exclusive workspace file lock and that the deadline releases it. Seatbelt also denies undeclared fork attempts. Declaring descendants does not relax isolation.
 
 ## rt-5: Agent-facing ExecutionTool
 

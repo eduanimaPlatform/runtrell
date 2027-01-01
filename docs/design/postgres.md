@@ -44,7 +44,9 @@ Apply byte accounting to body growth. Permit reductions and deletion as well
 as queue cleanup, ownership changes, and control metadata even when the limit
 is full. In particular, `runs.transcript_purge`, `attempts.control_result` and
 `attempts.usage_receipt` carry purge and accounting metadata. Keep charging
-retained bodies until they are removed. A rejected admission has no Run to end.
+retained bodies until they are removed. Erasure can replace a control result
+and its superseded body with a single redacted accounting result. Allow that
+rewrite at capacity. A rejected admission has no Run to end.
 
 Provision an empty schema to install the storage control columns and
 the late-result rejection status. `PgStore::connect` checks the required
@@ -336,10 +338,12 @@ Hosts with SQL payloads can enforce their deletion as part of the marker update.
 The payload executor reports deletion from any external store. Retry an incomplete request with the same root. The erasure marker
 becomes `pending` when SQL scrubbing is staged and `done` after payload deletion.
 
-If a saved specification is unreadable, dispatch logs the Run ID. It can release
-the queue and Run permits after locking the row and confirming there are no
-operations, executions, children, or other permits. Runs with possible work
-retain their reservations and cleanup state.
+If a saved specification is unreadable, dispatch logs the Run ID. It can close
+the Run and release the queue and Run permits after locking the row and
+confirming that delivery, stop, cleanup and settlement are resolved, any
+attempts are settled without outstanding evidence, and any executions are
+reclaimed. A child Run or a permit other than the Run's lifetime permit blocks
+closure. Closure preserves saved results and accounting records.
 
 Workers are trusted to write execution and accounting state within the schema.
 Worker IDs and generations distinguish concurrent claims. Use separate schemas

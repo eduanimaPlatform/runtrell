@@ -1858,16 +1858,11 @@ struct CapacityWorkerFixture {
     handler: Arc<DriverHandler>,
     clock: TestClock,
     observed: mpsc::UnboundedReceiver<RunHandle>,
-    stop: watch::Sender<bool>,
-    worker: tokio::task::JoinHandle<Result<()>>,
+    capacity: Capacity,
     runs: Vec<RunHandle>,
 }
 
-async fn capacity_worker_fixture(
-    count: usize,
-    quota: usize,
-    poll: Duration,
-) -> CapacityWorkerFixture {
+async fn capacity_worker_fixture(count: usize, quota: usize) -> CapacityWorkerFixture {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
     let pool = runtrell_postgres::pool_options()
         .max_connections(12)
@@ -1886,17 +1881,6 @@ async fn capacity_worker_fixture(
     let store = PgStore::initialize(pool.clone(), &schema, capacity.clone())
         .await
         .unwrap();
-    let control = PgStore::connect(
-        runtrell_postgres::pool_options()
-            .max_connections(2)
-            .connect(&url)
-            .await
-            .unwrap(),
-        &schema,
-        capacity,
-    )
-    .await
-    .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let mut runs = Vec::new();
     for n in 0..count {
@@ -1955,17 +1939,35 @@ async fn capacity_worker_fixture(
         },
         Default::default(),
     ));
-    let (stop, shutdown) = watch::channel(false);
-    let worker = {
-        let handler = handler.clone();
-        let clock = clock.clone();
-        tokio::spawn(async move {
+    CapacityWorkerFixture {
+        store,
+        pool,
+        schema,
+        handler,
+        clock,
+        observed,
+        capacity,
+        runs,
+    }
+}
+
+impl CapacityWorkerFixture {
+    fn start_worker(
+        &self,
+        control: PgStore,
+        poll: Duration,
+    ) -> (watch::Sender<bool>, tokio::task::JoinHandle<Result<()>>) {
+        let (stop, shutdown) = watch::channel(false);
+        let handler = self.handler.clone();
+        let clock = self.clock.clone();
+        let count = self.runs.len();
+        let task = tokio::spawn(async move {
             run_worker(
                 control,
                 "capacity-worker",
                 WorkerLimits {
                     runs: NonZeroUsize::new(count).unwrap(),
-                    memory_stages: NonZeroUsize::new(1).unwrap(),
+                    memory_stages: NonZeroUsize::MIN,
                     memory_budget_bytes: NonZeroUsize::MIN,
                     poll,
                     lease_ms: 60_000,
@@ -1977,18 +1979,8 @@ async fn capacity_worker_fixture(
                 shutdown,
             )
             .await
-        })
-    };
-    CapacityWorkerFixture {
-        store,
-        pool,
-        schema,
-        handler,
-        clock,
-        observed,
-        stop,
-        worker,
-        runs,
+        });
+        (stop, task)
     }
 }
 
@@ -2003,21 +1995,71 @@ async fn periodic_rescan_recovers_a_missing_capacity_notification() {
 }
 
 async fn verify_capacity_wake(notify: bool) {
-    let poll = if notify {
-        Duration::from_secs(30)
-    } else {
-        Duration::from_millis(100)
-    };
-    let mut fixture = capacity_worker_fixture(1, 1, poll).await;
+    const WATCHDOG: Duration = Duration::from_secs(5);
+    const POLL: Duration = Duration::from_secs(10);
+    let mut fixture = capacity_worker_fixture(1, 1).await;
     let run = &fixture.runs[0];
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while fixture.store.service_metrics(1).await.unwrap().delayed != 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    let claim = fixture
+        .store
+        .claim_next("park", 1, 60_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&claim.run, run);
+    let (_stop, shutdown) = watch::channel(false);
+    let yielded = fixture
+        .handler
+        .advance(
+            claim.clone(),
+            WorkerResources::new(NonZeroUsize::MIN, NonZeroUsize::MIN).unwrap(),
+            shutdown,
+        )
+        .await
+        .unwrap();
+    fixture
+        .store
+        .handoff(&claim, &yielded.reason, yielded.ready_at, 1)
+        .await
+        .unwrap();
+    assert_eq!(fixture.store.service_metrics(1).await.unwrap().delayed, 1);
+
+    // Only the worker uses this control pool after setup. While the Run is
+    // parked, each completed scan returns its sole connection here. LISTEN
+    // has its own connection and requests one extra scan on subscription.
+    let (scanned, mut scans) = mpsc::unbounded_channel();
+    let control_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_release(move |_, _| {
+            let _ = scanned.send(());
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with((*fixture.pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let control = PgStore::connect(
+        control_pool.clone(),
+        &fixture.schema,
+        fixture.capacity.clone(),
+    )
+    .await
+    .unwrap();
+    // Clear releases from connection setup and schema verification.
+    let connection = control_pool.acquire().await.unwrap();
+    while scans.try_recv().is_ok() {}
+    drop(connection);
+    tokio::time::timeout(WATCHDOG, scans.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let started = tokio::time::Instant::now();
+    let (stop, worker) = fixture.start_worker(control, POLL);
+    tokio::time::timeout_at(started + WATCHDOG, async {
+        scans.recv().await.unwrap();
+        scans.recv().await.unwrap();
     })
     .await
-    .expect("the driver must reach its capacity handoff");
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    .expect("initial and post-LISTEN scans must finish before the first periodic rescan");
     assert_eq!(
         fixture.handler.1.load(std::sync::atomic::Ordering::Relaxed),
         1
@@ -2043,7 +2085,12 @@ async fn verify_capacity_wake(notify: bool) {
         .unwrap();
         tx.commit().await.unwrap();
     }
-    let ready = tokio::time::timeout(Duration::from_secs(3), fixture.observed.recv())
+    let deadline = if notify {
+        started + POLL
+    } else {
+        tokio::time::Instant::now() + POLL + WATCHDOG
+    };
+    let ready = tokio::time::timeout_at(deadline, fixture.observed.recv())
         .await
         .expect("capacity release must wake the worker by notification or rescan");
     assert_eq!(ready.as_ref(), Some(run));
@@ -2056,8 +2103,8 @@ async fn verify_capacity_wake(notify: bool) {
     })
     .await
     .unwrap();
-    fixture.stop.send(true).unwrap();
-    fixture.worker.await.unwrap().unwrap();
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2065,7 +2112,19 @@ async fn verify_capacity_wake(notify: bool) {
 async fn slow_model_load_does_not_repeatedly_restore_capacity_waiters() {
     const RUNS: usize = 64;
     const QUOTA: usize = 4;
-    let mut fixture = capacity_worker_fixture(RUNS, QUOTA, Duration::from_millis(25)).await;
+    let mut fixture = capacity_worker_fixture(RUNS, QUOTA).await;
+    let control = PgStore::connect(
+        runtrell_postgres::pool_options()
+            .max_connections(2)
+            .connect_with((*fixture.pool.connect_options()).clone())
+            .await
+            .unwrap(),
+        &fixture.schema,
+        fixture.capacity.clone(),
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = fixture.start_worker(control, Duration::from_millis(25));
     let start = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(30), async {
         for tick in 2.. {
@@ -2091,8 +2150,8 @@ async fn slow_model_load_does_not_repeatedly_restore_capacity_waiters() {
     })
     .await
     .unwrap();
-    fixture.stop.send(true).unwrap();
-    fixture.worker.await.unwrap().unwrap();
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
     let drives = fixture.handler.1.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!(
         "worker load: {RUNS} completions, {drives} drives, {} re-drives, {:.2?} elapsed",

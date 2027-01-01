@@ -924,6 +924,9 @@ pub trait Finalizer: Send + Sync {
     /// and return the authorized projection for the next conversation.
     /// Called after sealing. Retry by Run and phase identity until all backends
     /// acknowledge deletion. The operation must be idempotent.
+    /// A cancelled Run also calls this to finish the erasure; its returned
+    /// projection is ignored. While it reports `Error::Pending`, a service
+    /// handler must yield with a later `ready_at`.
     fn prepare_next_phase(&self, _run: &RunRecord, _seal: &PhaseSeal) -> Result<PhaseInput> {
         Err(Error::Unsupported("phase payload handoff".into()))
     }

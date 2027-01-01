@@ -59,7 +59,8 @@ async fn storage_canary_constraint_failure_logs_safe_fields() {
     let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
         .await
         .unwrap();
-    let canary = "secret-canary-unique-46d8c3";
+    let token = format!("database-canary-{}", uuid::Uuid::new_v4());
+    let canary = token.as_str();
     let account = store
         .create_account("t", runtrell::Amount::new(100, 100), None)
         .await
@@ -156,26 +157,23 @@ async fn storage_canary_constraint_failure_logs_safe_fields() {
         .await;
     assert_eq!(result, Err(Error::Storage));
     let output = log.text();
-    assert!(output.contains("operation=\"canary.unique\""), "{output}");
-    assert!(output.contains("operation=\"canary.type\""), "{output}");
-    assert!(output.contains("operation=\"canary.check\""), "{output}");
-    assert!(output.contains("operation=\"PgStore::put\""), "{output}");
-    assert!(output.contains("operation=\"PgStore::tx_in\""), "{output}");
-    assert!(output.contains("sqlstate=\"23505\""), "{output}");
-    assert!(output.contains("sqlstate=\"23514\""), "{output}");
-    assert!(output.contains("sqlstate=\"22P02\""), "{output}");
-    assert!(output.contains("sqlstate=\"22012\""), "{output}");
-    assert!(output.contains("class="), "{output}");
-    assert!(output.contains("correlation_id="), "{output}");
-    assert!(!output.contains(canary), "canary leaked: {output}");
-    assert!(!output.contains("SELECT 1/0"), "SQL leaked: {output}");
-    for line in output.lines() {
+    assert!(!output.contains(canary), "canary leaked");
+    assert!(!output.contains("SELECT 1/0"), "SQL leaked");
+    let expected = [
+        ("canary.unique", "23505", "constraint"),
+        ("canary.type", "22P02", "data_exception"),
+        ("canary.check", "23514", "constraint"),
+        ("PgStore::create_budget_account", "23514", "constraint"),
+        ("PgStore::tx_in", "22012", "data_exception"),
+    ];
+    assert_eq!(output.lines().count(), expected.len());
+    for (line, (operation, sqlstate, class)) in output.lines().zip(expected) {
         let fields = line.split("storage failure ").nth(1).unwrap();
         let fields: Vec<_> = fields.split_whitespace().collect();
         assert_eq!(fields.len(), 4, "unexpected field: {line}");
-        assert!(fields[0].starts_with("operation=\""));
-        assert!(fields[1].starts_with("sqlstate=\""));
-        assert!(fields[2].starts_with("class=\""));
+        assert_eq!(fields[0], format!("operation=\"{operation}\""));
+        assert_eq!(fields[1], format!("sqlstate=\"{sqlstate}\""));
+        assert_eq!(fields[2], format!("class=\"{class}\""));
         let correlation = fields[3].strip_prefix("correlation_id=").unwrap();
         uuid::Uuid::parse_str(correlation).unwrap();
     }
@@ -185,7 +183,8 @@ async fn storage_canary_constraint_failure_logs_safe_fields() {
 fn storage_canary_non_database_error_logs_class_without_payload() {
     let _observation = OBSERVATION_TEST.blocking_lock();
     let _outcomes = runtrell::test_outcomes::guard();
-    let canary = "secret-canary-config-41a70b";
+    let token = format!("configuration-canary-{}", uuid::Uuid::new_v4());
+    let canary = token.as_str();
     let log = Log::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(log.clone())
@@ -227,7 +226,8 @@ fn storage_canary_non_database_error_logs_class_without_payload() {
 async fn storage_canary_host_filter_suppresses_sqlx_query_and_notice() {
     let _observation = OBSERVATION_TEST.lock().await;
     let _outcomes = runtrell::test_outcomes::guard();
-    let canary = "secret-canary-sqlx-notice-81e3a9";
+    let token = format!("notice-canary-{}", uuid::Uuid::new_v4());
+    let canary = token.as_str();
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
     // Deliberately retain sqlx's default statement logging to exercise the
     // subscriber filter, independently of disable_statement_logging().

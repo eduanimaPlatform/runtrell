@@ -1102,15 +1102,21 @@ async fn storage_byte_limit_rolls_back_the_body_and_ends_the_run() {
         if path == "proven-unsent" {
             use runtrell::data::{DataStore, StoragePolicy};
             let query = format!(
-                "SELECT result IS NOT NULL FROM {schema}.attempts WHERE tenant=$1 AND run_id=$2"
+                "SELECT jsonb_build_array(result, control_result, unsettled_result, usage_observations)
+                 FROM {schema}.attempts WHERE tenant=$1 AND run_id=$2"
             );
-            let has_body = || {
-                sqlx::query_scalar::<_, bool>(&query)
+            let copies = || {
+                sqlx::query_scalar::<_, serde_json::Value>(&query)
                     .bind(&run.tenant)
                     .bind(&run.id)
                     .fetch_one(&pool)
             };
-            assert!(has_body().await.unwrap());
+            let before = copies().await.unwrap();
+            assert!(before[0].get("Ambiguous").is_some());
+            let mut accounting = before[1].clone();
+            assert!(accounting["Failed"]["code"].is_string());
+            accounting["Failed"]["code"] = json!("erased");
+            let budget_before = store.account(&account).await.unwrap();
             sqlx::query(&format!(
                 "DROP TRIGGER reject_attempt_result ON {schema}.attempts"
             ))
@@ -1125,7 +1131,8 @@ async fn storage_byte_limit_rolls_back_the_body_and_ends_the_run() {
                 )
                 .await
                 .unwrap();
-            assert!(!has_body().await.unwrap());
+            assert_eq!(copies().await.unwrap(), json!([accounting, null, null, []]));
+            assert_eq!(store.account(&account).await.unwrap(), budget_before);
         }
     }
 }
@@ -1292,11 +1299,30 @@ async fn full_body_store_allows_cancellation_handoff_takeover_and_erasure() {
              FOR EACH ROW WHEN (NEW.checkpoint IS NOT NULL)
              EXECUTE FUNCTION {schema}.reject_growth();
              CREATE TRIGGER reject_result BEFORE UPDATE OF result ON {schema}.attempts
-             FOR EACH ROW EXECUTE FUNCTION {schema}.reject_growth();"
+             FOR EACH ROW WHEN (
+                 NEW.result IS NOT DISTINCT FROM OLD.result
+                 OR coalesce(pg_column_size(NEW.result), 0) + coalesce(pg_column_size(NEW.control_result), 0)
+                 > coalesce(pg_column_size(OLD.result), 0) + coalesce(pg_column_size(OLD.control_result), 0)
+             ) EXECUTE FUNCTION {schema}.reject_growth();"
         ))
         .execute(&pool)
         .await
         .unwrap();
+        if path != "cancel" {
+            let growth = sqlx::query(&format!(
+                "UPDATE {schema}.attempts SET result=jsonb_build_object('body', repeat('x', 4096))
+                 WHERE tenant=$1 AND run_id=$2"
+            ))
+            .bind(&run.tenant)
+            .bind(&run.id)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+            assert_eq!(
+                growth.as_database_error().unwrap().code().as_deref(),
+                Some("53400")
+            );
+        }
         if path == "cancel" {
             store.cancel_claim(&claim, "stop", 2).await.unwrap();
             let record = store.get(&run).await.unwrap();
@@ -1595,6 +1621,20 @@ async fn attempt_transitions_update_only_changed_body_columns() {
             let empty = json!([null, null, []]);
             let before = bodies().await.unwrap();
             assert_eq!(before != empty, has_body, "{path}");
+            let control_query = format!("SELECT control_result FROM {schema}.attempts WHERE id=$1");
+            let control_result = || {
+                sqlx::query_scalar::<_, Option<serde_json::Value>>(&control_query)
+                    .bind(&op.id)
+                    .fetch_one(&pool)
+            };
+            let accounting_before = if path == "erasure" {
+                Some((
+                    store.account(&account).await.unwrap(),
+                    control_result().await.unwrap().unwrap(),
+                ))
+            } else {
+                None
+            };
             reject_attempt_body_writes(&pool, &schema, true).await;
 
             let result = match path {
@@ -1622,7 +1662,13 @@ async fn attempt_transitions_update_only_changed_body_columns() {
             };
             assert_eq!(result, Ok(()), "{path}, stored body: {has_body}");
             let after = bodies().await.unwrap();
-            if matches!(path, "cancel" | "readmission" | "erasure") {
+            if let Some((budget_before, mut accounting)) = accounting_before {
+                assert_eq!(accounting["Failed"]["code"], "WORKER_STOPPED_BEFORE_SEND");
+                accounting["Failed"]["code"] = json!("erased");
+                assert_eq!(after, json!([accounting, null, []]));
+                assert_eq!(control_result().await.unwrap(), None);
+                assert_eq!(store.account(&account).await.unwrap(), budget_before);
+            } else if matches!(path, "cancel" | "readmission") {
                 assert_eq!(after, empty, "{path}");
             } else {
                 assert_eq!(after, before, "{path}");

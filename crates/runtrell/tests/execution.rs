@@ -129,7 +129,9 @@ async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
         ("loop", "while :; do :; done", true),
         (
             "fork",
-            "/bin/sleep 10 & printf '%s' \"$!\" > child.pid; wait",
+            // The descendant owns the lock through exec. Its PID is local to
+            // the sandbox, while both sides can observe this file's lock.
+            "(exec 9>child.lock; /usr/bin/flock -x 9 && : > child.ready && exec /usr/bin/flock -x parent.lock /bin/true) & wait",
             true,
         ),
         (
@@ -171,6 +173,18 @@ async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
             }
         }
         let e = b.acquire(&c, &r).await.unwrap();
+        let workspace = root
+            .path()
+            .join(digest(&serde_json::json!([c.claim.run, c.operation])));
+        let _parent_lock = if id == "fork" {
+            // Keep the descendant alive until the deadline. Releasing this
+            // lock during unwinding also lets it exit if the assertion fails.
+            let lock = std::fs::File::create(workspace.join("parent.lock")).unwrap();
+            lock.lock().unwrap();
+            Some(lock)
+        } else {
+            None
+        };
         b.start(&c, &e).await.unwrap();
         let o = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
@@ -194,20 +208,24 @@ async fn real_isolation_loop_output_fork_env_and_workspace_boundaries() {
             _ => {}
         }
         if id == "fork" {
-            let path = root
-                .path()
-                .join(digest(&serde_json::json!([c.claim.run, c.operation])))
-                .join("child.pid");
-            assert!(path.exists(), "fixture must actually create a child");
-            let pid = std::fs::read_to_string(path)
-                .expect("child PID file")
-                .parse::<i32>()
-                .expect("valid numeric PID");
-            assert!(pid > 1, "valid child PID");
-            let pid = rustix::process::Pid::from_raw(pid).expect("valid child PID");
+            assert!(
+                workspace.join("child.ready").is_file(),
+                "descendant must acquire the witness lock before the deadline"
+            );
+            let witness = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(workspace.join("child.lock"))
+                .expect("descendant witness lock");
             tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                while rustix::process::test_kill_process(pid).is_ok() {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                loop {
+                    match witness.try_lock() {
+                        Ok(()) => break,
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        Err(error) => panic!("could not observe the descendant lock: {error}"),
+                    }
                 }
             })
             .await
