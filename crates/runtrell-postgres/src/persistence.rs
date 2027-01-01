@@ -8,10 +8,21 @@ pub(crate) const SETTLEMENT_DUE: &str =
     "COALESCE((r.settlement_retry->>'next_at')::numeric <= $1::text::numeric, true)";
 
 const ATTEMPT_COLUMNS: &str = "id,run,request,state,result,control_result,usage_receipt,settled,unknown_usage,send_generation,send_worker,send_count,replay_proof_generation,created_at,finished_at,usage_observations,unsettled_result,lookup_failure,recovery,retired,approvals,superseded_by_outcome_retry,body_admission,releases,accepted_external_id";
-const CHILD_PENDING: &str = "COALESCE(erasure='pending',false) OR NOT (state ? 'Terminal')
-    OR stop #>> '{}' NOT IN ('NotRequired','Confirmed')
-    OR cleanup #>> '{}' NOT IN ('NotRequired','Confirmed')
-    OR settlement #>> '{}' NOT IN ('NotRequired','Confirmed')";
+fn child_pending(schema: &str) -> String {
+    format!(
+        "COALESCE(r.erasure='pending',false) OR NOT (r.state ? 'Terminal')
+         OR r.stop NOT IN ('\"NotRequired\"','\"Confirmed\"')
+         OR r.cleanup NOT IN ('\"NotRequired\"','\"Confirmed\"')
+         OR r.settlement NOT IN ('\"NotRequired\"','\"Confirmed\"')
+         OR r.delivery = '\"Unknown\"' OR r.delivery ? 'Accepted'
+         OR EXISTS (SELECT FROM {schema}.executions e
+                    WHERE (e.tenant, e.run_id) = (r.tenant, r.id) AND NOT e.reclaimed)
+         OR EXISTS (SELECT FROM {schema}.attempts a
+                    WHERE (a.tenant, a.run_id) = (r.tenant, r.id) AND NOT a.settled)
+         OR ((r.stop <> '\"Confirmed\"' OR r.cleanup <> '\"Confirmed\"')
+             AND {schema}.run_has_retained_effects(r.tenant, r.id))"
+    )
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
@@ -431,14 +442,15 @@ impl PgStore {
     async fn phase_children_pending(&self, conn: &mut PgConnection, h: &RunHandle) -> Result<bool> {
         sqlx::query_scalar(&format!(
             "WITH RECURSIVE descendants AS (
-                SELECT tenant,id,state,stop,cleanup,settlement,erasure
+                SELECT tenant,id,state,stop,cleanup,settlement,erasure,delivery
                 FROM {schema}.runs WHERE parent_tenant=$1 AND parent_id=$2
                 UNION ALL
-                SELECT r.tenant,r.id,r.state,r.stop,r.cleanup,r.settlement,r.erasure
+                SELECT r.tenant,r.id,r.state,r.stop,r.cleanup,r.settlement,r.erasure,r.delivery
                 FROM {schema}.runs r JOIN descendants d
                     ON r.parent_tenant=d.tenant AND r.parent_id=d.id
             )
-            SELECT EXISTS (SELECT FROM descendants WHERE {CHILD_PENDING})",
+            SELECT EXISTS (SELECT FROM descendants r WHERE {pending})",
+            pending = child_pending(&self.schema),
             schema = self.schema,
         ))
         .bind(&h.tenant)
@@ -458,9 +470,10 @@ impl PgStore {
         // Child admission takes the parent lock; cleanup and settlement take the
         // child's lock before they can change readiness or touch the accounts.
         let query = format!(
-            "SELECT handle, {CHILD_PENDING} FROM {}.runs
+            "SELECT handle, {pending} FROM {schema}.runs r
              WHERE parent_tenant=$1 AND parent_id=$2 ORDER BY tenant,id FOR UPDATE",
-            self.schema,
+            pending = child_pending(&self.schema),
+            schema = self.schema,
         );
         let mut parents = VecDeque::from([run.clone()]);
         while let Some(parent) = parents.pop_front() {
@@ -794,6 +807,27 @@ impl PgStore {
                     vec![h.clone()]
                 };
                 for at in handles {
+                    if matches!(mode, Mode::Close | Mode::Tree | Mode::SettleClose)
+                        && s.runs.get(&key(&at)).is_some_and(|run| {
+                            run.stop != Progress::Confirmed || run.cleanup != Progress::Confirmed
+                        })
+                        && sqlx::query_scalar(&format!(
+                            "SELECT {}.run_has_retained_effects($1,$2,$3)",
+                            self.schema
+                        ))
+                        .bind(&at.tenant)
+                        .bind(&at.id)
+                        // Ordinary terminal transitions already track reclamation via executions.
+                        .bind(
+                            matches!(mode, Mode::SettleClose)
+                                || matches!(budget_scope, Scope::Cancel(_)),
+                        )
+                        .fetch_one(&mut *conn)
+                        .await
+                        .map_err(|e| storage("PgStore::load retained effects", e))?
+                    {
+                        s.retained_effects.insert(at.clone());
+                    }
                     if matches!(
                         mode,
                         Mode::Ops
@@ -1047,10 +1081,24 @@ impl PgStore {
         .fetch_one(&mut *conn)
         .await
         .map_err(|e| storage("PgStore::update_attempt", e))?;
+        if changed.iter().any(|column| column == "request") {
+            sqlx::query(&format!(
+                "SELECT {}.update_attempt_request($1,$2)",
+                self.schema
+            ))
+            .bind(new["id"].as_str().ok_or(Error::Storage)?)
+            .bind(&new["request"])
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| storage("PgStore::update_attempt_request", e))?;
+        }
         self.update_columns(
             conn,
             "attempts",
-            changed.iter().map(String::as_str),
+            changed
+                .iter()
+                .filter(|column| *column != "request")
+                .map(String::as_str),
             "t.id=x.id",
             &new,
         )

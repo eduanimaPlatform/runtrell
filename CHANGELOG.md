@@ -17,6 +17,12 @@
 - When closing a reservation after the usage window, retain observations marked
   `UsageIssue::Invalid` for audit and exclude them from the charge, including
   any attached SVG author usage.
+- Return public result metadata from the ownership-checked projection, including
+  the configuration revision at the maximum accepted specification depth. Service
+  policies resolve authorized artifact references from the public Run status.
+- Check saved Run-wide effects before inferring stop and cleanup during model
+  settlement. Fence writes to erased Runs and restrict attempt request changes to
+  checked transitions.
 - Install the revised PostgreSQL definition into an empty schema.
 
 ## 0.13.0-rc.27

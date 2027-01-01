@@ -84,6 +84,7 @@ struct Ledger {
     slots: BTreeMap<String, SlotRequest>,
     queue: VecDeque<QueueEntry>,
     phase_children_pending: bool,
+    retained_effects: BTreeSet<RunHandle>,
     ready_settlement_children: BTreeSet<RunHandle>,
     unreviewed_late_attempts: BTreeSet<String>,
 }

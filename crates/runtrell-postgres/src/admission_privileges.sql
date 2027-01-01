@@ -64,7 +64,7 @@ SELECT EXISTS (
                      = ANY($3)
                  AND p.proname NOT IN ('admit_run', 'cancel_run', 'request_service_erasure',
                     'owned_service_admission', 'owned_service_result_run', 'owned_service_events',
-                    'service_snapshot', 'erase_svg_reported', 'erase_receipt_payload', 'immutable_owner_receipt')
+                    'service_snapshot', 'run_has_retained_effects', 'erase_svg_reported', 'erase_receipt_payload', 'immutable_owner_receipt')
                  AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE')))
        )
 )

@@ -485,7 +485,12 @@ impl PgStore {
                 let has_ops = s
                     .operations
                     .values()
-                    .any(|o| o.run == h && !o.settled && !o.abortable_on_cancel());
+                    .any(|o| o.run == h && !o.settled && !o.abortable_on_cancel())
+                    || s.retained_effects.contains(&h)
+                    || matches!(
+                        get(s, &h)?.delivery,
+                        Delivery::Accepted(_) | Delivery::Unknown
+                    );
                 let r = get_mut(s, &h)?;
                 r.cancel = Some(reason.into());
                 r.state = RunState::Terminal(Terminal::Cancelled(reason.into()));
@@ -1904,7 +1909,8 @@ impl PgStore {
                 let outstanding = s
                     .operations
                     .values()
-                    .any(|op| op.run == h && !op.settled && !op.before_body());
+                    .any(|op| op.run == h && !op.settled && !op.before_body())
+                    || s.retained_effects.contains(&h);
                 let r = get_mut(s, &h)?;
                 if outstanding {
                     r.stop = Progress::Pending;
@@ -2017,8 +2023,12 @@ impl PgStore {
                     !matches!(
                         op.request.kind,
                         OperationKind::Model | OperationKind::Compaction
-                    ) || (!cleaned && op.accepted_external_id.is_some())
+                    )
                 })
+                || (!cleaned
+                    && (s.retained_effects.contains(handle)
+                        || run.pending_phase().is_some()
+                        || matches!(run.delivery, Delivery::Accepted(_) | Delivery::Unknown)))
             {
                 return Err(Error::Pending("terminal model cleanup".into()));
             }

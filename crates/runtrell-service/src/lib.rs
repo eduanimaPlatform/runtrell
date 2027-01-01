@@ -6,7 +6,7 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use futures_core::Stream;
 use http::HeaderMap;
-use runtrell::{Progress, RunRecord, RunSpec, RunState};
+use runtrell::{Progress, RunSpec};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use wire::*;
@@ -73,11 +73,12 @@ pub trait Policy: Send + Sync + 'static {
         action: Action,
         run_id: &str,
     ) -> impl Future<Output = Result<(), Failure>> + Send;
-    /// Project and authorize the fixed artifact references from the committed record.
+    /// Resolve and authorize committed artifact references through the host's
+    /// artifact store, using the authenticated caller and public Run status.
     fn artifacts(
         &self,
         caller: &Caller,
-        record: &RunRecord,
+        status: &RunStatus,
     ) -> impl Future<Output = Result<Vec<ArtifactRef>, Failure>> + Send;
 }
 
@@ -340,25 +341,28 @@ impl<P: Policy> Service<P> {
         let (caller, handle, admission) = self
             .owned(headers, Action::Result, &reference.run_id)
             .await?;
-        let record = self.store.result_run(&caller, &handle).await?;
-        if !matches!(&record.state, RunState::Terminal(_)) {
-            return Err(Kind::Pending.into());
+        let (status, completion, configuration_revision) =
+            self.store.result_run(&caller, &handle).await?;
+        if completion.is_none() && status.phase == Phase::Succeeded as i32 {
+            return Err(Kind::StorageFailure.into());
         }
-        let artifacts = self.policy.artifacts(&caller, &record).await?;
-        let completion_id = match (record.completion, record.state) {
-            (Some(id), _) => id,
-            (None, RunState::Terminal(runtrell::Terminal::Succeeded)) => {
-                return Err(Kind::StorageFailure.into());
-            }
-            (None, _) => handle.id.clone(),
-        };
+        let artifacts = self.policy.artifacts(&caller, &status).await;
+        // The Run may have been erased or deleted while the host resolved artifacts.
+        let (current, current_completion, current_configuration_revision) =
+            self.store.result_run(&caller, &handle).await?;
+        if current_completion != completion
+            || current_configuration_revision != configuration_revision
+            || current.phase != status.phase
+        {
+            return Err(Kind::StorageFailure.into());
+        }
         Ok(RunResult {
-            completion_id,
+            completion_id: completion.unwrap_or(handle.id),
             specification_digest: admission.specification_digest,
             input_revision: admission.input_revision,
-            configuration_revision: record.spec.config_version,
-            artifacts,
-            terminal_status: Some(self.store.status(&caller, &handle).await?),
+            configuration_revision,
+            artifacts: artifacts?,
+            terminal_status: Some(current),
         })
     }
 

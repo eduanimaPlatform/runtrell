@@ -8,6 +8,23 @@ pub enum RunErasureState {
     Done,
 }
 
+#[derive(Deserialize)]
+struct ErasureTarget {
+    handle: RunHandle,
+    erasure: Option<String>,
+    terminal: bool,
+    lease_until: Option<u64>,
+    stop: Progress,
+    cleanup: Progress,
+    settlement: Progress,
+    retained_effects: bool,
+    principal: String,
+    account: String,
+    request_key: String,
+    session: Option<String>,
+    parent: Option<RunHandle>,
+}
+
 impl PgStore {
     pub(crate) async fn has_unreclaimed_executions(
         &self,
@@ -151,20 +168,18 @@ impl PgStore {
         let rows = self.lock_tree(tx, run).await?;
         if rows
             .iter()
-            .all(|(_, marker)| marker.as_deref() == Some("done"))
+            .all(|target| target.erasure.as_deref() == Some("done"))
         {
             return Ok(());
         }
         // The first attempt must validate the entire tree before changing any row.
-        for (record, marker) in &rows {
-            if marker.is_some() {
+        for record in &rows {
+            if record.erasure.is_some() {
                 continue;
             }
-            if !matches!(record.state, RunState::Terminal(_))
-                || record
-                    .owner
-                    .as_ref()
-                    .is_some_and(|owner| now < owner.lease_until)
+            if !record.terminal
+                || record.lease_until.is_some_and(|lease| now < lease)
+                || record.retained_effects
                 || !matches!(record.stop, Progress::Confirmed | Progress::NotRequired)
                 || !matches!(record.cleanup, Progress::Confirmed | Progress::NotRequired)
                 || !matches!(
@@ -236,12 +251,12 @@ impl PgStore {
                 }
             }
         }
-        for (record, marker) in &rows {
-            if marker.is_some() {
+        for record in &rows {
+            if record.erasure.is_some() {
                 continue;
             }
             let h = &record.handle;
-            let spec = scrub_spec(&record.spec);
+            let spec = scrub_spec(record);
             sqlx::query(&format!(
                 "SELECT {}.stage_run_erasure($1,$2,$3)",
                 self.schema
@@ -389,12 +404,9 @@ impl PgStore {
         &self,
         conn: &mut PgConnection,
         root: &RunHandle,
-    ) -> Result<Vec<(RunRecord, Option<String>)>> {
-        // Read the effective specification as a separate JSON document, as in
-        // the ordinary Run loader. Erasure needs no copy of the request spec.
-        let values: Vec<(Value, Value)> = sqlx::query_as(&format!(
-            "SELECT target - ARRAY['spec','request_spec'], target->'spec'
-             FROM {}.lock_erasure_targets($1,$2) AS locked(target)",
+    ) -> Result<Vec<ErasureTarget>> {
+        let values: Vec<Value> = sqlx::query_scalar(&format!(
+            "SELECT {}.lock_erasure_targets($1,$2)",
             self.schema
         ))
         .bind(&root.tenant)
@@ -402,19 +414,17 @@ impl PgStore {
         .fetch_all(conn)
         .await
         .map_err(|e| storage("PgStore::lock_erasure_targets", e))?;
-        values
-            .into_iter()
-            .map(|(mut value, spec)| {
-                let marker = decode(value["erasure"].clone())?;
-                value["spec"] = spec;
-                Ok((decode(value)?, marker))
-            })
-            .collect()
+        values.into_iter().map(decode).collect()
     }
 }
 
-fn scrub_spec(spec: &RunSpec) -> RunSpec {
-    let mut clean = RunSpec::new(&spec.tenant, &spec.request_key, spec.account.clone(), "");
+fn scrub_spec(spec: &ErasureTarget) -> RunSpec {
+    let mut clean = RunSpec::new(
+        &spec.handle.tenant,
+        &spec.request_key,
+        spec.account.clone(),
+        "",
+    );
     clean.principal = spec.principal.clone();
     clean.parent = spec.parent.clone();
     clean.session = spec.session.clone();

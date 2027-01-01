@@ -69,6 +69,8 @@ impl PgStore {
                AND r.stop IN ('\"NotRequired\"','\"Confirmed\"')
                AND r.cleanup IN ('\"NotRequired\"','\"Confirmed\"')
                AND r.settlement IN ('\"NotRequired\"','\"Confirmed\"')
+               AND ((r.stop, r.cleanup) = ('\"Confirmed\"','\"Confirmed\"')
+                    OR NOT {schema}.run_has_retained_effects(r.tenant,r.id))
                AND r.delivery <> '\"Unknown\"' AND NOT r.delivery ? 'Accepted'
                AND NOT EXISTS (
                    SELECT FROM {schema}.attempts a
@@ -114,8 +116,10 @@ impl PgStore {
             .await
             .map_err(|e| storage("transcript purge", e))?;
         let result = async {
-            let row: Option<Value> = sqlx::query_scalar(&format!(
-                "SELECT to_jsonb(r) FROM {schema}.runs r
+            let row: Option<(Value, Value, Value)> = sqlx::query_as(&format!(
+                "SELECT spec, request_spec, jsonb_build_object('request_key',request_key,'account',account,
+                    'principal',principal,'session_id',session_id,'parent_tenant',parent_tenant,'parent_id',parent_id)
+                 FROM {schema}.runs r
                  WHERE (r.tenant,r.id)=($1,$2) AND {UNREADABLE_PURGE_PENDING}
                  FOR UPDATE SKIP LOCKED"
             ))
@@ -124,9 +128,9 @@ impl PgStore {
             .fetch_optional(&mut *purge)
             .await
             .map_err(|e| storage("transcript purge", e))?;
-            let Some(row) = row else { return Ok(false) };
+            let Some((spec, request, row)) = row else { return Ok(false) };
             let mut spec =
-                serde_json::from_value::<RunSpec>(row["spec"].clone()).unwrap_or_else(|_| {
+                serde_json::from_value::<RunSpec>(spec).unwrap_or_else(|_| {
                     // The generated columns preserve routing identity even
                     // when the behavioral fields cannot be deserialized.
                     let mut spec = RunSpec::new(
@@ -150,7 +154,7 @@ impl PgStore {
                 TranscriptPolicy::PurgeOnFailure => TranscriptPolicy::PurgeOnFailure,
                 _ => TranscriptPolicy::PurgeOnTerminal,
             };
-            let request = serde_json::from_value::<RunSpec>(row["request_spec"].clone())
+            let request = serde_json::from_value::<RunSpec>(request)
                 .unwrap_or_else(|_| spec.clone());
             sqlx::query(&format!(
                 "UPDATE {schema}.runs SET spec=$3, request_spec=$4 WHERE (tenant,id)=($1,$2)"

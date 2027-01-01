@@ -105,6 +105,14 @@ async fn restore_counts_unresolved_and_inconsistent_erasure() {
         "request_spec = request_spec || '{\"config_version\":\"retained\"}'::jsonb",
     ] {
         let mut tx = e.pool.begin().await.unwrap();
+        // Simulate an inconsistent restored snapshot in a rolled-back fixture.
+        sqlx::query(&format!(
+            "ALTER TABLE {}.runs DISABLE TRIGGER guard_erased_run_write",
+            e.schema
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         sqlx::query(&format!(
             "UPDATE {}.runs SET {leftover} WHERE (tenant, id) = ($1, $2)",
             e.schema
@@ -935,6 +943,18 @@ async fn pending_deletion_fences_late_writers_before_external_erasure_completes(
     assert_eq!(e.store.claim(&h, "late", 201, 10).await, Err(Error::Closed));
     payloads.proceed.notify_one();
     assert_eq!(eraser.await.unwrap(), Ok(()));
+    let denied = sqlx::query(&format!(
+        "UPDATE {}.attempts SET state=state WHERE id=$1",
+        e.schema
+    ))
+    .bind(&op.id)
+    .execute(&e.pool)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        denied.as_database_error().unwrap().code().as_deref(),
+        Some("55000")
+    );
     assert!(scan(&e).await.iter().all(|v| !v.to_string().contains(BODY)));
 }
 
@@ -1418,4 +1438,201 @@ async fn expired_selection_is_retried_even_if_the_account_has_unknown_usage() {
         e.store.account(&account).await.unwrap().reserved,
         Amount::default()
     );
+}
+
+#[tokio::test]
+async fn failed_run_waits_for_cleanup_before_erasing_a_settled_external_tool() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let e = env().await;
+    let (_, run, claim) = run(&e, "settled-external-tool").await;
+    let tool = e
+        .store
+        .begin(
+            &claim,
+            DispatchRequest::new(
+                "tool",
+                OperationKind::Tool,
+                "fixture",
+                Value::Null,
+                Amount::new(2, 2),
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+    e.store.mark_sent(&claim, &tool.id, 1).await.unwrap();
+    e.store
+        .record(
+            &claim,
+            &tool.id,
+            ExternalResult::Accepted {
+                external_id: "external-work".into(),
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    e.store
+        .record(
+            &claim,
+            &tool.id,
+            ExternalResult::Applied {
+                output: json!(BODY),
+                usage: Usage::measured(1, 1, 1),
+                physical_evidence: None,
+                external_id: Some("external-work".into()),
+            },
+            3,
+        )
+        .await
+        .unwrap();
+    assert!(e.store.list_operations(&run).await.unwrap()[0].settled);
+    finish(&e, &claim).await;
+
+    assert!(matches!(
+        e.store.erase_run(&run, &e.data, claim.lease_until).await,
+        Err(Error::Pending(_))
+    ));
+    assert_eq!(e.store.erasure_status(&run).await.unwrap(), None);
+    let saved = e.store.get(&run).await.unwrap();
+    assert_eq!(saved.stop, Progress::Pending);
+    assert_eq!(saved.cleanup, Progress::Pending);
+
+    let cleanup = e
+        .store
+        .claim(&run, "cleanup", claim.lease_until, 100)
+        .await
+        .unwrap();
+    e.store
+        .cleanup(
+            &cleanup,
+            Progress::Confirmed,
+            Progress::Confirmed,
+            claim.lease_until,
+        )
+        .await
+        .unwrap();
+    e.store
+        .erase_run(&run, &e.data, cleanup.lease_until)
+        .await
+        .unwrap();
+    assert_eq!(
+        e.store.erasure_status(&run).await.unwrap(),
+        Some(RunErasureState::Done)
+    );
+}
+
+#[tokio::test]
+async fn terminal_model_closure_preserves_unconfirmed_external_cleanup() {
+    let _outcomes = runtrell::test_outcomes::guard();
+    let e = env().await;
+    for other_work in [false, true] {
+        let (_, run, claim) = run(&e, if other_work { "external" } else { "stateless" }).await;
+        if other_work {
+            let tool = e
+                .store
+                .begin(
+                    &claim,
+                    DispatchRequest::new(
+                        "tool",
+                        OperationKind::Tool,
+                        "fixture",
+                        Value::Null,
+                        Amount::new(2, 2),
+                    ),
+                    1,
+                )
+                .await
+                .unwrap();
+            e.store.mark_sent(&claim, &tool.id, 1).await.unwrap();
+            e.store
+                .record(
+                    &claim,
+                    &tool.id,
+                    ExternalResult::Accepted {
+                        external_id: "external-work".into(),
+                    },
+                    2,
+                )
+                .await
+                .unwrap();
+            e.store
+                .record(
+                    &claim,
+                    &tool.id,
+                    ExternalResult::Applied {
+                        output: Value::Null,
+                        usage: Usage::measured(1, 1, 1),
+                        physical_evidence: None,
+                        external_id: Some("external-work".into()),
+                    },
+                    3,
+                )
+                .await
+                .unwrap();
+            assert!(e.store.list_operations(&run).await.unwrap()[0].settled);
+        }
+        let model = e
+            .store
+            .begin(
+                &claim,
+                DispatchRequest::new(
+                    "model",
+                    OperationKind::Model,
+                    "fixture",
+                    Value::Null,
+                    Amount::new(2, 2),
+                ),
+                3,
+            )
+            .await
+            .unwrap();
+        e.store.mark_sent(&claim, &model.id, 4).await.unwrap();
+        finish(&e, &claim).await;
+        let result = e.store.settle_terminal_stateless_models(&run).await;
+        let saved = e.store.get(&run).await.unwrap();
+        if other_work {
+            assert!(matches!(result, Err(Error::Pending(_))));
+            assert_eq!(saved.stop, Progress::Pending);
+            assert_eq!(saved.cleanup, Progress::Pending);
+            assert!(
+                !e.store
+                    .list_operations(&run)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .find(|op| op.id == model.id)
+                    .unwrap()
+                    .settled
+            );
+            e.store
+                .cleanup(&claim, Progress::Confirmed, Progress::Confirmed, 6)
+                .await
+                .unwrap();
+            e.store
+                .settle_terminal_stateless_models(&run)
+                .await
+                .unwrap();
+        } else {
+            result.unwrap();
+        }
+        let saved = e.store.get(&run).await.unwrap();
+        assert_eq!(saved.stop, Progress::Confirmed);
+        assert_eq!(saved.cleanup, Progress::Confirmed);
+        assert_eq!(saved.settlement, Progress::Confirmed);
+        expect_operations(
+            &run,
+            [OutcomeException {
+                ambiguity: None,
+                usage_issue: None,
+                unknown_usage: false,
+                unsettled: false,
+                ..OutcomeException::unresolved(
+                    "model",
+                    OperationKind::Model,
+                    AmbiguityReason::RecoveryUnconfirmed,
+                )
+            }],
+        );
+    }
 }

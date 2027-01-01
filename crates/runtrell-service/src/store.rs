@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{Caller, Failure, Kind, Resolved, Snapshot, wire::*};
-use runtrell::{Capacity, RunHandle, RunRecord};
+use runtrell::{Capacity, RunHandle};
 use runtrell_postgres::PgStore;
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -151,23 +151,28 @@ impl Store {
         &self,
         caller: &Caller,
         handle: &RunHandle,
-    ) -> Result<RunRecord, Failure> {
-        let value: Option<Value> = sqlx::query_scalar(&format!(
-            "SELECT {}.owned_service_result_run($1,$2,$3,$4)",
+    ) -> Result<(RunStatus, Option<String>, String), Failure> {
+        let row = sqlx::query(&format!(
+            "SELECT run_id, sequence, snapshot, completion, configuration_revision
+             FROM {}.owned_service_result_run($1,$2,$3,$4)",
             self.schema
         ))
         .bind(&handle.tenant)
         .bind(&handle.id)
         .bind(&caller.principal)
         .bind(&caller.request_source)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(|error| runtrell_postgres::storage_error("service result", error))?;
-        match value {
-            None => Err(Kind::NotFound.into()),
-            Some(Value::Null) => Err(Kind::Pending.into()),
-            Some(record) => serde_json::from_value(record).map_err(|_| Kind::StorageFailure.into()),
+        .map_err(|error| runtrell_postgres::storage_error("service result", error))?
+        .ok_or(Kind::NotFound)?;
+        if row.try_get::<Option<String>, _>("run_id")?.is_none() {
+            return Err(Kind::Pending.into());
         }
+        Ok((
+            status_from_row(&row)?,
+            row.try_get("completion")?,
+            row.try_get("configuration_revision")?,
+        ))
     }
 
     pub(crate) async fn cancel(&self, caller: &Caller, handle: &RunHandle) -> Result<(), Failure> {

@@ -149,20 +149,23 @@ REVOKE ALL ON FUNCTION {{schema}}.owned_service_admission(text, text, text, text
 
 CREATE FUNCTION {{schema}}.owned_service_result_run(
     target_tenant text, target_id text, owner_principal text, owner_source text
-) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-DECLARE
-    saved jsonb;
-BEGIN
-    IF NOT {{schema}}.owns_service_run(target_tenant, target_id, owner_principal, owner_source) THEN
-        RETURN NULL;
-    END IF;
-    SELECT to_jsonb(r) - 'request_spec' INTO saved
+) RETURNS TABLE(run_id text, sequence bigint, snapshot jsonb, completion text, configuration_revision text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    -- An owned Run without an available result returns one row with null fields.
+    -- An absent Run or ownership binding returns no rows.
+    SELECT result.*
     FROM {{schema}}.runs r
-    WHERE (r.tenant, r.id) = (target_tenant, target_id)
-      AND r.erasure IS NULL AND r.state ? 'Terminal';
-    -- Keep an unavailable owned result distinct from an unknown binding.
-    RETURN coalesce(saved, 'null'::jsonb);
-END
+    JOIN {{schema}}.service_admissions a ON (a.tenant, a.run_id) = (r.tenant, r.id)
+    LEFT JOIN LATERAL (
+        SELECT r.id,
+               (SELECT max(e.sequence) FROM {{schema}}.service_events e
+                WHERE (e.tenant, e.run_id) = (r.tenant, r.id)),
+               {{schema}}.service_snapshot(r.state, r.cancel, r.stop, r.cleanup, r.settlement),
+               r.completion, r.spec->>'config_version'
+        WHERE r.erasure IS NULL AND r.state ? 'Terminal'
+    ) result ON true
+    WHERE (a.tenant, a.run_id, a.principal, a.request_source) =
+          (target_tenant, target_id, owner_principal, owner_source)
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.owned_service_result_run(text, text, text, text) FROM PUBLIC;
 
@@ -253,10 +256,12 @@ BEGIN
                   AND (a.state = '"Intent"' OR (a.state = '"Sent"' AND COALESCE(a.body_admission, 'null') <> 'null')),
                   false
               )
-        ) OR EXISTS (
-            SELECT FROM {{schema}}.executions e
-            WHERE (e.tenant,e.run_id) = (current_run.tenant,current_run.id) AND NOT e.reclaimed
-        ) INTO work_pending;
+        ) OR (((current_run.stop, current_run.cleanup) <> ('"Confirmed"','"Confirmed"'))
+              AND {{schema}}.run_has_retained_effects(current_run.tenant, current_run.id))
+          OR EXISTS (SELECT FROM {{schema}}.executions e
+                     WHERE (e.tenant,e.run_id) = (current_run.tenant,current_run.id) AND NOT e.reclaimed)
+          OR current_run.delivery = '"Unknown"' OR current_run.delivery ? 'Accepted'
+        INTO work_pending;
 
         UPDATE {{schema}}.attempts a SET approvals = CASE
             WHEN a.approvals->-1->'decision' = 'null'

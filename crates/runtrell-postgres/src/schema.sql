@@ -659,7 +659,7 @@ END
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.request_run_erasure(text, text) FROM PUBLIC;
 
--- The payload executor locks and reads the saved targets before scrubbing.
+-- Read the locked targets and only the metadata needed to stage erasure.
 CREATE FUNCTION {{schema}}.lock_erasure_targets(target_tenant text, target_id text) RETURNS SETOF jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -673,7 +673,14 @@ BEGIN
     IF {{schema}}.lock_run_tree(target_tenant, target_id) IS DISTINCT FROM saved THEN
         RAISE EXCEPTION USING ERRCODE = 'RT003', MESSAGE = 'Run erasure targets changed';
     END IF;
-    RETURN QUERY SELECT to_jsonb(r) FROM jsonb_array_elements(saved) WITH ORDINALITY AS items(handle, ordinal)
+    RETURN QUERY SELECT jsonb_build_object(
+          'handle', r.handle, 'erasure', r.erasure, 'terminal', r.state ? 'Terminal',
+          'lease_until', r.lease_until, 'stop', r.stop, 'cleanup', r.cleanup, 'settlement', r.settlement,
+          'retained_effects', (r.stop <> '"Confirmed"' OR r.cleanup <> '"Confirmed"')
+              AND {{schema}}.run_has_retained_effects(r.tenant, r.id, false),
+          'principal', r.principal, 'account', r.account, 'request_key', r.request_key,
+          'session', r.session_id, 'parent', r.spec->'parent'
+      ) FROM jsonb_array_elements(saved) WITH ORDINALITY AS items(handle, ordinal)
       JOIN {{schema}}.runs r ON (r.tenant,r.id) = (items.handle->>'tenant',items.handle->>'id')
       ORDER BY ordinal;
 END
@@ -708,6 +715,8 @@ BEGIN
         AND r.stop IN ('"NotRequired"', '"Confirmed"')
         AND r.cleanup IN ('"NotRequired"', '"Confirmed"')
         AND r.settlement IN ('"NotRequired"', '"Confirmed"')
+        AND ((r.stop, r.cleanup) = ('"Confirmed"', '"Confirmed"')
+             OR NOT {{schema}}.run_has_retained_effects(r.tenant, r.id))
         AND {{schema}}.erased_run_spec_is_scrubbed(scrubbed_spec)
         AND (scrubbed_spec->>'tenant', scrubbed_spec->>'principal', scrubbed_spec->>'request_key',
              scrubbed_spec->>'account') = (r.spec->>'tenant', r.principal, r.request_key, r.account)
@@ -894,6 +903,53 @@ END
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.finish_run_erasure(text, text, jsonb) FROM PUBLIC;
 
+-- Persisted evidence that requires reconciliation before inferring cleanup.
+-- A usage charge by itself says nothing about reclamation. This helper uses
+-- the caller's table privileges, including when called by a cancellation role.
+CREATE FUNCTION {{schema}}.run_has_retained_effects(
+    target_tenant text, target_id text, include_execution_inventory boolean DEFAULT true
+)
+RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT (include_execution_inventory AND EXISTS (
+        SELECT FROM {{schema}}.executions e
+        WHERE (e.tenant, e.run_id) = (target_tenant, target_id) AND NOT e.reclaimed
+    )) OR EXISTS (
+        SELECT FROM {{schema}}.attempts a
+        WHERE (a.tenant, a.run_id) = (target_tenant, target_id)
+        AND (a.accepted_external_id IS NOT NULL
+            OR (a.send_count > 0 AND a.request ? 'extension')
+            OR (a.send_count > 0 AND a.state = '"Unknown"'
+                AND a.request->>'kind' NOT IN ('Model','Compaction'))
+            OR EXISTS (
+                SELECT FROM {{schema}}.late_results l
+                WHERE l.operation = a.id AND NOT l.rejected
+                  AND (NOT a.settled OR l.result ? 'Accepted'
+                       OR l.result#>>'{Applied,usage,resource_expires_at_ms}' IS NOT NULL
+                       OR l.result#>>'{Failed,usage,resource_expires_at_ms}' IS NOT NULL)
+            )
+            OR EXISTS (
+                SELECT FROM jsonb_array_elements(
+                    a.usage_observations || jsonb_build_array(
+                        a.usage_receipt, a.result#>'{Applied,usage}', a.result#>'{Failed,usage}',
+                        a.control_result#>'{Applied,usage}', a.control_result#>'{Failed,usage}',
+                        a.unsettled_result#>'{Applied,usage}', a.unsettled_result#>'{Failed,usage}'
+                    )
+                ) AS observations(usage)
+                WHERE usage->>'resource_expires_at_ms' IS NOT NULL
+            ))
+    ) OR EXISTS (
+        SELECT FROM {{schema}}.slots s
+        WHERE (s.tenant, s.run) = (target_tenant, target_id)
+          AND (s.kind <> '"Run"' OR s.key <> 'active:' || s.tenant || ':' || s.run)
+          AND NOT EXISTS (
+              SELECT FROM {{schema}}.attempts a
+              WHERE a.id = s.key AND (a.tenant, a.run_id) = (s.tenant, s.run)
+                AND to_jsonb(a.request->>'kind') = s.kind
+                AND (NOT a.settled OR s.kind = '"ChildRun"')
+          )
+    )
+$$;
+
 -- A restore must reconcile in-flight work and unfinished external effects.
 -- Read the same persisted copies used by the erasure finalizer.
 CREATE FUNCTION {{schema}}.unresolved_restore_runs()
@@ -907,6 +963,12 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
        OR r.settlement NOT IN ('"NotRequired"', '"Confirmed"')
        OR r.delivery = '"Unknown"'
        OR r.delivery ? 'Accepted'
+       OR ((r.stop <> '"Confirmed"' OR r.cleanup <> '"Confirmed"')
+           AND {{schema}}.run_has_retained_effects(r.tenant, r.id))
+       OR EXISTS (
+           SELECT FROM {{schema}}.executions e
+           WHERE (e.tenant, e.run_id) = (r.tenant, r.id) AND NOT e.reclaimed
+       )
        OR EXISTS (
            SELECT FROM {{schema}}.attempts a
            WHERE (a.tenant, a.run_id) = (r.tenant, r.id) AND NOT a.settled
@@ -922,3 +984,151 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT r.tenant, r.id FROM {{schema}}.runs r WHERE r.erasure = 'pending'
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.unresolved_restore_runs() FROM PUBLIC;
+
+-- Copy writers and the erasure finalizer serialize on the owning Run.
+CREATE FUNCTION {{schema}}.guard_erased_run_write() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    binding jsonb;
+    target_tenant text;
+    target_id text;
+    marker text;
+BEGIN
+    CASE TG_TABLE_NAME
+    WHEN 'runs' THEN
+        IF TG_OP = 'UPDATE' THEN
+            IF OLD.erasure = 'done' THEN
+                RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Run erasure is complete';
+            END IF;
+            IF NEW.spec->'parent' IS NOT DISTINCT FROM OLD.spec->'parent' THEN
+                RETURN NEW;
+            END IF;
+        END IF;
+        binding := NEW.spec->'parent';
+    WHEN 'attempts' THEN
+        IF TG_OP = 'UPDATE' AND NEW.run IS DISTINCT FROM OLD.run THEN
+            RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Attempt owner is immutable';
+        END IF;
+        binding := NEW.run;
+    WHEN 'executions' THEN
+        IF TG_OP = 'UPDATE' AND NEW.owner IS DISTINCT FROM OLD.owner THEN
+            RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Execution owner is immutable';
+        END IF;
+        binding := NEW.owner;
+    WHEN 'late_results' THEN
+        IF TG_OP = 'UPDATE' AND NEW.operation IS DISTINCT FROM OLD.operation THEN
+            RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Late result owner is immutable';
+        END IF;
+        SELECT a.run INTO binding FROM {{schema}}.attempts a WHERE a.id = NEW.operation;
+    WHEN 'owner_receipts' THEN
+        binding := NEW.receipt->'run';
+    WHEN 'slots' THEN
+        IF TG_OP = 'UPDATE' AND (NEW.tenant, NEW.run) IS DISTINCT FROM (OLD.tenant, OLD.run) THEN
+            RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Permit owner is immutable';
+        END IF;
+        target_tenant := NEW.tenant;
+        target_id := NEW.run;
+    WHEN 'service_runs' THEN
+        IF TG_OP = 'UPDATE' AND (NEW.tenant, NEW.run_id) IS DISTINCT FROM (OLD.tenant, OLD.run_id) THEN
+            RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Dispatch owner is immutable';
+        END IF;
+        target_tenant := NEW.tenant;
+        target_id := NEW.run_id;
+    WHEN 'queue_entries' THEN
+        IF TG_OP = 'UPDATE' AND (NEW.tenant, NEW.key) IS DISTINCT FROM (OLD.tenant, OLD.key) THEN
+            RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Queue owner is immutable';
+        END IF;
+        target_tenant := NEW.tenant;
+        target_id := substr(NEW.key, length(NEW.tenant) + 2);
+    END CASE;
+    SELECT r.erasure INTO marker FROM {{schema}}.runs r
+    WHERE (r.tenant, r.id) = (coalesce(target_tenant, binding->>'tenant'), coalesce(target_id, binding->>'id'))
+    FOR NO KEY UPDATE;
+    IF marker = 'done' OR (TG_TABLE_NAME = 'runs' AND marker = 'pending') THEN
+        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Run is fenced for erasure';
+    END IF;
+    RETURN NEW;
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.guard_erased_run_write() FROM PUBLIC;
+
+CREATE TRIGGER guard_erased_run_write BEFORE INSERT OR UPDATE ON {{schema}}.runs
+FOR EACH ROW EXECUTE FUNCTION {{schema}}.guard_erased_run_write();
+CREATE TRIGGER guard_erased_run_write BEFORE INSERT OR UPDATE ON {{schema}}.attempts
+FOR EACH ROW EXECUTE FUNCTION {{schema}}.guard_erased_run_write();
+CREATE TRIGGER guard_erased_run_write BEFORE INSERT OR UPDATE ON {{schema}}.executions
+FOR EACH ROW EXECUTE FUNCTION {{schema}}.guard_erased_run_write();
+CREATE TRIGGER guard_erased_run_write BEFORE INSERT OR UPDATE ON {{schema}}.late_results
+FOR EACH ROW EXECUTE FUNCTION {{schema}}.guard_erased_run_write();
+CREATE TRIGGER guard_erased_run_write BEFORE INSERT ON {{schema}}.owner_receipts
+FOR EACH ROW EXECUTE FUNCTION {{schema}}.guard_erased_run_write();
+CREATE TRIGGER guard_erased_run_write BEFORE INSERT OR UPDATE ON {{schema}}.slots
+FOR EACH ROW EXECUTE FUNCTION {{schema}}.guard_erased_run_write();
+CREATE TRIGGER guard_erased_run_write BEFORE INSERT OR UPDATE ON {{schema}}.service_runs
+FOR EACH ROW EXECUTE FUNCTION {{schema}}.guard_erased_run_write();
+CREATE TRIGGER guard_erased_run_write BEFORE INSERT OR UPDATE ON {{schema}}.queue_entries
+FOR EACH ROW EXECUTE FUNCTION {{schema}}.guard_erased_run_write();
+
+-- The worker cannot replace a stored dispatch request. These transitions
+-- allow preparation, re-admission of an unsent attempt, and redaction.
+CREATE FUNCTION {{schema}}.update_attempt_request(attempt_id text, revised jsonb) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    a {{schema}}.attempts%ROWTYPE;
+    r {{schema}}.runs%ROWTYPE;
+    body_free jsonb;
+    transcript_free jsonb;
+    model boolean;
+    released boolean;
+    metadata text[] := ARRAY['recovery_proof','recovery_until'];
+    request_before jsonb;
+    request_after jsonb;
+BEGIN
+    SELECT runs.* INTO STRICT r FROM {{schema}}.runs runs
+    JOIN {{schema}}.attempts stored ON (stored.tenant, stored.run_id) = (runs.tenant, runs.id)
+    WHERE stored.id = attempt_id FOR NO KEY UPDATE OF runs;
+    SELECT * INTO STRICT a FROM {{schema}}.attempts WHERE id = attempt_id FOR UPDATE;
+    model := a.request->>'kind' IN ('Model','Compaction');
+    body_free := CASE WHEN model THEN '{"model_input_json":"null"}'::jsonb
+                      ELSE '{"input":null}'::jsonb END;
+    transcript_free := a.request || '{"recovery_proof":null}'::jsonb
+        || CASE WHEN a.request->>'kind' = 'ChildRun' THEN '{}'::jsonb ELSE body_free END;
+    released := a.settled AND coalesce(a.control_result, a.result)#>>'{Failed,usage,non_billable}' = 'WorkerReleased';
+    IF r.erasure = 'pending' AND a.settled THEN
+        request_before := a.request - ARRAY['extension','provider_quota_group','shared_budget_accounts']
+            || body_free || '{"target":"","version":"","account_binding":"","scope":null,
+                              "recovery_proof":null,"recovery_until":null}'::jsonb;
+        request_after := revised;
+    ELSIF r.erasure IS NULL AND revised::text = transcript_free::text
+          AND ((r.state ? 'Terminal' AND r.transcript_purge IS NOT NULL)
+               OR (a.settled AND (a.retired OR r.phase->'seals'->-1->'purged_at' IS NOT NULL))) THEN
+        -- Terminal purging may close an unsent attempt and scrub it in the same transaction.
+        request_before := transcript_free;
+        request_after := revised;
+    ELSIF r.erasure IS NULL AND NOT (r.state ? 'Terminal') AND r.transcript_purge IS NULL
+          AND NOT a.retired AND (released OR
+              (model AND a.state = '"Intent"' AND NOT a.settled AND a.send_count = 0
+               AND a.send_generation IS NULL AND a.replay_proof_generation IS NULL
+               AND a.result IS NULL AND a.unsettled_result IS NULL AND a.usage_observations = '[]'
+               AND NOT a.unknown_usage AND a.request->'recovery_proof' = 'null')) THEN
+        IF released THEN
+            metadata := metadata || 'shared_budget_accounts'::text;
+        END IF;
+        IF released AND model AND r.spec->'budget' ? 'Shrink' THEN
+            -- Re-quoting a released model may change its cap and reservation.
+            metadata := metadata || ARRAY['reserve','model_input_json'];
+            IF (a.request->>'model_input_json')::jsonb - 'max_output' IS DISTINCT FROM
+               (revised->>'model_input_json')::jsonb - 'max_output' THEN
+                RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Invalid attempt request transition';
+            END IF;
+        END IF;
+        request_before := a.request - metadata;
+        request_after := revised - metadata;
+    END IF;
+    IF request_before IS NULL OR request_before::text IS DISTINCT FROM request_after::text THEN
+        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Invalid attempt request transition';
+    END IF;
+    UPDATE {{schema}}.attempts SET request = revised WHERE id = attempt_id;
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.update_attempt_request(text, jsonb) FROM PUBLIC;

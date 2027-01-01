@@ -96,7 +96,12 @@ In an embedded host, the host authorizes the root before calling
 `PgStore::erase_run`. The operation locks the root and descendants in
 breadth-first parent order. It validates terminal state, expired ownership,
 confirmed or unneeded cleanup and settlement, settled attempts, and reclaimed
-execution inventory before changing the tree. The first synchronous
+execution inventory before changing the tree. A settled attempt can still carry
+an external job ID. When a Run fails with retained effects, stop and cleanup
+remain pending until the host confirms both. The predicate
+`run_has_retained_effects(text, text, boolean)` includes execution inventory by
+default. Ordinary termination and the erasure preflight pass `false` because
+they track physical reclamation separately. The first synchronous
 transaction marks each Run `pending`, scrubs Run and attempt bodies, deletes
 late results and reclaimed executions, and releases leftover lifetime slots
 and queue permits.
@@ -352,6 +357,10 @@ If the purge cannot commit, subsequent scans retry it independently of Run
 capacity.
 
 Workers are trusted to write execution and accounting state within the schema.
+The worker changes an admitted attempt request through a checked function for
+preparation, re-admission or redaction. Database triggers fence writes to erased
+Runs and their stored copies under the owning Run lock.
+
 Worker IDs and generations distinguish concurrent claims. Use separate schemas
 for workers that must be isolated from each other.
 
@@ -367,7 +376,7 @@ USAGE (sequence usage). Parentheses restrict a grant to the listed columns.
 | runs | - | S,I(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge request_fingerprint),U(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge) | - | all |
 | sessions | - | S,I,U | - | all |
 | budget_accounts | - | S,I,U | - | all |
-| attempts | - | S,I,U | - | all |
+| attempts | - | S,I,U(state result control_result usage_receipt settled unknown_usage send_generation send_worker send_count replay_proof_generation created_at finished_at usage_observations unsettled_result lookup_failure recovery retired approvals superseded_by_outcome_retry body_admission releases accepted_external_id) | - | all |
 | attempt_accounts | - | S,I,D | - | all |
 | budget_entries | - | S | - | all |
 | slots | - | S,I,U,D | - | all |
@@ -390,9 +399,10 @@ USAGE (sequence usage). Parentheses restrict a grant to the listed columns.
 
 #### Function execute privileges
 
-The owner can execute all functions. The projection and receipt-redaction
-helpers and the receipt immutability trigger have public execution access.
-PostgreSQL invokes trigger functions through installed triggers.
+The owner can execute all functions. The projection, retained-effect and
+receipt-redaction helpers and the receipt immutability trigger have public
+execution access. The retained-effect helper reads through the caller's table
+privileges. PostgreSQL invokes trigger functions through installed triggers.
 
 | Function | Admission | Worker | Payload executor | Owner |
 |---|---|---|---|---|
@@ -404,6 +414,9 @@ PostgreSQL invokes trigger functions through installed triggers.
 | service_run_spec_valid | - | - | - | yes |
 | create_budget_account | - | yes | - | yes |
 | lock_budget_account | - | yes | - | yes |
+| run_has_retained_effects | yes | yes | yes | yes |
+| guard_erased_run_write | - | - | - | yes |
+| update_attempt_request | - | yes | - | yes |
 | create_service_run | - | - | - | yes |
 | lock_run_tree | - | - | - | yes |
 | request_run_erasure | - | - | - | yes |
@@ -456,7 +469,13 @@ GRANT SELECT,
         delivery, output, receipt, completion, phase, transcript_purge)
     ON runtime.runs TO runtime_worker;
 GRANT SELECT, INSERT, UPDATE ON runtime.sessions, runtime.budget_accounts,
-    runtime.attempts, runtime.queue_tenants TO runtime_worker;
+    runtime.queue_tenants TO runtime_worker;
+GRANT SELECT, INSERT,
+    UPDATE (state, result, control_result, usage_receipt, settled, unknown_usage, send_generation,
+        send_worker, send_count, replay_proof_generation, created_at, finished_at, usage_observations,
+        unsettled_result, lookup_failure, recovery, retired, approvals, superseded_by_outcome_retry,
+        body_admission, releases, accepted_external_id)
+    ON runtime.attempts TO runtime_worker;
 GRANT SELECT, INSERT, UPDATE, DELETE ON runtime.slots, runtime.queue_entries,
     runtime.late_results, runtime.executions TO runtime_worker;
 GRANT SELECT, INSERT, DELETE ON runtime.attempt_accounts TO runtime_worker;
@@ -472,7 +491,8 @@ GRANT USAGE ON SEQUENCE runtime.queue_entries_position_seq, runtime.service_runs
     TO runtime_worker;
 GRANT EXECUTE ON FUNCTION runtime.set_service_capacity_wait(text,text,text,numeric,numeric,jsonb,numeric),
     runtime.create_budget_account(text,text,text,jsonb,jsonb),
-    runtime.lock_budget_account(text,text) TO runtime_worker;
+    runtime.lock_budget_account(text,text),
+    runtime.update_attempt_request(text,jsonb) TO runtime_worker;
 GRANT SELECT ON runtime.run_erasure_requests TO runtime_worker;
 GRANT EXECUTE ON FUNCTION runtime.lock_erasure_targets(text,text),
     runtime.stage_run_erasure(text,text,jsonb) TO runtime_worker;

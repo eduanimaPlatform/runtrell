@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use runtrell::{
-    DispatchRequest, Error, ExternalResult, Lookup, OperationKind, Usage,
+    DispatchRequest, Error, ExternalResult, Lookup, OperationKind, RunRecord, Usage,
     data::{
         Access, ArtifactStore, DataClass, DataStore, ExternalBody, MemoryBodySource, Namespace,
         StoragePolicy, WorkspaceStore, content_digest,
@@ -37,11 +37,9 @@ fn subject(caller: &Caller) -> String {
 
 impl Policy for ScopedHost {
     async fn authenticate(&self, headers: &http::HeaderMap) -> Result<Caller, Failure> {
-        FixturePolicy {
-            account: String::new(),
-        }
-        .authenticate(headers)
-        .await
+        FixturePolicy::new(String::new())
+            .authenticate(headers)
+            .await
     }
 
     async fn resolve(
@@ -76,11 +74,10 @@ impl Policy for ScopedHost {
     async fn artifacts(
         &self,
         caller: &Caller,
-        run: &RunRecord,
+        status: &RunStatus,
     ) -> Result<Vec<ArtifactRef>, Failure> {
-        if run.spec.input != subject(caller) {
-            return Err(Kind::Denied.into());
-        }
+        self.authorize(caller, Action::Result, &status.run_id)
+            .await?;
         Ok(Vec::new())
     }
 }
