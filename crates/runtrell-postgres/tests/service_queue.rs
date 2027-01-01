@@ -2331,3 +2331,79 @@ async fn unreadable_unstarted_service_run_releases_its_queue_place() {
         assert_eq!(store.slot_count(OperationKind::Run).await.unwrap(), 0);
     }
 }
+
+#[tokio::test]
+async fn unreadable_started_run_releases_capacity_only_with_settled_effects() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
+    for settled in [true, false] {
+        let schema = format!("invalid_started_{}", uuid::Uuid::new_v4().simple());
+        let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let account = store
+            .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
+            .await
+            .unwrap();
+        let run = store
+            .start_service_in(
+                &mut tx,
+                RunSpec::new("tenant", "unreadable", account, "input"),
+                "source",
+                1,
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let claim = store.claim_next("first", 1, 100).await.unwrap().unwrap();
+        let request = DispatchRequest::new(
+            "effect",
+            OperationKind::Tool,
+            "fixture",
+            serde_json::json!({}),
+            Amount::new(10, 10),
+        );
+        let operation = store.begin(&claim, request, 2).await.unwrap();
+        store.mark_sent(&claim, &operation.id, 3).await.unwrap();
+        if settled {
+            record_sent_operation(&store, &claim, &operation).await;
+        }
+        sqlx::query(&format!(
+            "UPDATE {schema}.runs SET request_spec=jsonb_set(request_spec, '{{input}}', 'false')
+             WHERE (tenant,id)=($1,$2)"
+        ))
+        .bind(&run.tenant)
+        .bind(&run.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for now in [claim.lease_until, claim.lease_until + 1] {
+            assert!(store.claim_next("next", now, 10).await.unwrap().is_none());
+            let terminal: bool = sqlx::query_scalar(&format!(
+                "SELECT state ? 'Terminal' FROM {schema}.runs WHERE (tenant,id)=($1,$2)"
+            ))
+            .bind(&run.tenant)
+            .bind(&run.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(terminal, settled);
+            assert_eq!(
+                store.slot_count(OperationKind::Run).await.unwrap(),
+                usize::from(!settled)
+            );
+            let persisted: bool = sqlx::query_scalar(&format!(
+                "SELECT settled FROM {schema}.attempts WHERE id=$1"
+            ))
+            .bind(&operation.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(persisted, settled);
+        }
+    }
+}

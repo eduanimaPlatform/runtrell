@@ -48,8 +48,8 @@ fn readiness(schema: &str) -> String {
 }
 
 impl PgStore {
-    // The caller holds the candidate's Run lock. Free capacity only when the
-    // stored ledgers show that no operation, execution or child ever began.
+    // The caller holds the candidate's Run lock. Keep all results and accounting.
+    // Free capacity only when the saved attempts and external effects are closed.
     async fn close_unreadable_service_run(
         &self,
         conn: &mut PgConnection,
@@ -64,8 +64,17 @@ impl PgStore {
                AND r.stop IN ('\"NotRequired\"','\"Confirmed\"')
                AND r.cleanup IN ('\"NotRequired\"','\"Confirmed\"')
                AND r.settlement IN ('\"NotRequired\"','\"Confirmed\"')
-               AND NOT EXISTS (SELECT FROM {schema}.attempts a WHERE (a.tenant,a.run_id)=($1,$2))
-               AND NOT EXISTS (SELECT FROM {schema}.executions e WHERE (e.tenant,e.run_id)=($1,$2))
+               AND r.delivery <> '\"Unknown\"' AND NOT r.delivery ? 'Accepted'
+               AND NOT EXISTS (
+                   SELECT FROM {schema}.attempts a
+                   WHERE (a.tenant,a.run_id)=($1,$2)
+                     AND (NOT a.settled OR a.unknown_usage OR a.unsettled_result IS NOT NULL
+                          OR a.state NOT IN ('\"Applied\"','\"Failed\"')
+                          OR EXISTS (SELECT FROM {schema}.late_results l WHERE l.operation=a.id))
+               )
+               AND NOT EXISTS (
+                   SELECT FROM {schema}.executions e WHERE (e.tenant,e.run_id)=($1,$2) AND NOT e.reclaimed
+               )
                AND NOT EXISTS (SELECT FROM {schema}.runs child WHERE (child.parent_tenant,child.parent_id)=($1,$2))
                AND NOT EXISTS (SELECT FROM {schema}.slots p WHERE (p.tenant,p.run)=($1,$2)
                                AND (p.key<>$3 OR p.kind<>'\"Run\"'))"

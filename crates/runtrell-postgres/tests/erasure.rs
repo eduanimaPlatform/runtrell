@@ -85,6 +85,45 @@ async fn scan(e: &Env) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn restore_counts_unresolved_and_inconsistent_erasure() {
+    let e = env().await;
+    let (_, handle, claim) = run(&e, "restore").await;
+    let query = format!(
+        "SELECT count(*) FROM {}.unresolved_restore_runs()",
+        e.schema
+    );
+    let count = || sqlx::query_scalar::<_, i64>(&query).fetch_one(&e.pool);
+    assert_eq!(count().await.unwrap(), 1);
+    finish(&e, &claim).await;
+    assert_eq!(count().await.unwrap(), 0);
+    e.store.erase_run(&handle, &e.data, 200).await.unwrap();
+    e.store.erase_run(&handle, &e.data, 200).await.unwrap();
+    assert_eq!(count().await.unwrap(), 0);
+    for leftover in [
+        "output = '{}'::jsonb",
+        "spec = spec || '{\"config_version\":\"retained\"}'::jsonb",
+        "request_spec = request_spec || '{\"config_version\":\"retained\"}'::jsonb",
+    ] {
+        let mut tx = e.pool.begin().await.unwrap();
+        sqlx::query(&format!(
+            "UPDATE {}.runs SET {leftover} WHERE (tenant, id) = ($1, $2)",
+            e.schema
+        ))
+        .bind(&handle.tenant)
+        .bind(&handle.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let unresolved: i64 = sqlx::query_scalar(&query)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(unresolved, 1, "{leftover}");
+        tx.rollback().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn erases_all_database_bodies_and_payloads_preserving_accounting_and_refusing_replay() {
     let _outcomes = runtrell::test_outcomes::guard();
     let e = env().await;

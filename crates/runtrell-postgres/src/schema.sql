@@ -680,6 +680,20 @@ END
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.lock_erasure_targets(text, text) FROM PUBLIC;
 
+CREATE FUNCTION {{schema}}.erased_run_spec_is_scrubbed(spec jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT spec->>'input' IS NOT DISTINCT FROM ''
+       AND spec->>'config_version' IS NOT DISTINCT FROM ''
+       AND spec->>'purpose' IS NOT DISTINCT FROM ''
+       AND spec->>'validator' IS NOT DISTINCT FROM ''
+       AND spec->>'validator_version' IS NOT DISTINCT FROM ''
+       AND spec->'images' IS NOT DISTINCT FROM '[]'::jsonb
+       AND spec#>>'{continuation,instruction}' IS NOT DISTINCT FROM ''
+       AND COALESCE(spec->'phases', '[]') = '[]'
+       AND COALESCE(spec#>'{completion,output_schema}', 'null') = 'null'
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.erased_run_spec_is_scrubbed(jsonb) FROM PUBLIC;
+
 CREATE FUNCTION {{schema}}.stage_run_erasure(target_tenant text, target_id text, scrubbed_spec jsonb)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
@@ -692,7 +706,7 @@ BEGIN
         AND r.stop IN ('"NotRequired"', '"Confirmed"')
         AND r.cleanup IN ('"NotRequired"', '"Confirmed"')
         AND r.settlement IN ('"NotRequired"', '"Confirmed"')
-        AND scrubbed_spec->>'input' = ''
+        AND {{schema}}.erased_run_spec_is_scrubbed(scrubbed_spec)
         AND (scrubbed_spec->>'tenant', scrubbed_spec->>'principal', scrubbed_spec->>'request_key',
              scrubbed_spec->>'account') = (r.spec->>'tenant', r.principal, r.request_key, r.account)
         AND NULLIF(scrubbed_spec->'parent', 'null') IS NOT DISTINCT FROM NULLIF(r.spec->'parent', 'null')
@@ -740,22 +754,12 @@ RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
           AND r.stop IN ('"NotRequired"','"Confirmed"')
           AND r.cleanup IN ('"NotRequired"','"Confirmed"')
           AND r.settlement IN ('"NotRequired"','"Confirmed"')
-          AND NOT (
-               r.spec->>'input' IS DISTINCT FROM ''
-               OR r.spec->'images' IS DISTINCT FROM '[]'::jsonb
-               OR r.spec#>>'{continuation,instruction}' IS DISTINCT FROM ''
-               OR COALESCE(r.spec->'phases', '[]') <> '[]'
-               OR COALESCE(r.spec#>'{completion,output_schema}', 'null') <> 'null'
-               OR r.request_spec->>'input' IS DISTINCT FROM ''
-               OR r.request_spec->'images' IS DISTINCT FROM '[]'::jsonb
-               OR r.request_spec#>>'{continuation,instruction}' IS DISTINCT FROM ''
-               OR COALESCE(r.request_spec->'phases', '[]') <> '[]'
-               OR COALESCE(r.request_spec#>'{completion,output_schema}', 'null') <> 'null'
-               OR COALESCE(r.checkpoint, 'null') <> 'null'
-               OR COALESCE(r.phase, 'null') <> 'null'
-               OR COALESCE(r.output, 'null') <> 'null'
-               OR COALESCE(r.receipt, 'null') <> 'null'
-          )
+          AND {{schema}}.erased_run_spec_is_scrubbed(r.spec)
+          AND {{schema}}.erased_run_spec_is_scrubbed(r.request_spec)
+          AND COALESCE(r.checkpoint, 'null') = 'null'
+          AND COALESCE(r.phase, 'null') = 'null'
+          AND COALESCE(r.output, 'null') = 'null'
+          AND COALESCE(r.receipt, 'null') = 'null'
     ) AND NOT EXISTS (
         SELECT FROM {{schema}}.executions e WHERE (e.tenant, e.run_id) = (target_tenant, target_id)
     ) AND NOT EXISTS (
@@ -816,3 +820,32 @@ BEGIN
 END
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.finish_run_erasure(text, text, jsonb) FROM PUBLIC;
+
+-- A restore must reconcile in-flight work and unfinished external effects.
+-- Read the same persisted copies used by the erasure finalizer.
+CREATE FUNCTION {{schema}}.unresolved_restore_runs()
+RETURNS TABLE(tenant text, run_id text)
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT r.tenant, r.id FROM {{schema}}.runs r
+    WHERE NOT (r.state ? 'Terminal')
+       OR r.state->'Terminal' ? 'OutcomeUnknown'
+       OR r.stop NOT IN ('"NotRequired"', '"Confirmed"')
+       OR r.cleanup NOT IN ('"NotRequired"', '"Confirmed"')
+       OR r.settlement NOT IN ('"NotRequired"', '"Confirmed"')
+       OR r.delivery = '"Unknown"'
+       OR r.delivery ? 'Accepted'
+       OR EXISTS (
+           SELECT FROM {{schema}}.attempts a
+           WHERE (a.tenant, a.run_id) = (r.tenant, r.id) AND NOT a.settled
+       )
+       OR (r.erasure = 'done' AND NOT {{schema}}.run_erasure_copies_absent(r.tenant, r.id))
+    UNION
+    SELECT item->>'tenant', item->>'id'
+    FROM {{schema}}.run_erasure_requests e
+    CROSS JOIN LATERAL jsonb_array_elements(e.targets) item
+    LEFT JOIN {{schema}}.runs r ON (r.tenant, r.id) = (item->>'tenant', item->>'id')
+    WHERE r.erasure IS DISTINCT FROM 'done'
+    UNION
+    SELECT r.tenant, r.id FROM {{schema}}.runs r WHERE r.erasure = 'pending'
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.unresolved_restore_runs() FROM PUBLIC;
