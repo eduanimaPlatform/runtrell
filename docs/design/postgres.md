@@ -90,38 +90,29 @@ Fresh initialization applies `0001.sql`, `0002_owner_receipts.sql` and
 
 ## Run erasure
 
-The host-authorized `erase_run` locks the root and descendants in breadth-first
-parent order. It validates terminal state, expired ownership, confirmed or
-unneeded cleanup and settlement, settled attempts, and reclaimed execution
-inventory before changing the tree. The first synchronous transaction marks
-each Run `pending`, scrubs Run and attempt bodies, deletes late results and
-reclaimed executions, and releases leftover lifetime slots and queue permits.
+In an embedded host, the host authorizes the root before calling
+`PgStore::erase_run`. The operation locks the root and descendants in
+breadth-first parent order. It validates terminal state, expired ownership,
+confirmed or unneeded cleanup and settlement, settled attempts, and reclaimed
+execution inventory before changing the tree. The first synchronous
+transaction marks each Run `pending`, scrubs Run and attempt bodies, deletes
+late results and reclaimed executions, and releases leftover lifetime slots
+and queue permits.
 `pending` fences normal Run access and execution/late-result writers. The host's
 complete idempotent `RunPayloadStore` then erases every tree member; only after
 that succeeds does a second transaction mark them `done`. A failure leaves
 `pending` for retry with the same complete backend set. See
 [Run erasure](erasure.md) for the ownership boundary and retained accounting data.
-The erasure role needs USAGE on the schema and SELECT on `schema_config` to
-attach through `PgStore::connect`. Grant it SELECT and UPDATE on `runs`,
-`attempts`, and `capacity_slots`, plus SELECT on `attempt_accounts`. It needs
-SELECT and DELETE on `late_results`, `executions`, `slots`, and `queue_entries`,
-and UPDATE(`key`) on `slots` to lock slot rows. Grant SELECT and UPDATE(`receipt`)
-on `owner_receipts` and EXECUTE on `erase_receipt_payload(jsonb)` for redaction.
-The trigger permits only the deterministic redaction for the matching
-`pending` Run. Ordinary workers retain their SELECT/INSERT-only receipt
-privileges.
+For separate service logins, use the
+[execution-service database roles](#execution-service-database-roles).
 
 `owner_receipts(key PRIMARY KEY, receipt JSONB)` stores causal evidence,
 independent of subsequent Run state. The adapter INSERTs/SELECTs these rows and,
 during Run erasure, redacts opaque SVG provider JSON from settlement receipts.
 The UPDATE/DELETE trigger permits only the exact deterministic redaction while
-the matching Run is `pending`; it rejects other rewrites, including identical values. Runtime owner
-roles need SELECT and INSERT on this table, in addition to the Run, attempts,
-accounts, session and slot privileges their transitions already require. Inspection
-needs SELECT only; hosts must authorize tenant access. Do not grant receipt
-DELETE/TRUNCATE to runtime roles. Grant UPDATE only to the trusted erasure role.
-Schema administration remains a trusted
-host responsibility, including retention (no receipt GC API is provided).
+the matching Run has pending erasure or phase purge. It rejects other rewrites,
+including identical values. Hosts must authorize tenant access for inspection
+and manage retention. There is no receipt garbage collection API.
 
 Both owner operations serialize by schema + command key using a transaction advisory
 lock before reading the receipt, including an absent key. An existing receipt is
@@ -706,7 +697,7 @@ stores the amount allocated per receipt. All consumption of a period locks its
 row and commits the balance and receipt together. For certified provider
 settlement, the transaction locks the Run and budget accounts before debiting
 the allowance, then commits the new receipt with the attempt and account
-settlement. The runtime role needs SELECT and INSERT on both tables and UPDATE on `allowance_periods`.
+settlement. See the [worker grants](#worker-grants) for access to the ledger.
 
 ## Execution-service dispatch
 
@@ -719,9 +710,8 @@ own Runs through the embedded runtime.
 Start `run_worker` with a bounded control pool and give its handlers a separate
 bounded pool. Use the same Unix-millisecond clock as the runtime. A wake
 notification prompts a scan. Periodic scans also recover work when a notification
-is missed or an owner expires. Grant the dispatch role sequence usage on
-`service_runs_position_seq` for updating the rotation order. A handler should
-reopen the shared state, apply its
+is missed or an owner expires. See the [worker grants](#worker-grants) for
+dispatch privileges. A handler should reopen the shared state, apply its
 authorization policy and use `Runtime::drive_claimed` for runtime steps. Return a
 `WorkerYield` only after checkpoint and workspace changes are durable and any
 outstanding external effects are recoverable. Acquire a `WorkerResources` permit

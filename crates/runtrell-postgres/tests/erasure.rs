@@ -1123,22 +1123,32 @@ async fn erasure_role_accepts_attempt_settled_at_reservation() {
         }],
     );
     let balance = e.store.account(&account).await.unwrap();
-    let role = format!("{}_role", e.schema);
     let schema = &e.schema;
-    sqlx::raw_sql(&format!(
-        "CREATE ROLE {role};
-         GRANT USAGE ON SCHEMA {schema} TO {role};
-         GRANT SELECT ON {schema}.schema_config, {schema}.attempt_accounts TO {role};
-         GRANT SELECT ON {schema}.runs TO {role};
-         GRANT EXECUTE ON FUNCTION {schema}.request_run_erasure(text,text), {schema}.lock_erasure_targets(text,text),
-             {schema}.stage_run_erasure(text,text,jsonb), {schema}.ready_erasure_targets(text,text),
-             {schema}.finish_run_erasure(text,text,jsonb) TO {role};
-         GRANT SELECT, UPDATE ON {schema}.attempts, {schema}.capacity_slots TO {role};
-         GRANT SELECT, DELETE ON {schema}.late_results, {schema}.executions, {schema}.slots, {schema}.queue_entries TO {role};
-         GRANT UPDATE (key) ON {schema}.slots TO {role};
-         GRANT SELECT, UPDATE (receipt) ON {schema}.owner_receipts TO {role};
-         GRANT EXECUTE ON FUNCTION {schema}.erase_receipt_payload(jsonb) TO {role};"
-    )).execute(&e.pool).await.unwrap();
+    sqlx::query(&format!("SELECT {schema}.request_run_erasure($1, $2)"))
+        .bind(&run.tenant)
+        .bind(&run.id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    e.store.stage_erasure(&run, 200).await.unwrap();
+    assert_eq!(
+        e.store.erasure_status(&run).await.unwrap(),
+        Some(RunErasureState::Pending)
+    );
+
+    let role = format!("{schema}_payload_executor");
+    let design = include_str!("../../../docs/design/postgres.md");
+    let (_, section) = design.split_once("#### Payload executor grants").unwrap();
+    let (_, block) = section.split_once("```sql\n").unwrap();
+    let (grants, _) = block.split_once("```").unwrap();
+    let grants = grants
+        .replace("runtime.", &format!("{schema}."))
+        .replace("SCHEMA runtime ", &format!("SCHEMA {schema} "))
+        .replace("runtime_eraser", &role);
+    sqlx::raw_sql(&format!("CREATE ROLE {role}; {grants}"))
+        .execute(&e.pool)
+        .await
+        .unwrap();
     let set_role = format!("SET ROLE {role}");
     let role_pool = runtrell_postgres::pool_options()
         .after_connect(move |conn, _| {
@@ -1151,7 +1161,7 @@ async fn erasure_role_accepts_attempt_settled_at_reservation() {
     let eraser = PgStore::connect(role_pool.clone(), schema, Capacity::default())
         .await
         .unwrap();
-    let erased = eraser.erase_run(&run, &e.data, 200).await;
+    let erased = eraser.erase_staged_payloads(&run, &e.data).await;
     role_pool.close().await;
     sqlx::raw_sql(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
         .execute(&e.pool)
