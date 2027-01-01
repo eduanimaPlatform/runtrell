@@ -1200,7 +1200,7 @@ impl RunHandler for PendingHandler {
     }
 }
 
-async fn worker_storage_fixture() -> (PgStore, sqlx::PgPool, PgStore) {
+async fn worker_storage_fixture(acquire_timeout: Duration) -> (PgStore, sqlx::PgPool, PgStore) {
     let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
     let pool = runtrell_postgres::pool_options()
         .connect(&url)
@@ -1212,7 +1212,7 @@ async fn worker_storage_fixture() -> (PgStore, sqlx::PgPool, PgStore) {
         .unwrap();
     let control_pool = runtrell_postgres::pool_options()
         .max_connections(1)
-        .acquire_timeout(Duration::from_secs(1))
+        .acquire_timeout(acquire_timeout)
         .connect(&url)
         .await
         .unwrap();
@@ -1283,7 +1283,7 @@ impl Clock for ObservedWorkerClock {
 
 #[tokio::test]
 async fn worker_retries_transient_claim_and_renewal_until_confirmed_expiry() {
-    let (control, pool, store) = worker_storage_fixture().await;
+    let (control, pool, store) = worker_storage_fixture(Duration::from_secs(1)).await;
     let clock = TestClock::default();
     clock.set(1);
     let connection = pool.acquire().await.unwrap();
@@ -1376,7 +1376,7 @@ async fn worker_retries_transient_claim_and_renewal_until_confirmed_expiry() {
 #[tokio::test]
 async fn worker_releases_unsent_reservation_when_its_lease_expires() {
     for recorded in [false, true] {
-        let (control, pool, store) = worker_storage_fixture().await;
+        let (control, pool, store) = worker_storage_fixture(Duration::from_secs(1)).await;
         let clock = TestClock::default();
         clock.set(1);
         let (worker, stop, mut claims) = worker_with_pending_handler(control, clock.clone());
@@ -1460,7 +1460,7 @@ async fn worker_releases_unsent_reservation_when_its_lease_expires() {
 #[tokio::test]
 async fn worker_stops_on_permanent_claim_and_renewal_errors() {
     for close_after_claim in [false, true] {
-        let (control, pool, _store) = worker_storage_fixture().await;
+        let (control, pool, _store) = worker_storage_fixture(Duration::from_secs(1)).await;
         let clock = TestClock::default();
         clock.set(1);
         if !close_after_claim {
@@ -1995,8 +1995,12 @@ async fn periodic_rescan_recovers_a_missing_capacity_notification() {
 }
 
 async fn verify_capacity_wake(notify: bool) {
-    const WATCHDOG: Duration = Duration::from_secs(5);
-    const POLL: Duration = Duration::from_secs(10);
+    const WATCHDOG: Duration = Duration::from_secs(60);
+    let poll = if notify {
+        WATCHDOG * 2
+    } else {
+        Duration::from_secs(10)
+    };
     let mut fixture = capacity_worker_fixture(1, 1).await;
     let run = &fixture.runs[0];
     let claim = fixture
@@ -2053,7 +2057,7 @@ async fn verify_capacity_wake(notify: bool) {
         .unwrap();
 
     let started = tokio::time::Instant::now();
-    let (stop, worker) = fixture.start_worker(control, POLL);
+    let (stop, worker) = fixture.start_worker(control, poll);
     tokio::time::timeout_at(started + WATCHDOG, async {
         scans.recv().await.unwrap();
         scans.recv().await.unwrap();
@@ -2086,16 +2090,16 @@ async fn verify_capacity_wake(notify: bool) {
         tx.commit().await.unwrap();
     }
     let deadline = if notify {
-        started + POLL
+        started + poll
     } else {
-        tokio::time::Instant::now() + POLL + WATCHDOG
+        tokio::time::Instant::now() + poll + WATCHDOG
     };
     let ready = tokio::time::timeout_at(deadline, fixture.observed.recv())
         .await
         .expect("capacity release must wake the worker by notification or rescan");
     assert_eq!(ready.as_ref(), Some(run));
     fixture.handler.0.model.gate.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(WATCHDOG, async {
         while fixture.store.get(run).await.unwrap().state != RunState::Terminal(Terminal::Succeeded)
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2113,9 +2117,14 @@ async fn slow_model_load_does_not_repeatedly_restore_capacity_waiters() {
     const RUNS: usize = 64;
     const QUOTA: usize = 4;
     let mut fixture = capacity_worker_fixture(RUNS, QUOTA).await;
+    let (scanned, mut scans) = mpsc::channel(1);
     let control = PgStore::connect(
-        runtrell_postgres::pool_options()
-            .max_connections(2)
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_release(move |_, _| {
+                let _ = scanned.try_send(());
+                Box::pin(async { Ok(true) })
+            })
             .connect_with((*fixture.pool.connect_options()).clone())
             .await
             .unwrap(),
@@ -2126,19 +2135,18 @@ async fn slow_model_load_does_not_repeatedly_restore_capacity_waiters() {
     .unwrap();
     let (stop, worker) = fixture.start_worker(control, Duration::from_millis(25));
     let start = std::time::Instant::now();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        for tick in 2.. {
-            if fixture.handler.0.model.fake.requests.lock().unwrap().len() == RUNS {
-                break;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for batch in 0..RUNS.div_ceil(QUOTA) {
+            fixture.clock.set((batch + 2) as u64);
+            for _ in 0..QUOTA.min(RUNS - batch * QUOTA) {
+                fixture.observed.recv().await.unwrap();
             }
-            fixture.clock.set(tick);
-            // Ensure a held send outlasts several periodic rescans.
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let mut entered = 0;
-            while fixture.observed.try_recv().is_ok() {
-                entered += 1;
+            // Observe completed control transactions while all sends are held.
+            while scans.try_recv().is_ok() {}
+            for _ in 0..3 {
+                scans.recv().await.unwrap();
             }
-            fixture.handler.0.model.gate.add_permits(entered);
+            fixture.handler.0.model.gate.add_permits(QUOTA);
         }
         for run in &fixture.runs {
             while fixture.store.get(run).await.unwrap().state
@@ -2312,16 +2320,13 @@ async fn blocking_handler_poll_prevents_lease_renewal() {
             _: watch::Receiver<bool>,
         ) -> Result<WorkerYield> {
             self.started.send(claim).unwrap();
-            let _ = self
-                .release
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5));
+            let _ = self.release.lock().unwrap().recv();
             std::future::pending().await
         }
     }
 
-    let (control, control_pool, observer) = worker_storage_fixture().await;
+    let watchdog = Duration::from_secs(60);
+    let (control, _, observer) = worker_storage_fixture(watchdog).await;
     let clock = TestClock::default();
     clock.set(1);
     let (started, mut claims) = mpsc::unbounded_channel();
@@ -2350,13 +2355,42 @@ async fn blocking_handler_poll_prevents_lease_renewal() {
         )
         .await
     });
-    let claim = tokio::time::timeout(Duration::from_secs(2), claims.recv())
+    let claim = tokio::time::timeout(watchdog, claims.recv())
         .await
         .unwrap()
         .unwrap();
+    // Start a responsive handler after the blocked handler has entered its
+    // poll. A committed heartbeat for that later claim witnesses expiry of
+    // the earlier heartbeat interval, regardless of executor load.
+    let reference_clock = TestClock::default();
+    reference_clock.set(1);
+    let (reference_control, _, reference_store) = worker_storage_fixture(watchdog).await;
+    let (reference, reference_stop, mut reference_claims) =
+        worker_with_pending_handler(reference_control, reference_clock.clone());
+    let (reference_claim, reference_dropped) =
+        tokio::time::timeout(watchdog, reference_claims.recv())
+            .await
+            .unwrap()
+            .unwrap();
     clock.set(150);
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(control_pool.num_idle(), 1);
+    reference_clock.set(150);
+    let renewed = tokio::time::timeout(watchdog, async {
+        loop {
+            let owner = reference_store
+                .get(&reference_claim.run)
+                .await
+                .unwrap()
+                .owner
+                .unwrap();
+            if owner.lease_until > reference_claim.lease_until {
+                break owner;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the responsive worker must commit a heartbeat");
+
     assert_eq!(
         observer.get(&claim.run).await.unwrap().owner,
         Some(claim.clone())
@@ -2370,7 +2404,22 @@ async fn blocking_handler_poll_prevents_lease_renewal() {
     assert!(replacement.generation > claim.generation);
     stop.send(true).unwrap();
     release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), worker)
+    tokio::time::timeout(watchdog, worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    reference_stop.send(true).unwrap();
+    // The reference worker kept a fixed time during the takeover, so any
+    // subsequent heartbeat confirmed the same expiry.
+    reference_clock.set(renewed.lease_until);
+    assert!(
+        tokio::time::timeout(watchdog, reference_dropped)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    tokio::time::timeout(watchdog, reference)
         .await
         .unwrap()
         .unwrap()
@@ -2393,13 +2442,10 @@ async fn unreadable_unstarted_service_run_releases_its_queue_place() {
         .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
         .await
         .unwrap();
+    let mut spec = RunSpec::new("tenant", "unreadable", account, "input");
+    spec.transcript = TranscriptPolicy::PurgeOnFailure;
     let run = store
-        .start_service_in(
-            &mut tx,
-            RunSpec::new("tenant", "unreadable", account, "input"),
-            "source",
-            1,
-        )
+        .start_service_in(&mut tx, spec, "source", 1)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -2414,10 +2460,20 @@ async fn unreadable_unstarted_service_run_releases_its_queue_place() {
     .await
     .unwrap();
 
-    for now in [2, 3] {
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION {schema}.block_purge() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE check_violation; END $$;
+         CREATE TRIGGER block_purge BEFORE UPDATE ON {schema}.runs
+         FOR EACH ROW WHEN (NEW.transcript_purge IS NOT NULL)
+         EXECUTE FUNCTION {schema}.block_purge();"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    for now in [2, 3, 4] {
         assert!(store.claim_next("worker", now, 10).await.unwrap().is_none());
-        let state: serde_json::Value = sqlx::query_scalar(&format!(
-            "SELECT state FROM {schema}.runs WHERE (tenant,id)=($1,$2)"
+        let (state, spec, request, purged): (serde_json::Value, String, String, bool) = sqlx::query_as(&format!(
+            "SELECT state, spec->>'input', request_spec->>'input', transcript_purge IS NOT NULL FROM {schema}.runs WHERE (tenant,id)=($1,$2)"
         ))
         .bind(&run.tenant)
         .bind(&run.id)
@@ -2430,6 +2486,17 @@ async fn unreadable_unstarted_service_run_releases_its_queue_place() {
         );
         assert_eq!(store.queue_len().await.unwrap(), 0);
         assert_eq!(store.slot_count(OperationKind::Run).await.unwrap(), 0);
+        if now == 2 {
+            assert!(!purged);
+            sqlx::query(&format!("DROP TRIGGER block_purge ON {schema}.runs"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(spec, "");
+            assert_eq!(request, "");
+            assert!(purged);
+        }
     }
 }
 
@@ -2450,13 +2517,10 @@ async fn unreadable_started_run_releases_capacity_only_with_settled_effects() {
             .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
             .await
             .unwrap();
+        let mut spec = RunSpec::new("tenant", "unreadable", account, "input");
+        spec.transcript = TranscriptPolicy::PurgeOnTerminal;
         let run = store
-            .start_service_in(
-                &mut tx,
-                RunSpec::new("tenant", "unreadable", account, "input"),
-                "source",
-                1,
-            )
+            .start_service_in(&mut tx, spec, "source", 1)
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -2497,14 +2561,15 @@ async fn unreadable_started_run_releases_capacity_only_with_settled_effects() {
                 store.slot_count(OperationKind::Run).await.unwrap(),
                 usize::from(!settled)
             );
-            let persisted: bool = sqlx::query_scalar(&format!(
-                "SELECT settled FROM {schema}.attempts WHERE id=$1"
+            let (persisted, body): (bool, serde_json::Value) = sqlx::query_as(&format!(
+                "SELECT settled, request->'input' FROM {schema}.attempts WHERE id=$1"
             ))
             .bind(&operation.id)
             .fetch_one(&pool)
             .await
             .unwrap();
             assert_eq!(persisted, settled);
+            assert_eq!(body.is_null(), settled);
         }
     }
 }

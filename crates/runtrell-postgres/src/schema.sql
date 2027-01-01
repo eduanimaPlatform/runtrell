@@ -682,15 +682,17 @@ REVOKE ALL ON FUNCTION {{schema}}.lock_erasure_targets(text, text) FROM PUBLIC;
 
 CREATE FUNCTION {{schema}}.erased_run_spec_is_scrubbed(spec jsonb)
 RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
-    SELECT spec->>'input' IS NOT DISTINCT FROM ''
-       AND spec->>'config_version' IS NOT DISTINCT FROM ''
-       AND spec->>'purpose' IS NOT DISTINCT FROM ''
-       AND spec->>'validator' IS NOT DISTINCT FROM ''
-       AND spec->>'validator_version' IS NOT DISTINCT FROM ''
-       AND spec->'images' IS NOT DISTINCT FROM '[]'::jsonb
-       AND spec#>>'{continuation,instruction}' IS NOT DISTINCT FROM ''
-       AND COALESCE(spec->'phases', '[]') = '[]'
-       AND COALESCE(spec#>'{completion,output_schema}', 'null') = 'null'
+    SELECT COALESCE({{schema}}.service_run_spec_valid(spec)
+        AND spec - ARRAY['tenant','principal','request_key','account','session','parent'] =
+        '{
+            "input":"","images":[],"config_version":"","purpose":"","validator":"","validator_version":"",
+            "context_revision":0,"basis_revision":0,"deadline":null,"trigger":"Api","budget":"EndAccount",
+            "scheduling":{"priority":0,"weight":2},
+            "continuation":{"instruction":"","max_continuations":null},
+            "compaction":null,
+            "completion":{"mode":"final_submission","validation_tool":null,"output_schema":null,"provider_format":false},
+            "transcript":"retain","max_repeated_reads":null
+        }'::jsonb, false)
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.erased_run_spec_is_scrubbed(jsonb) FROM PUBLIC;
 
@@ -700,7 +702,7 @@ BEGIN
     UPDATE {{schema}}.runs r SET erasure = 'pending', spec = scrubbed_spec,
         request_spec = scrubbed_spec, owner = NULL, state = '{"Terminal":{"Cancelled":"erased"}}',
         checkpoint = NULL, transcript_purge = NULL, phase = NULL, cancel = NULL,
-        delivery = '"None"', output = NULL, receipt = NULL, completion = NULL
+        delivery = '"None"', output = NULL, receipt = NULL, completion = NULL, settlement_retry = NULL
     WHERE (r.tenant, r.id) = (target_tenant, target_id)
         AND r.erasure IS NULL AND r.state ? 'Terminal'
         AND r.stop IN ('"NotRequired"', '"Confirmed"')
@@ -743,52 +745,123 @@ END
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.ready_erasure_targets(text, text) FROM PUBLIC;
 
--- An erased attempt has one normalized accounting result. Check that
--- the control copy is gone and no payload remains in the retained result.
+-- Keep the typed accounting counters and prices. Raw response fields and
+-- provider receipt identities do not belong to an erased attempt.
+CREATE FUNCTION {{schema}}.erased_usage_is_scrubbed(usage jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT COALESCE(
+        usage - ARRAY['input','output','cached','reasoning','image_input','image_output',
+                      'cached_image_input','quantities','micro_usd','model','svg_usage',
+                      'price_evidence','unknown_reason','non_billable','issue','resource_expires_at_ms'] = '{}'
+        AND (NOT usage ? 'svg_usage' OR (
+            (usage->'svg_usage') - ARRAY['model','input','output','reasoning','total','reported',
+                                       'micro_usd','price','unknown_reason'] = '{}'
+            AND usage#>'{svg_usage,reported}' IS NOT DISTINCT FROM
+                {{schema}}.erase_svg_reported(usage->'svg_usage')
+        )), false)
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.erased_usage_is_scrubbed(jsonb) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.erased_attempt_is_scrubbed(a {{schema}}.attempts)
+RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT COALESCE(
+        -- Removing the classified columns also makes any new column fail
+        -- closed until its retention rule is part of this definition.
+        to_jsonb(a) - ARRAY['id','run','tenant','run_id','request','operation_key','attempt','state',
+            'result','external_id','settled','unknown_usage','retired','send_generation','send_count',
+            'replay_proof_generation','created_at','finished_at','usage_observations','unsettled_result',
+            'lookup_failure','recovery','body_admission','releases','approvals','superseded_by_outcome_retry',
+            'accepted_external_id','control_result','usage_receipt','send_worker'] = '{}'
+        AND a.settled
+        AND a.request - ARRAY['key','kind','reserve','quantities','price','pricing','attempt',
+                              'outcome_retry','timeout'] =
+            '{"target":"","version":"","account_binding":"","recovery_proof":null,"scope":null,"recovery_until":null}'::jsonb
+            || CASE WHEN a.request->>'kind' IN ('Model','Compaction') THEN '{"model_input_json":"null"}'::jsonb
+                    ELSE '{"input":null}'::jsonb END
+        AND a.unsettled_result IS NULL AND a.control_result IS NULL AND a.usage_receipt IS NULL
+        AND a.lookup_failure IS NULL AND a.body_admission IS NULL AND a.send_worker IS NULL
+        AND a.accepted_external_id IS NULL
+        AND CASE
+            WHEN a.result IS NULL THEN true
+            WHEN a.result ? 'Applied' THEN a.result = jsonb_build_object('Applied',
+                jsonb_build_object('output', NULL, 'physical_evidence', NULL, 'external_id', NULL,
+                                   'usage', a.result#>'{Applied,usage}'))
+                AND {{schema}}.erased_usage_is_scrubbed(a.result#>'{Applied,usage}')
+            WHEN a.result ? 'Failed' THEN a.result = jsonb_build_object('Failed',
+                jsonb_build_object('code', 'erased', 'physical_evidence', NULL, 'repair_hint', NULL,
+                                   'retry_after', NULL,
+                                   'usage', a.result#>'{Failed,usage}'))
+                AND {{schema}}.erased_usage_is_scrubbed(a.result#>'{Failed,usage}')
+            WHEN a.result ? 'Accepted' THEN a.result = '{"Accepted":{"external_id":""}}'
+            WHEN a.result ? 'Ambiguous' THEN
+                a.result - 'Ambiguous' = '{}'
+                AND (a.result->'Ambiguous') - ARRAY['reason','evidence'] = '{}'
+                AND a.result#>>'{Ambiguous,reason}' IN (
+                    'InteractiveInputRequired','TransportAfterPossibleWrite','ResponseLost','ResponseDecode',
+                    'ResponseByteLimit','ResponseIdentityUnverified','InvocationInterrupted',
+                    'ReceiptCommitUnconfirmed','RecoveryUnconfirmed')
+                AND (a.result#>'{Ambiguous,evidence}' IN (
+                    '"ProviderDiagnosticErased"','"InvocationStarted"','"DispatchRecorded"',
+                    '"ReceiptWriteAttempted"','"ReceiptObserved"')
+                    OR ((a.result#>'{Ambiguous,evidence}') - 'OperationBoundary' = '{}'
+                        AND (a.result#>'{Ambiguous,evidence,OperationBoundary}') - ARRAY['operation','attempt','boundary'] = '{}'
+                        AND a.result#>>'{Ambiguous,evidence,OperationBoundary,operation}' = a.id
+                        AND a.result#>'{Ambiguous,evidence,OperationBoundary,attempt}' = to_jsonb(a.attempt)
+                        AND a.result#>>'{Ambiguous,evidence,OperationBoundary,boundary}' IN (
+                            'CommitReplyLost','ReceiptUnverified','DispatchInterrupted')))
+            ELSE false
+        END
+        AND jsonb_typeof(a.usage_observations) = 'array'
+        AND NOT EXISTS (
+            SELECT FROM jsonb_array_elements(a.usage_observations) u
+            WHERE NOT {{schema}}.erased_usage_is_scrubbed(u)
+        )
+        AND (a.recovery IS NULL OR (
+            a.recovery - ARRAY['price','previous','settled','amount','at'] = '{"basis":""}'
+            AND {{schema}}.erased_usage_is_scrubbed(a.recovery->'previous')
+            AND {{schema}}.erased_usage_is_scrubbed(a.recovery->'settled')
+        ))
+        AND jsonb_typeof(a.approvals) = 'array'
+        AND NOT EXISTS (
+            SELECT FROM jsonb_array_elements(a.approvals) AS entries(entry)
+            WHERE (entry - ARRAY['request','decision','invalidated'] = '{}'
+                AND (entry->'request') - ARRAY['run','operation','generation','send_count','route_index'] =
+                    '{"id":"","target":"","input_digest":"","principal":"","catalog_revision":"",
+                      "route":{"name":"","timeout_ms":0,"escalate_on_timeout":false},"has_next":false,"deadline":0}'
+                AND entry->'decision' IN ('null','"AllowOnce"','"Deny"','{"Escalate":{"reason":""}}',
+                    '"Expired"','"Disconnected"','"Cancelled"','"Superseded"')) IS NOT TRUE
+        ), false)
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.erased_attempt_is_scrubbed({{schema}}.attempts) FROM PUBLIC;
+
 CREATE FUNCTION {{schema}}.run_erasure_copies_absent(target_tenant text, target_id text)
 RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT EXISTS (
         SELECT FROM {{schema}}.runs r
         WHERE (r.tenant, r.id) = (target_tenant, target_id)
+          AND to_jsonb(r) - ARRAY['handle','tenant','id','spec','request_spec','request_fingerprint',
+              'service_root','principal','request_key','account','session_id','parent_tenant','parent_id',
+              'schema','revision','sequence','generation','owner','owner_worker','owner_generation',
+              'lease_until','state','checkpoint','phase','cancel','stop','cleanup','settlement',
+              'settlement_retry','delivery','output','receipt','completion','erasure','transcript_purge'] = '{}'
           AND r.owner IS NULL
+          AND r.state = '{"Terminal":{"Cancelled":"erased"}}'
           AND r.stop IN ('"NotRequired"','"Confirmed"')
           AND r.cleanup IN ('"NotRequired"','"Confirmed"')
           AND r.settlement IN ('"NotRequired"','"Confirmed"')
+          AND r.delivery = '"None"'
           AND {{schema}}.erased_run_spec_is_scrubbed(r.spec)
-          AND {{schema}}.erased_run_spec_is_scrubbed(r.request_spec)
-          AND COALESCE(r.checkpoint, 'null') = 'null'
-          AND COALESCE(r.phase, 'null') = 'null'
-          AND COALESCE(r.output, 'null') = 'null'
-          AND COALESCE(r.receipt, 'null') = 'null'
+          AND r.request_spec = r.spec
+          AND r.checkpoint IS NULL AND r.phase IS NULL AND r.output IS NULL AND r.receipt IS NULL
+          AND r.cancel IS NULL AND r.completion IS NULL AND r.transcript_purge IS NULL
+          AND r.settlement_retry IS NULL
     ) AND NOT EXISTS (
         SELECT FROM {{schema}}.executions e WHERE (e.tenant, e.run_id) = (target_tenant, target_id)
     ) AND NOT EXISTS (
         SELECT FROM {{schema}}.attempts a
-        WHERE (a.tenant, a.run_id) = (target_tenant, target_id) AND (
-            NOT a.settled OR COALESCE(a.request->'input', 'null') <> 'null'
-            OR COALESCE(a.request->'model_input_json', '"null"') <> '"null"'
-            OR COALESCE(a.unsettled_result, 'null') <> 'null'
-            OR COALESCE(a.control_result, 'null') <> 'null'
-            OR EXISTS (SELECT FROM {{schema}}.late_results l WHERE l.operation = a.id)
-            OR EXISTS (
-                SELECT FROM (VALUES (a.result)) AS c(result)
-                WHERE coalesce(c.result#>'{Applied,output}', 'null') <> 'null'
-                   OR coalesce(c.result#>'{Applied,physical_evidence}', 'null') <> 'null'
-                   OR coalesce(c.result#>'{Applied,external_id}', 'null') <> 'null'
-                   OR coalesce(c.result#>'{Failed,physical_evidence}', 'null') <> 'null'
-                   OR coalesce(c.result#>'{Failed,repair_hint}', 'null') <> 'null'
-                   OR coalesce(c.result#>'{Failed,provider_diagnostic}', 'null') <> 'null'
-                   OR coalesce(c.result#>>'{Failed,code}', 'erased') <> 'erased'
-                   OR coalesce(c.result#>>'{Accepted,external_id}', '') <> ''
-                   OR c.result#>'{Ambiguous,evidence,Provider}' IS NOT NULL
-                   OR EXISTS (
-                       SELECT FROM (VALUES (c.result#>'{Applied,usage,svg_usage}'),
-                                           (c.result#>'{Failed,usage,svg_usage}')) AS evidence(svg)
-                       WHERE jsonb_typeof(evidence.svg) = 'object'
-                         AND evidence.svg->'reported' IS DISTINCT FROM {{schema}}.erase_svg_reported(evidence.svg)
-                   )
-            )
-        )
+        WHERE (a.tenant, a.run_id) = (target_tenant, target_id)
+          AND (NOT {{schema}}.erased_attempt_is_scrubbed(a)
+               OR EXISTS (SELECT FROM {{schema}}.late_results l WHERE l.operation = a.id))
     ) AND NOT EXISTS (
         SELECT FROM {{schema}}.owner_receipts o
         WHERE (o.receipt#>>'{run,tenant}', o.receipt#>>'{run,id}') = (target_tenant, target_id)

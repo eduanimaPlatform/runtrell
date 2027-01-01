@@ -1314,6 +1314,8 @@ pub struct ProviderDiagnostic {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AmbiguityEvidence {
     Provider(ProviderDiagnostic),
+    /// A Provider outcome whose diagnostic has been erased.
+    ProviderDiagnosticErased,
     InvocationStarted,
     DispatchRecorded,
     ReceiptWriteAttempted,
@@ -1570,12 +1572,9 @@ impl ExternalResult {
     #[doc(hidden)]
     pub fn clear_ambiguity_diagnostic(&mut self) {
         if let Self::Ambiguous(outcome) = self
-            && let AmbiguityEvidence::Provider(diagnostic) = &mut outcome.evidence
+            && matches!(outcome.evidence, AmbiguityEvidence::Provider(_))
         {
-            diagnostic.provider_type = None;
-            diagnostic.provider_code = None;
-            diagnostic.provider_param = None;
-            diagnostic.request_id = None;
+            outcome.evidence = AmbiguityEvidence::ProviderDiagnosticErased;
         }
     }
 

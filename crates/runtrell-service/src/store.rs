@@ -75,9 +75,11 @@ impl Store {
         ))
         .execute(&pool)
         .await?;
-        sqlx::query(&format!("SELECT 1 FROM {schema}.service_events LIMIT 0"))
-            .execute(&pool)
-            .await?;
+        sqlx::query(&format!(
+            "SELECT * FROM {schema}.owned_service_events('', '', '', '', NULL) LIMIT 0"
+        ))
+        .execute(&pool)
+        .await?;
         Ok(Self {
             pool,
             runtime,
@@ -179,57 +181,48 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) async fn status(&self, handle: &RunHandle) -> Result<RunStatus, Failure> {
-        let row = sqlx::query(&format!(
-            "SELECT r.id AS run_id, event.sequence, r.completion,
-                    {schema}.service_snapshot(r.state, r.cancel, r.stop, r.cleanup, r.settlement) AS snapshot
-             FROM {schema}.runs r
-             JOIN {schema}.service_events event ON (event.tenant, event.run_id) = (r.tenant, r.id)
-             WHERE r.tenant=$1 AND r.id=$2 ORDER BY event.sequence DESC LIMIT 1",
-            schema = self.schema
-        ))
-        .bind(&handle.tenant)
-        .bind(&handle.id)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Kind::NotFound)?;
+    pub(crate) async fn status(
+        &self,
+        caller: &Caller,
+        handle: &RunHandle,
+    ) -> Result<RunStatus, Failure> {
+        let row = sqlx::query(&self.event_query())
+            .bind(&handle.tenant)
+            .bind(&handle.id)
+            .bind(&caller.principal)
+            .bind(&caller.request_source)
+            .bind(None::<i64>)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Kind::NotFound)?;
         status_from_row(&row)
+    }
+
+    fn event_query(&self) -> String {
+        format!(
+            "SELECT * FROM {}.owned_service_events($1,$2,$3,$4,$5)",
+            self.schema
+        )
     }
 
     pub(crate) async fn events(
         &self,
+        caller: &Caller,
         handle: &RunHandle,
         after: u64,
     ) -> Result<Vec<RunEvent>, Failure> {
         let after = i64::try_from(after).map_err(|_| Kind::Cursor)?;
-        let rows = sqlx::query(&format!(
-            "WITH retained AS (
-                SELECT run_id, sequence, snapshot FROM {schema}.service_events WHERE tenant=$1 AND run_id=$2
-             ), bounds AS (
-                SELECT min(sequence) AS first, max(sequence) AS last FROM retained
-             )
-             SELECT first, last, event.run_id, event.sequence,
-                    COALESCE(event.snapshot, {schema}.service_snapshot(
-                        r.state, r.cancel, r.stop, r.cleanup, r.settlement
-                    )) AS snapshot,
-                    CASE WHEN event.snapshot IS NULL AND r.state->'Terminal' ? 'Succeeded'
-                         THEN r.completion END AS completion
-             FROM bounds
-             LEFT JOIN {schema}.runs r ON r.tenant=$1 AND r.id=$2
-             LEFT JOIN LATERAL (
-                SELECT run_id, sequence, snapshot FROM retained WHERE sequence > $3 ORDER BY sequence LIMIT 64
-             ) event ON true ORDER BY event.sequence",
-            schema = self.schema
-        ))
-        .bind(&handle.tenant)
-        .bind(&handle.id)
-        .bind(after)
-        .fetch_all(&self.pool)
-        .await?;
-        let first: i64 = rows[0]
-            .try_get::<Option<_>, _>("first")?
-            .ok_or(Kind::NotFound)?;
-        let last: i64 = rows[0].try_get("last")?;
+        let rows = sqlx::query(&self.event_query())
+            .bind(&handle.tenant)
+            .bind(&handle.id)
+            .bind(&caller.principal)
+            .bind(&caller.request_source)
+            .bind(after)
+            .fetch_all(&self.pool)
+            .await?;
+        let bounds = rows.first().ok_or(Kind::NotFound)?;
+        let first: i64 = bounds.try_get("first")?;
+        let last: i64 = bounds.try_get("last")?;
         if after < first - 1 || after > last {
             return Err(Kind::Cursor.into());
         }

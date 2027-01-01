@@ -266,6 +266,9 @@ impl PgStore {
             for value in attempts {
                 let mut op = decode_operation(value)?;
                 op.request.input = Value::Null;
+                op.request.extension = None;
+                op.request.provider_quota_group = None;
+                op.body_admission = None;
                 op.request.target.clear();
                 op.request.version.clear();
                 op.request.account_binding.clear();
@@ -278,11 +281,12 @@ impl PgStore {
                 // control copy is only needed while the operation is live.
                 op.result_metadata_only = false;
                 for usage in &mut op.usage_observations {
-                    usage.clear_transcript();
+                    scrub_usage(usage);
                 }
                 if let Some(recovery) = &mut op.recovery {
-                    recovery.previous.clear_transcript();
-                    recovery.settled.clear_transcript();
+                    recovery.basis.clear();
+                    scrub_usage(&mut recovery.previous);
+                    scrub_usage(&mut recovery.settled);
                 }
                 op.unsettled_result = None;
                 op.usage_receipt = None;
@@ -308,7 +312,7 @@ impl PgStore {
                 }
                 self.update_attempt(
                     tx,
-                    "request,result,usage_observations,recovery,control_result,usage_receipt,send_worker,unsettled_result,lookup_failure,accepted_external_id,approvals".split(','),
+                    "request,result,usage_observations,recovery,control_result,usage_receipt,send_worker,unsettled_result,lookup_failure,accepted_external_id,approvals,body_admission".split(','),
                     encode_operation(&op)?,
                 )
                 .await?;
@@ -425,7 +429,7 @@ fn scrub_spec(spec: &RunSpec) -> RunSpec {
 fn scrub_result(result: ExternalResult) -> ExternalResult {
     match result {
         ExternalResult::Applied { mut usage, .. } => {
-            usage.clear_transcript();
+            scrub_usage(&mut usage);
             ExternalResult::Applied {
                 physical_evidence: None,
                 output: Value::Null,
@@ -434,7 +438,7 @@ fn scrub_result(result: ExternalResult) -> ExternalResult {
             }
         }
         ExternalResult::Failed { mut usage, .. } => {
-            usage.clear_transcript();
+            scrub_usage(&mut usage);
             ExternalResult::Failed {
                 physical_evidence: None,
                 code: "erased".into(),
@@ -452,4 +456,9 @@ fn scrub_result(result: ExternalResult) -> ExternalResult {
             ambiguous
         }
     }
+}
+
+fn scrub_usage(usage: &mut Usage) {
+    usage.clear_transcript();
+    usage.provider_allowance = None;
 }

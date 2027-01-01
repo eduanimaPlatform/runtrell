@@ -21,6 +21,11 @@ const UNFINISHED: &str = "(NOT (r.state ? 'Terminal') OR r.stop IN ('\"Pending\"
 const ELIGIBLE: &str =
     "r.erasure IS NULL AND (r.lease_until IS NULL OR r.lease_until <= $1::text::numeric)
     AND (r.cancel IS NOT NULL OR r.state->>'Waiting' IS DISTINCT FROM $2)";
+// A failed purge never holds a Run permit. This predicate is independent of
+// dispatch eligibility and capacity, and remains true until cleanup commits.
+const UNREADABLE_PURGE_PENDING: &str = "r.erasure IS NULL AND r.transcript_purge IS NULL
+    AND r.state = '{\"Terminal\":{\"Failed\":\"invalid_stored_specification\"}}'
+    AND (r.spec->>'transcript' IN ('retain', 'purge_on_success')) IS NOT TRUE";
 pub(crate) const SERVICE_READY_CHANNEL: &str = "runtrell_service_ready";
 
 // Count both physical holders and leased retries that have not yet attempted
@@ -96,6 +101,97 @@ impl PgStore {
             self.remove_queue(conn, &engine::key(run)).await?;
         }
         Ok(closed)
+    }
+
+    async fn purge_unreadable_service_run(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        run: &RunHandle,
+    ) -> Result<()> {
+        let schema = &self.schema;
+        let mut purge = tx
+            .begin()
+            .await
+            .map_err(|e| storage("transcript purge", e))?;
+        let result = async {
+            let row: Option<Value> = sqlx::query_scalar(&format!(
+                "SELECT to_jsonb(r) FROM {schema}.runs r
+                 WHERE (r.tenant,r.id)=($1,$2) AND {UNREADABLE_PURGE_PENDING}
+                 FOR UPDATE SKIP LOCKED"
+            ))
+            .bind(&run.tenant)
+            .bind(&run.id)
+            .fetch_optional(&mut *purge)
+            .await
+            .map_err(|e| storage("transcript purge", e))?;
+            let Some(row) = row else { return Ok(false) };
+            let mut spec =
+                serde_json::from_value::<RunSpec>(row["spec"].clone()).unwrap_or_else(|_| {
+                    // The generated columns preserve routing identity even
+                    // when the behavioral fields cannot be deserialized.
+                    let mut spec = RunSpec::new(
+                        &run.tenant,
+                        row["request_key"].as_str().unwrap_or_default(),
+                        row["account"].as_str().unwrap_or_default().into(),
+                        "",
+                    );
+                    spec.principal = row["principal"].as_str().unwrap_or_default().into();
+                    spec.session = row["session_id"].as_str().map(str::to_owned);
+                    spec.parent = match (row["parent_tenant"].as_str(), row["parent_id"].as_str()) {
+                        (Some(tenant), Some(id)) => Some(RunHandle {
+                            tenant: tenant.into(),
+                            id: id.into(),
+                        }),
+                        _ => None,
+                    };
+                    spec
+                });
+            spec.transcript = match spec.transcript {
+                TranscriptPolicy::PurgeOnFailure => TranscriptPolicy::PurgeOnFailure,
+                _ => TranscriptPolicy::PurgeOnTerminal,
+            };
+            let request = serde_json::from_value::<RunSpec>(row["request_spec"].clone())
+                .unwrap_or_else(|_| spec.clone());
+            sqlx::query(&format!(
+                "UPDATE {schema}.runs SET spec=$3, request_spec=$4 WHERE (tenant,id)=($1,$2)"
+            ))
+            .bind(&run.tenant)
+            .bind(&run.id)
+            .bind(json!(spec))
+            .bind(json!(request))
+            .execute(&mut *purge)
+            .await
+            .map_err(|e| storage("transcript purge", e))?;
+            self.write_scoped(&mut purge, Scope::Run(run, Mode::Bare), |state| {
+                // Use the usual terminal transcript purge and its readiness
+                // checks. The revision change makes this Run a purge candidate.
+                get_mut(state, run)?.revision += 1;
+                Ok(())
+            })
+            .await?;
+            let done = sqlx::query_scalar(&format!(
+                "SELECT transcript_purge IS NOT NULL FROM {schema}.runs WHERE (tenant,id)=($1,$2)"
+            ))
+            .bind(&run.tenant)
+            .bind(&run.id)
+            .fetch_one(&mut *purge)
+            .await
+            .map_err(|e| storage("transcript purge", e))?;
+            Ok::<bool, Error>(done)
+        }
+        .await;
+        if matches!(result, Ok(true)) {
+            purge
+                .commit()
+                .await
+                .map_err(|e| storage("transcript purge", e))?;
+        } else {
+            purge
+                .rollback()
+                .await
+                .map_err(|e| storage("transcript purge", e))?;
+        }
+        Ok(())
     }
 
     /// Stage a root Run in a trusted host transaction. The execution-service
@@ -246,6 +342,20 @@ impl PgStore {
                 .map_err(|e| storage("service dispatch", e))?;
             return Ok(None);
         }
+        let pending: Vec<(String, String)> = sqlx::query_as(&format!(
+            "SELECT r.tenant,r.id FROM {0}.runs r JOIN {0}.service_runs s
+             ON (s.tenant,s.run_id)=(r.tenant,r.id) WHERE {UNREADABLE_PURGE_PENDING}
+             ORDER BY r.tenant,r.id",
+            self.schema
+        ))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| storage("transcript purge candidates", e))?;
+        let retried_purge = !pending.is_empty();
+        for (tenant, id) in pending {
+            self.purge_unreadable_service_run(&mut tx, &RunHandle { tenant, id })
+                .await?;
+        }
         let ready = readiness(&self.schema);
         let candidates: Vec<(String, String)> = sqlx::query_as(&format!(
             "WITH lanes AS (
@@ -331,6 +441,9 @@ impl PgStore {
                 storage("service candidate specification", error);
                 let closed = self.close_unreadable_service_run(&mut pick, &run).await?;
                 closed_candidate |= closed;
+                if closed {
+                    self.purge_unreadable_service_run(&mut pick, &run).await?;
+                }
                 tracing::warn!(target: "runtrell_postgres::service", run_id = %run.id, closed,
                     "invalid stored Run specification");
                 pick.commit()
@@ -376,7 +489,7 @@ impl PgStore {
             self.commit(tx).await?;
             return Ok(Some(claim));
         }
-        if closed_candidate {
+        if closed_candidate || retried_purge {
             self.commit(tx).await?;
         } else {
             tx.rollback()

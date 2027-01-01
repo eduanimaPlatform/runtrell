@@ -1135,9 +1135,15 @@ impl PgStore {
                 attempt.clear_transcript();
             }
             let request = state.requests.get_mut(key).ok_or(Error::Storage)?;
-            let fingerprint = run
-                .phase_request_digest()
-                .map_or_else(|| digest(&json!(request)), str::to_owned);
+            let fingerprint = sqlx::query_scalar(&format!(
+                "SELECT request_fingerprint FROM {}.runs WHERE (tenant,id)=($1,$2)",
+                self.schema
+            ))
+            .bind(&run.handle.tenant)
+            .bind(&run.handle.id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| storage("transcript purge fingerprint", e))?;
             request.clear_transcript();
             run.purge_transcript(fingerprint, None);
         }

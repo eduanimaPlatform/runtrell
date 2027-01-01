@@ -5,14 +5,15 @@
 ## 0.13.0-rc.28
 
 - Use checked PostgreSQL functions for admission, cancellation, Run erasure
-  and budget account creation. Restricted admission logins read status and
-  events. Access to request and result bodies goes through the authorized
-  service functions.
+  and budget account creation. Restricted admission logins use ownership-checked
+  functions to read Run status, events and results.
 - Stage Run erasure with the worker role and confirm it with the payload
   executor role. Confirmation checks that stored payload copies have been
-  removed and preserves normalized accounting results.
+  removed and preserves normalized accounting results, including attempts settled
+  at the reserved amount.
 - Identify an unreadable Run in dispatch diagnostics. Release its queue place
-  and Run permits when the saved work records establish that it is safe.
+  and Run permits when the saved work records establish that it is safe. Apply
+  the configured transcript purge and retry incomplete cleanup without a Run permit.
 - When closing a reservation after the usage window, retain observations marked
   `UsageIssue::Invalid` for audit and exclude them from the charge, including
   any attached SVG author usage.

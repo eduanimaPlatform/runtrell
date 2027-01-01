@@ -333,7 +333,10 @@ terminal Run tree in `run_erasure_requests`. A trusted worker calls
 executor calls `PgStore::erase_staged_payloads` with the root and all external
 payload backends. It reads the saved list, deletes the payloads and passes the
 same list to `finish_run_erasure`. The function also checks the stored SQL
-copies, including control results and the redactable fields of owner receipts.
+copies, including attempt request fields, all result copies and the redactable
+fields of owner receipts. New Run or attempt columns must be classified in
+this check before a staged erasure can complete. A Provider ambiguity retains
+its reason and an erased diagnostic marker.
 Hosts with SQL payloads can enforce their deletion as part of the marker update.
 The payload executor reports deletion from any external store. Retry an incomplete request with the same root. The erasure marker
 becomes `pending` when SQL scrubbing is staged and `done` after payload deletion.
@@ -343,7 +346,10 @@ the Run and release the queue and Run permits after locking the row and
 confirming that delivery, stop, cleanup and settlement are resolved, any
 attempts are settled without outstanding evidence, and any executions are
 reclaimed. A child Run or a permit other than the Run's lifetime permit blocks
-closure. Closure preserves saved results and accounting records.
+closure. Closure preserves accounting records. When the failure policy calls for a
+transcript purge, dispatch applies the same purge as normal terminal writes.
+If the purge cannot commit, subsequent scans retry it independently of Run
+capacity.
 
 Workers are trusted to write execution and accounting state within the schema.
 Worker IDs and generations distinguish concurrent claims. Use separate schemas
@@ -358,7 +364,7 @@ USAGE (sequence usage). Parentheses restrict a grant to the listed columns.
 | Object | Admission | Worker | Payload executor | Owner |
 |---|---|---|---|---|
 | schema_config | S | S | S | all |
-| runs | S(tenant id state cancel stop cleanup settlement completion) | S,I(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge request_fingerprint),U(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge) | - | all |
+| runs | - | S,I(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge request_fingerprint),U(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge) | - | all |
 | sessions | - | S,I,U | - | all |
 | budget_accounts | - | S,I,U | - | all |
 | attempts | - | S,I,U | - | all |
@@ -380,7 +386,7 @@ USAGE (sequence usage). Parentheses restrict a grant to the listed columns.
 | service_admission_gate | - | - | - | all |
 | run_erasure_requests | - | S | - | all |
 | service_admissions | - | - | - | all |
-| service_events | S | - | - | all |
+| service_events | - | - | - | all |
 
 #### Function execute privileges
 
@@ -406,6 +412,8 @@ PostgreSQL invokes trigger functions through installed triggers.
 | ready_erasure_targets | - | - | yes | yes |
 | run_erasure_copies_absent | - | - | - | yes |
 | erased_run_spec_is_scrubbed | - | - | - | yes |
+| erased_usage_is_scrubbed | - | - | - | yes |
+| erased_attempt_is_scrubbed | - | - | - | yes |
 | unresolved_restore_runs | - | - | - | yes |
 | finish_run_erasure | - | - | yes | yes |
 | service_snapshot | yes | yes | yes | yes |
@@ -413,6 +421,7 @@ PostgreSQL invokes trigger functions through installed triggers.
 | admit_run | yes | - | - | yes |
 | owned_service_admission | yes | - | - | yes |
 | owned_service_result_run | yes | - | - | yes |
+| owned_service_events | yes | - | - | yes |
 | owns_service_run | - | - | - | yes |
 | request_service_erasure | yes | - | - | yes |
 | clear_run_spec_transcript | - | - | - | yes |
@@ -423,14 +432,13 @@ PostgreSQL invokes trigger functions through installed triggers.
 
 ```sql
 GRANT USAGE ON SCHEMA runtime TO runtime_api;
-GRANT SELECT ON runtime.schema_config, runtime.service_events TO runtime_api;
-GRANT SELECT (tenant, id, state, cancel, stop, cleanup, settlement, completion)
-    ON runtime.runs TO runtime_api;
+GRANT SELECT ON runtime.schema_config TO runtime_api;
 GRANT EXECUTE ON FUNCTION
     runtime.admit_run(jsonb,jsonb,text,text,text,text,text,text,numeric),
     runtime.cancel_run(text,text,text,text),
     runtime.owned_service_admission(text,text,text,text),
     runtime.owned_service_result_run(text,text,text,text),
+    runtime.owned_service_events(text,text,text,text,bigint),
     runtime.request_service_erasure(text,text,text,text) TO runtime_api;
 ```
 

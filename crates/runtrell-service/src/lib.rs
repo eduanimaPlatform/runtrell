@@ -322,10 +322,10 @@ impl<P: Policy> Service<P> {
     }
 
     async fn status(&self, headers: &HeaderMap, reference: RunRef) -> Result<RunStatus, Failure> {
-        let (_, handle, _) = self
+        let (caller, handle, _) = self
             .owned(headers, Action::Status, &reference.run_id)
             .await?;
-        self.store.status(&handle).await
+        self.store.status(&caller, &handle).await
     }
 
     async fn cancel(&self, headers: &HeaderMap, reference: RunRef) -> Result<RunStatus, Failure> {
@@ -333,7 +333,7 @@ impl<P: Policy> Service<P> {
             .owned(headers, Action::Cancel, &reference.run_id)
             .await?;
         self.store.cancel(&caller, &handle).await?;
-        self.store.status(&handle).await
+        self.store.status(&caller, &handle).await
     }
 
     async fn result(&self, headers: &HeaderMap, reference: RunRef) -> Result<RunResult, Failure> {
@@ -358,7 +358,7 @@ impl<P: Policy> Service<P> {
             input_revision: admission.input_revision,
             configuration_revision: record.spec.config_version,
             artifacts,
-            terminal_status: Some(self.store.status(&handle).await?),
+            terminal_status: Some(self.store.status(&caller, &handle).await?),
         })
     }
 
@@ -367,9 +367,9 @@ impl<P: Policy> Service<P> {
         headers: HeaderMap,
         request: WatchRequest,
     ) -> Result<EventStream, Failure> {
-        let (_, handle, _) = self.owned(&headers, Action::Watch, &request.run_id).await?;
+        let (caller, handle, _) = self.owned(&headers, Action::Watch, &request.run_id).await?;
         let mut after = request.after_sequence;
-        let mut batch = self.store.events(&handle, after).await?;
+        let mut batch = self.store.events(&caller, &handle, after).await?;
         let service = self.clone();
         Ok(Box::pin(async_stream::try_stream! {
             loop {
@@ -381,8 +381,8 @@ impl<P: Policy> Service<P> {
                 if empty {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                let (_, handle, _) = service.owned(&headers, Action::Watch, &request.run_id).await?;
-                batch = service.store.events(&handle, after).await?;
+                let (caller, handle, _) = service.owned(&headers, Action::Watch, &request.run_id).await?;
+                batch = service.store.events(&caller, &handle, after).await?;
             }
         }))
     }

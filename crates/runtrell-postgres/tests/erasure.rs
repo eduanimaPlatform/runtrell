@@ -445,6 +445,70 @@ async fn erases_all_database_bodies_and_payloads_preserving_accounting_and_refus
 }
 
 #[tokio::test]
+async fn restore_requires_classification_of_new_erased_attempt_columns() {
+    let e = env().await;
+    let (_, run, claim) = run(&e, "column-inventory").await;
+    let operation = e
+        .store
+        .begin(
+            &claim,
+            DispatchRequest::new(
+                "fixture",
+                OperationKind::Tool,
+                "fixture",
+                Value::Null,
+                Amount::new(1, 1),
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+    e.store.mark_sent(&claim, &operation.id, 2).await.unwrap();
+    e.store
+        .record(
+            &claim,
+            &operation.id,
+            ExternalResult::Applied {
+                physical_evidence: None,
+                output: Value::Null,
+                usage: Usage::measured(0, 0, 0),
+                external_id: None,
+            },
+            3,
+        )
+        .await
+        .unwrap();
+    finish(&e, &claim).await;
+    e.store.erase_run(&run, &e.data, 200).await.unwrap();
+    let count = format!(
+        "SELECT count(*) FROM {}.unresolved_restore_runs()",
+        e.schema
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(&count)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap(),
+        0
+    );
+
+    sqlx::query(&format!(
+        "ALTER TABLE {}.attempts ADD COLUMN unclassified text",
+        e.schema
+    ))
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(&count)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn active_reserved_unknown_and_live_owner_runs_are_unchanged_on_refusal() {
     let _outcomes = runtrell::test_outcomes::guard();
     for mode in ["running", "reserved", "unknown", "live-owner", "execution"] {
@@ -1109,7 +1173,15 @@ async fn erasure_role_accepts_attempt_settled_at_reservation() {
     let original = e.store.begin(&c, request.clone(), 0).await.unwrap();
     e.store.mark_sent(&c, &original.id, 1).await.unwrap();
     let ambiguity = ExternalResult::ambiguous(
-        AmbiguityEvidence::DispatchRecorded,
+        AmbiguityEvidence::Provider(ProviderDiagnostic {
+            phase: ProviderFailurePhase::Send,
+            send_certainty: ProviderSendCertainty::Unknown,
+            http_status: None,
+            provider_type: None,
+            provider_code: None,
+            provider_param: None,
+            request_id: None,
+        }),
         AmbiguityReason::RecoveryUnconfirmed,
     );
     e.store

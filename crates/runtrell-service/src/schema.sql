@@ -166,6 +166,38 @@ END
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.owned_service_result_run(text, text, text, text) FROM PUBLIC;
 
+-- A null cursor selects the current status. A cursor reads one retained page.
+CREATE FUNCTION {{schema}}.owned_service_events(
+    target_tenant text, target_id text, owner_principal text, owner_source text, after_sequence bigint
+) RETURNS TABLE(first bigint, last bigint, run_id text, sequence bigint, snapshot jsonb, completion text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    WITH retained AS (
+        SELECT e.run_id, e.sequence, e.snapshot
+        FROM {{schema}}.service_events e
+        JOIN {{schema}}.service_admissions a USING (tenant, run_id)
+        WHERE (a.tenant, a.run_id, a.principal, a.request_source) =
+              (target_tenant, target_id, owner_principal, owner_source)
+    ), bounds AS (
+        SELECT min(e.sequence) AS first, max(e.sequence) AS last FROM retained e
+    )
+    SELECT b.first, b.last, event.run_id, event.sequence,
+           CASE WHEN after_sequence IS NOT NULL AND event.snapshot IS NOT NULL THEN event.snapshot
+                ELSE {{schema}}.service_snapshot(r.state, r.cancel, r.stop, r.cleanup, r.settlement)
+           END,
+           CASE WHEN after_sequence IS NULL OR (event.snapshot IS NULL AND r.state->'Terminal' ? 'Succeeded')
+                THEN r.completion END
+    FROM bounds b
+    JOIN {{schema}}.runs r ON (r.tenant, r.id) = (target_tenant, target_id)
+    LEFT JOIN LATERAL (
+        SELECT e.run_id, e.sequence, e.snapshot FROM retained e
+        WHERE (after_sequence IS NULL AND e.sequence = b.last) OR e.sequence > after_sequence
+        ORDER BY e.sequence LIMIT 64
+    ) event ON true
+    WHERE b.first IS NOT NULL
+    ORDER BY event.sequence
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.owned_service_events(text, text, text, text, bigint) FROM PUBLIC;
+
 CREATE FUNCTION {{schema}}.request_service_erasure(
     target_tenant text, target_id text, owner_principal text, owner_source text
 ) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$

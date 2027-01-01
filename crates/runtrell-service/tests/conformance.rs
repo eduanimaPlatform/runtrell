@@ -383,6 +383,34 @@ async fn admission_pool(owner: &sqlx::PgPool, role: &str) -> sqlx::PgPool {
         .unwrap()
 }
 
+async fn connect_as_login(owner: &sqlx::PgPool, role: &str) -> sqlx::PgPool {
+    let password: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(owner)
+        .await
+        .unwrap();
+    // The roles are fixed test identifiers, and the password is generated as hex.
+    sqlx::query(&format!("ALTER ROLE {role} PASSWORD '{password}'"))
+        .execute(owner)
+        .await
+        .expect("set fixture login password");
+    let pool = runtrell_postgres::pool_options()
+        .connect_with(
+            (*owner.connect_options())
+                .clone()
+                .username(role)
+                .password(&password),
+        )
+        .await
+        .expect("connect with fixture login");
+    let identity: (String, String) =
+        sqlx::query_as("SELECT session_user::text, current_user::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(identity, (role.to_owned(), role.to_owned()));
+    pool
+}
+
 const POSTGRES_DESIGN: &str = include_str!("../../../docs/design/postgres.md");
 
 async fn grant_documented_role(
@@ -1974,8 +2002,8 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
     .unwrap();
     grant_admission(&pool, schema, "direct_reception").await;
     grant_admission(&pool, schema, "reception_rights").await;
-    let direct = admission_pool(&pool, "direct_reception").await;
-    let api_pool = admission_pool(&pool, "inherited_reception").await;
+    let direct = connect_as_login(&pool, "direct_reception").await;
+    let api_pool = connect_as_login(&pool, "inherited_reception").await;
     for column in ["spec", "request_spec", "checkpoint", "output"] {
         let readable: bool = sqlx::query_scalar(
             "SELECT has_column_privilege('admission_login_contract.runs',$1,'SELECT')",
@@ -2020,6 +2048,7 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         ("UPDATE (completion)", "runs", "reception_rights", &api_pool),
         ("SELECT (spec)", "runs", "direct_reception", &direct),
         ("SELECT", "service_admissions", "extra_rights", &api_pool),
+        ("SELECT", "service_events", "extra_rights", &api_pool),
         (
             "INSERT (snapshot)",
             "service_events",
@@ -2141,7 +2170,10 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
         .await
         .unwrap();
-    sqlx::query("SELECT count(*) FROM admission_login_contract.runs")
+    sqlx::query(
+        "SELECT * FROM admission_login_contract.owned_service_events('tenant',$1,'principal','source',NULL)"
+    )
+        .bind(&direct_run.run_id)
         .execute(&mut *stale)
         .await
         .unwrap();
@@ -2160,6 +2192,17 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         ("tenant", "principal", "other"),
     ] {
         for login in [&direct, &api_pool] {
+            let visible: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM admission_login_contract.owned_service_events($1,$2,$3,$4,0)",
+            )
+            .bind(tenant)
+            .bind(&handle.id)
+            .bind(principal)
+            .bind(source)
+            .fetch_one(login)
+            .await
+            .unwrap();
+            assert_eq!(visible, 0);
             let error = sqlx::query(operation)
                 .bind(tenant)
                 .bind(&handle.id)
@@ -2215,7 +2258,7 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         "SELECT NOT has_any_column_privilege('admission_login_contract.runs', 'INSERT')
             AND NOT has_column_privilege('admission_login_contract.runs', 'state', 'UPDATE')
             AND NOT has_column_privilege('admission_login_contract.runs', 'completion', 'UPDATE')
-            AND NOT has_any_column_privilege('admission_login_contract.service_events', 'INSERT, UPDATE')
+            AND NOT has_any_column_privilege('admission_login_contract.service_events', 'SELECT, INSERT, UPDATE')
             AND NOT has_table_privilege('admission_login_contract.service_events', 'DELETE, TRUNCATE')",
     )
     .fetch_one(&api_pool)
@@ -2271,7 +2314,7 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         .execute(&api_pool)
         .await
         .unwrap();
-    let eraser_pool = admission_pool(&pool, "payload_cleanup").await;
+    let eraser_pool = connect_as_login(&pool, "payload_cleanup").await;
     grant_payload_cleanup(&pool, schema, "payload_cleanup").await;
     grant_documented_role(
         &pool,
@@ -2281,7 +2324,7 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         "runtime_worker",
     )
     .await;
-    let worker_pool = admission_pool(&pool, "trusted_dispatch").await;
+    let worker_pool = connect_as_login(&pool, "trusted_dispatch").await;
     let worker = PgStore::connect(worker_pool.clone(), schema, capacity.clone())
         .await
         .unwrap();
