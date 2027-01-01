@@ -526,29 +526,30 @@ impl Operation {
                     _ => None,
                 }));
         for usage in observations {
+            if usage.issue == Some(UsageIssue::Invalid) {
+                continue;
+            }
             let mut reported = Amount::default();
-            if usage.issue != Some(UsageIssue::Invalid) {
-                if usage
-                    .validate_subsets(
-                        usage.input.unwrap_or(u64::MAX),
-                        usage.output.unwrap_or(u64::MAX),
-                    )
-                    .is_ok()
-                {
-                    let tokens = usage
-                        .input
-                        .unwrap_or(0)
-                        .checked_add(usage.output.unwrap_or(0));
-                    tokens_overflowed |= tokens.is_none();
-                    reported.tokens = tokens.unwrap_or(0);
-                    // An overflowing token total does not invalidate a
-                    // separately measured, representable cost.
-                    reported.micro_usd = usage.micro_usd.unwrap_or(0);
-                }
-                for (key, value) in &usage.quantities {
-                    let used = quantities.entry(key.clone()).or_default();
-                    *used = (*used).max(*value);
-                }
+            if usage
+                .validate_subsets(
+                    usage.input.unwrap_or(u64::MAX),
+                    usage.output.unwrap_or(u64::MAX),
+                )
+                .is_ok()
+            {
+                let tokens = usage
+                    .input
+                    .unwrap_or(0)
+                    .checked_add(usage.output.unwrap_or(0));
+                tokens_overflowed |= tokens.is_none();
+                reported.tokens = tokens.unwrap_or(0);
+                // An overflowing token total does not invalidate a
+                // separately measured, representable cost.
+                reported.micro_usd = usage.micro_usd.unwrap_or(0);
+            }
+            for (key, value) in &usage.quantities {
+                let used = quantities.entry(key.clone()).or_default();
+                *used = (*used).max(*value);
             }
             if let Some(svg) = &usage.svg_usage {
                 // The author bill contributes only where it can be added to

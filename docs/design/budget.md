@@ -151,8 +151,15 @@ An attempt with sufficient saved evidence or an unreviewed late result stays
 reserved for ordinary settlement. The store releases the original reservation
 and charges the maximum of the reservation and each observation's valid,
 representable usage for tokens, cost, and named quantities. It compares
-observations of the same attempt without adding them together. The attempt
-retains its partial receipt, observations, and recorded result. Late evidence
+observations of the same attempt without adding them together. An observation
+marked `UsageIssue::Invalid` contributes nothing to the charge, including any
+attached SVG author usage. Other observations of the attempt still count when
+valid. If a token total overflows, the charged token count can stay at the
+reservation while the account is exhausted. To distinguish this case from an
+ordinary reservation charge, check the account's `exhausted` flag and the
+original token counters in the saved evidence alongside `used`. Independently
+representable cost still counts. The attempt retains its partial receipt,
+observations, and recorded result. Late evidence
 follows the ordinary late-result rules and cannot change the posted charge.
 
 ## Shared provider allowances

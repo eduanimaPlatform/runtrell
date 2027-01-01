@@ -1234,7 +1234,7 @@ async fn worker_storage_fixture() -> (PgStore, sqlx::PgPool, PgStore) {
 
 fn worker_with_pending_handler(
     control: PgStore,
-    clock: TestClock,
+    clock: impl Clock + 'static,
 ) -> (
     tokio::task::JoinHandle<Result<()>>,
     watch::Sender<bool>,
@@ -1264,26 +1264,65 @@ fn worker_with_pending_handler(
     (task, stop, claims)
 }
 
+struct ObservedWorkerClock {
+    clock: TestClock,
+    reads: mpsc::UnboundedSender<u64>,
+}
+
+impl Clock for ObservedWorkerClock {
+    fn now(&self) -> u64 {
+        let now = self.clock.now();
+        let _ = self.reads.send(now);
+        now
+    }
+
+    async fn wait_until(&self, deadline: u64) {
+        self.clock.wait_until(deadline).await;
+    }
+}
+
 #[tokio::test]
 async fn worker_retries_transient_claim_and_renewal_until_confirmed_expiry() {
     let (control, pool, store) = worker_storage_fixture().await;
     let clock = TestClock::default();
     clock.set(1);
     let connection = pool.acquire().await.unwrap();
-    let (worker, stop, mut claims) = worker_with_pending_handler(control, clock.clone());
-    // Hold the only control connection past claim acquisition's timeout.
-    tokio::time::sleep(Duration::from_millis(220)).await;
+    let (reads, mut attempts) = mpsc::unbounded_channel();
+    let (worker, stop, mut claims) = worker_with_pending_handler(
+        control,
+        ObservedWorkerClock {
+            clock: clock.clone(),
+            reads,
+        },
+    );
+    let watchdog = Duration::from_secs(60);
+    // The claim loop reads the clock again only after its first acquire fails.
+    for _ in 0..2 {
+        assert_eq!(
+            tokio::time::timeout(watchdog, attempts.recv())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+    }
     drop(connection);
-    let (claim, mut dropped) = tokio::time::timeout(Duration::from_secs(3), claims.recv())
+    let (claim, mut dropped) = tokio::time::timeout(watchdog, claims.recv())
         .await
         .unwrap()
         .unwrap();
     let connection = pool.acquire().await.unwrap();
     clock.set(150);
-    // With the clock fixed, renewal can retry even after the first pool timeout.
-    tokio::time::sleep(Duration::from_millis(260)).await;
+    // The renewal loop reads the fixed clock again after a failed heartbeat.
+    // Ignore reads made before the logical time advanced.
+    tokio::time::timeout(watchdog, async {
+        for _ in 0..2 {
+            while attempts.recv().await.expect("worker clock is live") != 150 {}
+        }
+    })
+    .await
+    .expect("renewal must retry while the control connection remains held");
     drop(connection);
-    let renewed = tokio::time::timeout(Duration::from_secs(3), async {
+    let renewed = tokio::time::timeout(watchdog, async {
         loop {
             let owner = store.get(&claim.run).await.unwrap().owner.unwrap();
             if owner.lease_until > claim.lease_until {
@@ -1300,18 +1339,21 @@ async fn worker_retries_transient_claim_and_renewal_until_confirmed_expiry() {
         Err(mpsc::error::TryRecvError::Empty)
     ));
     let connection = pool.acquire().await.unwrap();
-    // Let the next heartbeat wait on the held connection. Crossing the old
-    // expiry must leave the handler alive under its renewed lease.
-    tokio::time::sleep(Duration::from_millis(130)).await;
+    // Crossing the old expiry must leave the handler alive under its renewed
+    // lease, even when another heartbeat cannot acquire a connection.
     clock.set(claim.lease_until);
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::timeout(watchdog, async {
+        while attempts.recv().await.expect("worker clock is live") != claim.lease_until {}
+    })
+    .await
+    .expect("worker must still advance under its renewed lease");
     assert!(matches!(
         dropped.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
     clock.set(renewed.lease_until);
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), dropped)
+        tokio::time::timeout(watchdog, dropped)
             .await
             .expect("expiry must drop the handler even while storage is unavailable")
             .is_err()
@@ -1324,7 +1366,7 @@ async fn worker_retries_transient_claim_and_renewal_until_confirmed_expiry() {
     assert!(replacement.generation > claim.generation);
     stop.send(true).unwrap();
     drop(connection);
-    tokio::time::timeout(Duration::from_secs(2), worker)
+    tokio::time::timeout(watchdog, worker)
         .await
         .unwrap()
         .unwrap()

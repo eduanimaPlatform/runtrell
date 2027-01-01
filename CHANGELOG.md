@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- When closing a reservation after the usage window, retain observations marked
+  `UsageIssue::Invalid` for audit and exclude them from the charge, including
+  any attached SVG author usage.
+
 ## 0.13.0-rc.27
 
 - Install trusted host DDL with the runtime and the execution service in one

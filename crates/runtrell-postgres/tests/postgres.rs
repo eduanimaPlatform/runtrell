@@ -807,25 +807,34 @@ async fn concurrent_start_deduplicates_and_rejects_different_digest() {
     assert_eq!(s.queue_len().await.unwrap(), 1);
 }
 
-async fn wait_for_blocked_writer<T>(
+async fn wait_for_blocked_writer(blocker: &mut sqlx::PgConnection, pid: i32) {
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn require_blocked_writer<T>(
     blocker: &mut sqlx::PgConnection,
     pid: i32,
-    writer: &tokio::task::JoinHandle<T>,
+    writer: &mut tokio::task::JoinHandle<T>,
 ) {
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            assert!(!writer.is_finished(), "write finished while its lock was held");
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
-            )
-            .bind(pid)
-            .fetch_one(&mut *blocker)
-            .await
-            .unwrap();
-            if waiting {
-                break;
+        tokio::select! {
+            result = writer => {
+                let _ = result.expect("database writer must not panic");
+                panic!("write finished while its lock was held");
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            () = wait_for_blocked_writer(blocker, pid) => {}
         }
     })
     .await
@@ -860,8 +869,8 @@ async fn dropped_save_request_does_not_acknowledge_or_partially_accept_run() {
         .fetch_one(&mut *blocker)
         .await
         .unwrap();
-    let task = tokio::spawn(async move { pending.start(input).await });
-    wait_for_blocked_writer(&mut blocker, pid, &task).await;
+    let mut task = tokio::spawn(async move { pending.start(input).await });
+    require_blocked_writer(&mut blocker, pid, &mut task).await;
     assert_eq!(s.find_request(&spec).await.unwrap(), None);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
@@ -1047,8 +1056,8 @@ async fn locked_free_permits_wait_instead_of_reporting_backpressure() {
             assert_eq!(locked.len(), 1);
             let store = s.clone();
             let request = slot.clone();
-            let task = tokio::spawn(async move { store.acquire(request).await });
-            wait_for_blocked_writer(&mut blocker, pid, &task).await;
+            let mut task = tokio::spawn(async move { store.acquire(request).await });
+            require_blocked_writer(&mut blocker, pid, &mut task).await;
             if commit {
                 blocker.commit().await.unwrap();
             } else {
@@ -1213,9 +1222,15 @@ async fn unrelated_run_update_finishes_while_another_run_row_is_locked() {
     .unwrap();
     let blocked_store = s.clone();
     let blocked_claim = c.clone();
-    let blocked = tokio::spawn(async move { blocked_store.renew(&blocked_claim, 1, 100).await });
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let mut blocked =
+        tokio::spawn(async move { blocked_store.renew(&blocked_claim, 1, 100).await });
+    require_blocked_writer(&mut held, pid, &mut blocked).await;
     let result =
-        tokio::time::timeout(std::time::Duration::from_secs(1), s.renew(&other, 1, 100)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), s.renew(&other, 1, 100)).await;
     assert!(result.unwrap().is_ok());
     assert!(!blocked.is_finished());
     held.rollback().await.unwrap();
@@ -1394,7 +1409,7 @@ async fn concurrent_queue_workers_take_each_entry_once_and_skip_locked_entry() {
     .fetch_one(&mut *held)
     .await
     .unwrap();
-    let other = tokio::time::timeout(std::time::Duration::from_secs(1), s.dequeue(0))
+    let other = tokio::time::timeout(std::time::Duration::from_secs(60), s.dequeue(0))
         .await
         .unwrap()
         .unwrap()
@@ -1521,9 +1536,12 @@ async fn unrelated_budget_and_capacity_progress_while_other_rows_are_locked() {
     .unwrap();
     sqlx::query(&format!("SELECT ordinal FROM \"{schema}\".capacity_slots WHERE scope='g:Model' AND holder=$1 FOR UPDATE"))
         .bind(format!("slot:{}",op.id)).fetch_one(&mut *held).await.unwrap();
-    let b = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        s.begin(
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let b = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let reservation = s.begin(
             &pairs[1].1,
             DispatchRequest::new(
                 "second",
@@ -1533,10 +1551,16 @@ async fn unrelated_budget_and_capacity_progress_while_other_rows_are_locked() {
                 Amount::new(10, 10),
             ),
             0,
-        ),
-    )
+        );
+        tokio::select! {
+            result = reservation => result,
+            () = wait_for_blocked_writer(&mut held, pid) => {
+                panic!("independent reservation waited for the other account or capacity row");
+            }
+        }
+    })
     .await
-    .unwrap()
+    .expect("independent reservation must finish while the other rows are locked")
     .unwrap();
     assert_ne!(op.id, b.id);
     assert_eq!(

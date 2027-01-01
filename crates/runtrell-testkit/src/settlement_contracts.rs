@@ -1339,7 +1339,6 @@ pub async fn reservation_closure_after_usage_window<S: ControlStore>(
                     "failed" => Amount::new(5, 9),
                     "svg-inconsistent" | "svg-token-sum-overflow" => Amount::new(8, 9),
                     "svg-cost-mismatch" => Amount::new(15, 9),
-                    "svg-with-invalid-primary" => Amount::new(7, 7),
                     "primary-cost-overflow" => Amount::new(8, 5),
                     "overflow" | "unmarked-overflow" => Amount::new(5, 99),
                     _ => reserve,
@@ -1348,12 +1347,14 @@ pub async fn reservation_closure_after_usage_window<S: ControlStore>(
             );
             assert_eq!(charged.reserved, Amount::default());
             assert_eq!(charged.unknown, 0);
+            let tokens_overflowed = matches!(
+                source,
+                "overflow" | "unmarked-overflow" | "svg-token-sum-overflow"
+            );
+            assert_eq!(charged.exhausted, tokens_overflowed, "{source}");
             assert_eq!(
                 charged.admission(false),
-                if matches!(
-                    source,
-                    "overflow" | "unmarked-overflow" | "svg-token-sum-overflow"
-                ) {
+                if tokens_overflowed {
                     Err(Error::BudgetAtLimit)
                 } else {
                     Ok(())
