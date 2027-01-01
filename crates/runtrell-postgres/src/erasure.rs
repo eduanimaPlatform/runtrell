@@ -81,7 +81,7 @@ impl PgStore {
     ) -> Result<()> {
         sqlx::query(&format!(
             "UPDATE {}.owner_receipts SET receipt={}.erase_receipt_payload(receipt)
-             WHERE receipt->'run'->>'tenant'=$1 AND receipt->'run'->>'id'=$2
+             WHERE receipt#>>'{{run,tenant}}'=$1 AND receipt#>>'{{run,id}}'=$2
              AND receipt<>{}.erase_receipt_payload(receipt)",
             self.schema, self.schema, self.schema
         ))
@@ -274,6 +274,9 @@ impl PgStore {
                 op.request.recovery_proof = None;
                 op.request.recovery_until = None;
                 op.result = op.result.map(scrub_result);
+                // Erased attempts keep one normalized accounting result. The
+                // control copy is only needed while the operation is live.
+                op.result_metadata_only = false;
                 for usage in &mut op.usage_observations {
                     usage.clear_transcript();
                 }

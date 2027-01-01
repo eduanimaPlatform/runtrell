@@ -2275,3 +2275,59 @@ async fn blocking_handler_poll_prevents_lease_renewal() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn unreadable_unstarted_service_run_releases_its_queue_place() {
+    let url = std::env::var("RUNTRELL_TEST_DATABASE_URL").expect("dedicated database required");
+    let pool = runtrell_postgres::pool_options()
+        .connect(&url)
+        .await
+        .unwrap();
+    let schema = format!("invalid_service_{}", uuid::Uuid::new_v4().simple());
+    let store = PgStore::initialize(pool.clone(), &schema, Capacity::default())
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let account = store
+        .create_account_in(&mut tx, "tenant", Amount::new(100, 100), None)
+        .await
+        .unwrap();
+    let run = store
+        .start_service_in(
+            &mut tx,
+            RunSpec::new("tenant", "unreadable", account, "input"),
+            "source",
+            1,
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(store.queue_len().await.unwrap(), 1);
+    sqlx::query(&format!(
+        "UPDATE {schema}.runs SET request_spec=jsonb_set(request_spec, '{{input}}', 'false')
+         WHERE (tenant,id)=($1,$2)"
+    ))
+    .bind(&run.tenant)
+    .bind(&run.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for now in [2, 3] {
+        assert!(store.claim_next("worker", now, 10).await.unwrap().is_none());
+        let state: serde_json::Value = sqlx::query_scalar(&format!(
+            "SELECT state FROM {schema}.runs WHERE (tenant,id)=($1,$2)"
+        ))
+        .bind(&run.tenant)
+        .bind(&run.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            state,
+            serde_json::json!({"Terminal":{"Failed":"invalid_stored_specification"}})
+        );
+        assert_eq!(store.queue_len().await.unwrap(), 0);
+        assert_eq!(store.slot_count(OperationKind::Run).await.unwrap(), 0);
+    }
+}

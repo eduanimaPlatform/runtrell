@@ -340,7 +340,7 @@ impl<P: Policy> Service<P> {
         let (caller, handle, admission) = self
             .owned(headers, Action::Result, &reference.run_id)
             .await?;
-        let record = self.store.get(&handle).await?;
+        let record = self.store.result_run(&caller, &handle).await?;
         if !matches!(&record.state, RunState::Terminal(_)) {
             return Err(Kind::Pending.into());
         }

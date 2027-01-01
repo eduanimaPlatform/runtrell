@@ -135,6 +135,37 @@ CREATE FUNCTION {{schema}}.owns_service_run(
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.owns_service_run(text, text, text, text) FROM PUBLIC;
 
+-- Admission has no table access to specifications or ownership bindings.
+-- The transport supplies the authenticated tenant, principal and source.
+CREATE FUNCTION {{schema}}.owned_service_admission(
+    target_tenant text, target_id text, owner_principal text, owner_source text
+) RETURNS TABLE(specification_digest text, input_revision text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    SELECT a.specification_digest, a.input_revision FROM {{schema}}.service_admissions a
+    WHERE (a.tenant, a.run_id, a.principal, a.request_source) =
+          (target_tenant, target_id, owner_principal, owner_source)
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.owned_service_admission(text, text, text, text) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.owned_service_result_run(
+    target_tenant text, target_id text, owner_principal text, owner_source text
+) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    saved jsonb;
+BEGIN
+    IF NOT {{schema}}.owns_service_run(target_tenant, target_id, owner_principal, owner_source) THEN
+        RETURN NULL;
+    END IF;
+    SELECT to_jsonb(r) - 'request_spec' INTO saved
+    FROM {{schema}}.runs r
+    WHERE (r.tenant, r.id) = (target_tenant, target_id)
+      AND r.erasure IS NULL AND r.state ? 'Terminal';
+    -- Keep an unavailable owned result distinct from an unknown binding.
+    RETURN coalesce(saved, 'null'::jsonb);
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.owned_service_result_run(text, text, text, text) FROM PUBLIC;
+
 CREATE FUNCTION {{schema}}.request_service_erasure(
     target_tenant text, target_id text, owner_principal text, owner_source text
 ) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -158,9 +189,10 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.clear_run_spec_transcript(jsonb) FROM PUBLIC;
 
-CREATE FUNCTION {{schema}}.cancel_run(
-    target_tenant text, target_id text, owner_principal text, owner_source text
-) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+-- Internal shared transition for owner cancellation and host-authorized
+-- erasure commands. Runtime logins receive only the authorized entry point.
+CREATE FUNCTION {{schema}}.cancel_run_tree(target_tenant text, target_id text)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     targets jsonb;
     current_run {{schema}}.runs%ROWTYPE;
@@ -169,13 +201,7 @@ DECLARE
     purge_now boolean;
     progress jsonb;
 BEGIN
-    IF NOT {{schema}}.owns_service_run(target_tenant, target_id, owner_principal, owner_source) THEN
-        RAISE EXCEPTION USING ERRCODE = 'RT002', MESSAGE = 'Run not found';
-    END IF;
     targets := {{schema}}.lock_run_tree(target_tenant, target_id);
-    IF EXISTS (SELECT FROM {{schema}}.runs WHERE (tenant,id) = (target_tenant,target_id) AND state ? 'Terminal') THEN
-        RETURN;
-    END IF;
     FOR current_handle IN SELECT value FROM jsonb_array_elements(targets) LOOP
         SELECT * INTO STRICT current_run FROM {{schema}}.runs
         WHERE (tenant,id) = (current_handle->>'tenant',current_handle->>'id');
@@ -240,6 +266,18 @@ BEGIN
         WHERE holder = 'queue:' || current_run.tenant || ':' || current_run.id;
     END LOOP;
     PERFORM pg_notify('runtrell_service_ready', '{{schema}}');
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.cancel_run_tree(text, text) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.cancel_run(
+    target_tenant text, target_id text, owner_principal text, owner_source text
+) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF NOT {{schema}}.owns_service_run(target_tenant, target_id, owner_principal, owner_source) THEN
+        RAISE EXCEPTION USING ERRCODE = 'RT002', MESSAGE = 'Run not found';
+    END IF;
+    PERFORM {{schema}}.cancel_run_tree(target_tenant, target_id);
 END
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.cancel_run(text, text, text, text) FROM PUBLIC;

@@ -436,7 +436,14 @@ fn privilege_matrix(
 
 async fn check_documented_privileges(pool: &sqlx::PgPool, schema: &str, role_column: usize) {
     let mut expected = privilege_matrix("#### Table, view and sequence privileges", role_column);
-    type RelationPrivileges = (String, String, Vec<String>, Vec<String>, Vec<String>);
+    type RelationPrivileges = (
+        String,
+        String,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+    );
     let objects: Vec<RelationPrivileges> = sqlx::query_as(
         "SELECT c.relname::text, c.relkind::text,
             CASE WHEN c.relkind = 'S' THEN ARRAY(
@@ -449,6 +456,9 @@ async fn check_documented_privileges(pool: &sqlx::PgPool, schema: &str, role_col
             ) END,
             ARRAY(SELECT a.attname::text FROM pg_attribute a
                 WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND c.relkind <> 'S'
+                AND has_column_privilege(c.oid, a.attnum, 'SELECT') ORDER BY a.attname),
+            ARRAY(SELECT a.attname::text FROM pg_attribute a
+                WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND c.relkind <> 'S'
                 AND has_column_privilege(c.oid, a.attnum, 'INSERT') ORDER BY a.attname),
             ARRAY(SELECT a.attname::text FROM pg_attribute a
                 WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND c.relkind <> 'S'
@@ -456,7 +466,7 @@ async fn check_documented_privileges(pool: &sqlx::PgPool, schema: &str, role_col
          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
          WHERE n.nspname=$1 AND c.relkind IN ('r','v','S')",
     ).bind(schema).fetch_all(pool).await.unwrap();
-    for (name, kind, actual, inserts, updates) in objects {
+    for (name, kind, actual, selects, inserts, updates) in objects {
         let grants = expected
             .remove(name.as_str())
             .expect("object missing from privilege matrix");
@@ -470,7 +480,7 @@ async fn check_documented_privileges(pool: &sqlx::PgPool, schema: &str, role_col
         if kind == "S" {
             continue;
         }
-        for (mode, columns) in [("I", inserts), ("U", updates)] {
+        for (mode, columns) in [("S", selects), ("I", inserts), ("U", updates)] {
             if table.contains(&mode) {
                 continue;
             }
@@ -1966,6 +1976,16 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
     grant_admission(&pool, schema, "reception_rights").await;
     let direct = admission_pool(&pool, "direct_reception").await;
     let api_pool = admission_pool(&pool, "inherited_reception").await;
+    for column in ["spec", "request_spec", "checkpoint", "output"] {
+        let readable: bool = sqlx::query_scalar(
+            "SELECT has_column_privilege('admission_login_contract.runs',$1,'SELECT')",
+        )
+        .bind(column)
+        .fetch_one(&api_pool)
+        .await
+        .unwrap();
+        assert!(!readable, "admission can read Run {column}");
+    }
     check_documented_privileges(&direct, schema, 0).await;
     check_documented_privileges(&api_pool, schema, 0).await;
     for (heading, predicate) in [
@@ -1998,6 +2018,8 @@ async fn admission_login_can_submit_cancel_and_erase_without_writing_execution_o
         ("INSERT (state)", "runs", "direct_reception", &direct),
         ("UPDATE (state)", "runs", "reception_rights", &api_pool),
         ("UPDATE (completion)", "runs", "reception_rights", &api_pool),
+        ("SELECT (spec)", "runs", "direct_reception", &direct),
+        ("SELECT", "service_admissions", "extra_rights", &api_pool),
         (
             "INSERT (snapshot)",
             "service_events",

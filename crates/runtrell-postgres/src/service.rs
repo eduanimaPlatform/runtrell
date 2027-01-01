@@ -48,6 +48,47 @@ fn readiness(schema: &str) -> String {
 }
 
 impl PgStore {
+    // The caller holds the candidate's Run lock. Free capacity only when the
+    // stored ledgers show that no operation, execution or child ever began.
+    async fn close_unreadable_service_run(
+        &self,
+        conn: &mut PgConnection,
+        run: &RunHandle,
+    ) -> Result<bool> {
+        let schema = &self.schema;
+        let active_slot = format!("active:{}", engine::key(run));
+        let closed = sqlx::query(&format!(
+            "UPDATE {schema}.runs r SET owner=NULL, revision=revision+1,
+                state='{{\"Terminal\":{{\"Failed\":\"invalid_stored_specification\"}}}}'
+             WHERE (r.tenant,r.id)=($1,$2) AND NOT r.state ? 'Terminal'
+               AND r.stop IN ('\"NotRequired\"','\"Confirmed\"')
+               AND r.cleanup IN ('\"NotRequired\"','\"Confirmed\"')
+               AND r.settlement IN ('\"NotRequired\"','\"Confirmed\"')
+               AND NOT EXISTS (SELECT FROM {schema}.attempts a WHERE (a.tenant,a.run_id)=($1,$2))
+               AND NOT EXISTS (SELECT FROM {schema}.executions e WHERE (e.tenant,e.run_id)=($1,$2))
+               AND NOT EXISTS (SELECT FROM {schema}.runs child WHERE (child.parent_tenant,child.parent_id)=($1,$2))
+               AND NOT EXISTS (SELECT FROM {schema}.slots p WHERE (p.tenant,p.run)=($1,$2)
+                               AND (p.key<>$3 OR p.kind<>'\"Run\"'))"
+        ))
+        .bind(&run.tenant)
+        .bind(&run.id)
+        .bind(&active_slot)
+        .execute(&mut *conn)
+        .await
+        .map_err(|error| storage("service candidate closure", error))?
+        .rows_affected() == 1;
+        if closed {
+            sqlx::query(&format!("DELETE FROM {schema}.slots WHERE key=$1"))
+                .bind(&active_slot)
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| storage("service candidate slot release", error))?;
+            self.free(conn, &format!("slot:{active_slot}")).await?;
+            self.remove_queue(conn, &engine::key(run)).await?;
+        }
+        Ok(closed)
+    }
+
     /// Stage a root Run in a trusted host transaction. The execution-service
     /// admission login uses its own durable receipt function.
     pub async fn start_service_in(
@@ -236,6 +277,7 @@ impl PgStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| storage("service candidates", e))?;
+        let mut closed_candidate = false;
         for (tenant, id) in candidates {
             if !accepting() {
                 tx.rollback()
@@ -278,7 +320,11 @@ impl PgStore {
                 .and_then(|_| serde_json::from_str::<RunSpec>(&request_spec))
             {
                 storage("service candidate specification", error);
-                pick.rollback()
+                let closed = self.close_unreadable_service_run(&mut pick, &run).await?;
+                closed_candidate |= closed;
+                tracing::warn!(target: "runtrell_postgres::service", run_id = %run.id, closed,
+                    "invalid stored Run specification");
+                pick.commit()
                     .await
                     .map_err(|e| storage("service candidate", e))?;
                 continue;
@@ -321,9 +367,13 @@ impl PgStore {
             self.commit(tx).await?;
             return Ok(Some(claim));
         }
-        tx.rollback()
-            .await
-            .map_err(|e| storage("service dispatch", e))?;
+        if closed_candidate {
+            self.commit(tx).await?;
+        } else {
+            tx.rollback()
+                .await
+                .map_err(|e| storage("service dispatch", e))?;
+        }
         Ok(None)
     }
 

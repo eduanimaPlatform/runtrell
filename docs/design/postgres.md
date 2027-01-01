@@ -316,17 +316,30 @@ binary64 value when read by the runtime.
 Invalid specifications fail with SQLSTATE `22023` before the Run is inserted.
 A holder of the admission login can cause real submissions, cancellations and
 erasure requests on behalf of a Run owner. The service authenticates that owner.
+Admission can read status columns and events. Specification bodies and ownership
+bindings are available through the result and admission functions for an exact
+tenant, Run, principal and source. Direct reads of payload columns, including
+through dependent views, are rejected when the restricted service connects.
 
 `cancel_run` checks the registered tenant, Run, principal and source. It locks
 the Run tree and its attempt records before deriving cleanup requirements.
+Budget account creation can insert only a new account with empty accounting
+counters. The account lock function locks its ancestor chain in account ID order.
 `request_service_erasure` checks the same ownership binding and stores the
 terminal Run tree in `run_erasure_requests`. A trusted worker calls
 `PgStore::stage_erasure` to fence the tree and scrub the SQL copies. A payload
 executor calls `PgStore::erase_staged_payloads` with the root and all external
 payload backends. It reads the saved list, deletes the payloads and passes the
-same list to `finish_run_erasure`. The payload executor is trusted to report real
-deletion. Retry an incomplete request with the same root. The erasure marker
+same list to `finish_run_erasure`. The function also checks the stored SQL
+copies, including control results and the redactable fields of owner receipts.
+Hosts with SQL payloads can enforce their deletion as part of the marker update.
+The payload executor reports deletion from any external store. Retry an incomplete request with the same root. The erasure marker
 becomes `pending` when SQL scrubbing is staged and `done` after payload deletion.
+
+If a saved specification is unreadable, dispatch logs the Run ID. It can release
+the queue and Run permits after locking the row and confirming there are no
+operations, executions, children, or other permits. Runs with possible work
+retain their reservations and cleanup state.
 
 Workers are trusted to write execution and accounting state within the schema.
 Worker IDs and generations distinguish concurrent claims. Use separate schemas
@@ -341,7 +354,7 @@ USAGE (sequence usage). Parentheses restrict a grant to the listed columns.
 | Object | Admission | Worker | Payload executor | Owner |
 |---|---|---|---|---|
 | schema_config | S | S | S | all |
-| runs | S | S,I(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge request_fingerprint),U(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge) | - | all |
+| runs | S(tenant id state cancel stop cleanup settlement completion) | S,I(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge request_fingerprint),U(handle spec request_spec service_root schema revision sequence owner generation state checkpoint cancel stop cleanup settlement settlement_retry delivery output receipt completion phase transcript_purge) | - | all |
 | sessions | - | S,I,U | - | all |
 | budget_accounts | - | S,I,U | - | all |
 | attempts | - | S,I,U | - | all |
@@ -362,7 +375,7 @@ USAGE (sequence usage). Parentheses restrict a grant to the listed columns.
 | service_runs_position_seq | - | USAGE | - | all |
 | service_admission_gate | - | - | - | all |
 | run_erasure_requests | - | S | - | all |
-| service_admissions | S | - | - | all |
+| service_admissions | - | - | - | all |
 | service_events | S | - | - | all |
 
 #### Function execute privileges
@@ -379,30 +392,39 @@ PostgreSQL invokes trigger functions through installed triggers.
 | set_service_capacity_wait | - | yes | - | yes |
 | clear_terminal_service_wait | - | - | - | yes |
 | service_run_spec_valid | - | - | - | yes |
+| create_budget_account | - | yes | - | yes |
+| lock_budget_account | - | yes | - | yes |
 | create_service_run | - | - | - | yes |
 | lock_run_tree | - | - | - | yes |
 | request_run_erasure | - | - | - | yes |
 | lock_erasure_targets | - | yes | - | yes |
 | stage_run_erasure | - | yes | - | yes |
 | ready_erasure_targets | - | - | yes | yes |
+| run_erasure_copies_absent | - | - | - | yes |
 | finish_run_erasure | - | - | yes | yes |
 | service_snapshot | yes | yes | yes | yes |
 | service_record_event | - | - | - | yes |
 | admit_run | yes | - | - | yes |
+| owned_service_admission | yes | - | - | yes |
+| owned_service_result_run | yes | - | - | yes |
 | owns_service_run | - | - | - | yes |
 | request_service_erasure | yes | - | - | yes |
 | clear_run_spec_transcript | - | - | - | yes |
+| cancel_run_tree | - | - | - | yes |
 | cancel_run | yes | - | - | yes |
 
 #### Admission grants
 
 ```sql
 GRANT USAGE ON SCHEMA runtime TO runtime_api;
-GRANT SELECT ON runtime.schema_config, runtime.runs, runtime.service_admissions,
-    runtime.service_events TO runtime_api;
+GRANT SELECT ON runtime.schema_config, runtime.service_events TO runtime_api;
+GRANT SELECT (tenant, id, state, cancel, stop, cleanup, settlement, completion)
+    ON runtime.runs TO runtime_api;
 GRANT EXECUTE ON FUNCTION
     runtime.admit_run(jsonb,jsonb,text,text,text,text,text,text,numeric),
     runtime.cancel_run(text,text,text,text),
+    runtime.owned_service_admission(text,text,text,text),
+    runtime.owned_service_result_run(text,text,text,text),
     runtime.request_service_erasure(text,text,text,text) TO runtime_api;
 ```
 
@@ -434,8 +456,9 @@ GRANT SELECT, INSERT (tenant, run_id, source, ready_at),
     ON runtime.service_runs TO runtime_worker;
 GRANT USAGE ON SEQUENCE runtime.queue_entries_position_seq, runtime.service_runs_position_seq
     TO runtime_worker;
-GRANT EXECUTE ON FUNCTION runtime.set_service_capacity_wait(text,text,text,numeric,numeric,jsonb,numeric)
-    TO runtime_worker;
+GRANT EXECUTE ON FUNCTION runtime.set_service_capacity_wait(text,text,text,numeric,numeric,jsonb,numeric),
+    runtime.create_budget_account(text,text,text,jsonb,jsonb),
+    runtime.lock_budget_account(text,text) TO runtime_worker;
 GRANT SELECT ON runtime.run_erasure_requests TO runtime_worker;
 GRANT EXECUTE ON FUNCTION runtime.lock_erasure_targets(text,text),
     runtime.stage_run_erasure(text,text,jsonb) TO runtime_worker;

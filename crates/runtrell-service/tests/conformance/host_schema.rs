@@ -177,8 +177,7 @@ CREATE RULE host_log_cancel AS ON INSERT TO {{schema}}.host_log
     execute(
         &pool,
         "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON host_admission.host_notes TO host_reception;
-         GRANT USAGE ON SEQUENCE host_admission.host_counter TO host_reception;
-         GRANT SELECT ON host_admission.host_runs TO host_reception",
+         GRANT USAGE ON SEQUENCE host_admission.host_counter TO host_reception",
     )
     .await;
     open().await.unwrap_or_else(|error| panic!("{error:?}"));
@@ -196,6 +195,7 @@ CREATE RULE host_log_cancel AS ON INSERT TO {{schema}}.host_log
             "FUNCTION host_admission.lock_run_tree(text, text)",
         ),
         // Views and rules over a runtime table write it with their owner's rights.
+        ("SELECT", "TABLE host_admission.host_runs"),
         ("UPDATE", "TABLE host_admission.host_runs"),
         ("DELETE", "TABLE host_admission.host_runs_again"),
         ("INSERT", "TABLE host_admission.host_log"),

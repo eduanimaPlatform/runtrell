@@ -35,7 +35,6 @@ pub(crate) enum Scope<'a> {
     Child(&'a RunHandle, &'a str, &'a RunSpec),
     Request(&'a RunSpec),
     Account(Option<&'a str>),
-    LockedAccount(&'a str),
     Slot(&'a str, Option<&'a RunHandle>),
     Queue(&'a QueueEntry),
     Attempt(&'a RunHandle, &'a str, bool),
@@ -621,9 +620,6 @@ impl PgStore {
                 unreachable!("normalized scope")
             }
 
-            Scope::LockedAccount(id) => {
-                self.accounts(conn, &mut s, &[id], &[], write).await?;
-            }
             Scope::Account(id) => {
                 if let Some(id) = id {
                     for v in self

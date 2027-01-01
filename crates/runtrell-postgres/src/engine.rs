@@ -94,6 +94,29 @@ pub(crate) fn claim_run(
     Ok(c)
 }
 
+fn close_run_reservations(s: &mut Ledger, mut run: RunRecord, now: u64) -> Result<()> {
+    let slots = runtrell::budget::close_unresolved_run(
+        &mut run,
+        &mut s.operations,
+        &mut s.accounts,
+        |id| s.unreviewed_late_attempts.contains(id),
+        |child| s.ready_settlement_children.contains(child),
+        now,
+    )?;
+    if !slots.is_empty() {
+        for id in slots {
+            s.slots.remove(&id);
+        }
+        let handle = run.handle.clone();
+        *get_mut(s, &handle)? = run;
+        refresh_settlement(s, &handle);
+        let run_key = key(&handle);
+        s.slots.remove(&format!("active:{run_key}"));
+        s.queue.retain(|e| e.key != run_key);
+    }
+    Ok(())
+}
+
 fn settlement_owner(s: &Ledger, c: &Claim) -> Result<RunRecord> {
     let run = get(s, &c.run)?;
     if !run
@@ -680,7 +703,7 @@ impl RunStore for PgStore {
     }
     async fn terminate_at_reservation(&self, c: &Claim, now: u64) -> Result<()> {
         self.tx(Scope::Run(&c.run, Mode::SettleClose), |s| {
-            let mut run = settlement_owner(s, c)?;
+            let run = settlement_owner(s, c)?;
             if run
                 .owner
                 .as_ref()
@@ -688,25 +711,7 @@ impl RunStore for PgStore {
             {
                 return Err(Error::OwnershipLost);
             }
-            let slots = runtrell::budget::close_unresolved_run(
-                &mut run,
-                &mut s.operations,
-                &mut s.accounts,
-                |id| s.unreviewed_late_attempts.contains(id),
-                |child| s.ready_settlement_children.contains(child),
-                now,
-            )?;
-            if !slots.is_empty() {
-                for id in slots {
-                    s.slots.remove(&id);
-                }
-                *get_mut(s, &c.run)? = run;
-                refresh_settlement(s, &c.run);
-                s.slots
-                    .remove(&format!("active:{}:{}", c.run.tenant, c.run.id));
-                s.queue.retain(|e| e.key != key(&c.run));
-            }
-            Ok(())
+            close_run_reservations(s, run, now)
         })
         .await
     }
@@ -1979,6 +1984,52 @@ impl PgStore {
         })
         .await
     }
+    /// Settle a terminal Run whose remaining sends are stateless models.
+    ///
+    /// The worker uses the database clock and checks the persisted lease,
+    /// operation kinds and accepted external IDs in the settlement transaction.
+    /// Physical cleanup and uncertain external work still require evidence.
+    pub async fn settle_terminal_stateless_models(&self, handle: &RunHandle) -> Result<()> {
+        let mut tx = self.execution_write().await?;
+        let now = crate::persistence::reservation_clock(&mut *tx).await?;
+        self.write_scoped(&mut tx, Scope::Run(handle, Mode::SettleClose), |s| {
+            let mut run = get(s, handle)?.clone();
+            if !matches!(run.state, RunState::Terminal(_))
+                || matches!(run.settlement, Progress::Confirmed | Progress::NotRequired)
+            {
+                return Ok(());
+            }
+            if run
+                .owner
+                .as_ref()
+                .is_some_and(|owner| now < owner.lease_until)
+            {
+                return Err(Error::Pending("terminal model lease".into()));
+            }
+            let mut pending = s
+                .operations
+                .values()
+                .filter(|op| op.run == *handle && !op.settled)
+                .peekable();
+            let cleaned = run.stop == Progress::Confirmed && run.cleanup == Progress::Confirmed;
+            if pending.peek().is_none()
+                || pending.any(|op| {
+                    !matches!(
+                        op.request.kind,
+                        OperationKind::Model | OperationKind::Compaction
+                    ) || (!cleaned && op.accepted_external_id.is_some())
+                })
+            {
+                return Err(Error::Pending("terminal model cleanup".into()));
+            }
+            run.stop = Progress::Confirmed;
+            run.cleanup = Progress::Confirmed;
+            close_run_reservations(s, run, now)
+        })
+        .await?;
+        self.commit(tx).await
+    }
+
     /// Stages a new account with an immutable policy and optional parent.
     /// The host owns the outer commit; an error rolls this call back to its savepoint.
     pub async fn create_account_with_policy_in(
@@ -1989,36 +2040,36 @@ impl PgStore {
         parent: Option<String>,
         policy: AccountPolicy,
     ) -> Result<String> {
-        self.tx_in(tx, Scope::Account(parent.clone().as_deref()), |s| {
-            policy.validate()?;
-            if let Some(id) = &parent {
-                let a = s.accounts.get(id).ok_or(Error::NotFound)?;
-                if a.tenant != tenant && a.tenant != "*" {
-                    return Err(Error::PermissionDenied);
-                }
-            }
-            let id = uuid::Uuid::new_v4().to_string();
-            s.accounts.insert(
-                id.clone(),
-                Account {
-                    id: id.clone(),
-                    tenant: tenant.into(),
-                    parent,
-                    limit,
-                    reserved: Amount::default(),
-                    used: Amount::default(),
-                    unknown: 0,
-                    exhausted: false,
-                    warnings: [0, 0],
-                    policy,
-                    quantity_reserved: BTreeMap::new(),
-                    quantity_used: BTreeMap::new(),
-                    quantity_warnings: BTreeMap::new(),
-                },
-            );
-            Ok(id)
-        })
+        policy.validate()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        use sqlx::Acquire as _;
+        let mut stage = tx
+            .begin()
+            .await
+            .map_err(|error| storage("PgStore::create_budget_account", error))?;
+        sqlx::Executor::execute(&mut *stage, crate::execution::WRITE_SETTINGS)
+            .await
+            .map_err(|error| storage("PgStore::create_budget_account", error))?;
+        let inserted: bool = sqlx::query_scalar(&format!(
+            "SELECT {}.create_budget_account($1,$2,$3,$4,$5)",
+            self.schema
+        ))
+        .bind(&id)
+        .bind(tenant)
+        .bind(parent.as_deref())
+        .bind(json!(limit))
+        .bind(json!(policy))
+        .fetch_one(&mut *stage)
         .await
+        .map_err(|error| storage("PgStore::create_budget_account", error))?;
+        if !inserted {
+            return Err(Error::PermissionDenied);
+        }
+        stage
+            .commit()
+            .await
+            .map_err(|error| storage("PgStore::create_budget_account", error))?;
+        Ok(id)
     }
     /// Stages an account using the default policy; the host commits the transaction.
     pub async fn create_account_in(
@@ -2042,13 +2093,43 @@ impl PgStore {
         tenant: &str,
         id: &str,
     ) -> Result<Account> {
-        self.tx_in(tx, Scope::LockedAccount(id), |s| {
-            let account = s.accounts.get(id).ok_or(Error::NotFound)?;
-            if account.tenant != tenant {
-                return Err(Error::PermissionDenied);
-            }
-            Ok(account.clone())
-        })
+        use sqlx::Acquire as _;
+        let mut stage = tx
+            .begin()
+            .await
+            .map_err(|error| storage("PgStore::lock_budget_account", error))?;
+        sqlx::Executor::execute(&mut *stage, crate::execution::WRITE_SETTINGS)
+            .await
+            .map_err(|error| storage("PgStore::lock_budget_account", error))?;
+        let value: Option<Value> = sqlx::query_scalar(&format!(
+            "SELECT {}.lock_budget_account($1,$2)",
+            self.schema
+        ))
+        .bind(id)
+        .bind(tenant)
+        .fetch_one(&mut *stage)
         .await
+        .map_err(|error| storage("PgStore::lock_budget_account", error))?;
+        if let Some(value) = value {
+            let account = decode(value)?;
+            stage
+                .commit()
+                .await
+                .map_err(|error| storage("PgStore::lock_budget_account", error))?;
+            return Ok(account);
+        }
+        let exists: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS (SELECT FROM {}.budget_accounts WHERE id=$1)",
+            self.schema
+        ))
+        .bind(id)
+        .fetch_one(&mut *stage)
+        .await
+        .map_err(|error| storage("PgStore::lock_budget_account", error))?;
+        Err(if exists {
+            Error::PermissionDenied
+        } else {
+            Error::NotFound
+        })
     }
 }

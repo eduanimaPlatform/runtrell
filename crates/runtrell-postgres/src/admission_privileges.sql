@@ -41,7 +41,20 @@ SELECT EXISTS (
            SELECT FROM protected p JOIN pg_catalog.pg_class c ON c.oid = p.oid
            WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
              AND (pg_catalog.has_table_privilege(r.oid, c.oid, 'DELETE, TRUNCATE, TRIGGER')
-               OR pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT, UPDATE, REFERENCES'))
+               OR pg_catalog.has_any_column_privilege(r.oid, c.oid, 'INSERT, UPDATE, REFERENCES')
+               OR EXISTS (
+                   SELECT FROM pg_catalog.pg_attribute a
+                   WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                     AND NOT (
+                         c.relnamespace = n.oid AND (
+                             c.relname IN ('schema_config', 'service_events')
+                             OR (c.relname = 'runs' AND a.attname IN (
+                                 'tenant', 'id', 'state', 'cancel', 'stop', 'cleanup', 'settlement', 'completion'
+                             ))
+                         )
+                     )
+                     AND pg_catalog.has_column_privilege(r.oid, c.oid, a.attnum, 'SELECT')
+               ))
        )
        OR EXISTS (
            SELECT FROM pg_catalog.pg_class c
@@ -57,6 +70,7 @@ SELECT EXISTS (
                OR (p.proname || '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')'
                      = ANY($3)
                  AND p.proname NOT IN ('admit_run', 'cancel_run', 'request_service_erasure',
+                    'owned_service_admission', 'owned_service_result_run',
                     'service_snapshot', 'erase_svg_reported', 'erase_receipt_payload', 'immutable_owner_receipt')
                  AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE')))
        )

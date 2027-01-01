@@ -47,6 +47,55 @@ CREATE TABLE {{schema}}.budget_accounts (
     unknown numeric(20,0) NOT NULL, exhausted boolean NOT NULL, warnings jsonb NOT NULL, policy jsonb NOT NULL, quantity_reserved jsonb NOT NULL, quantity_used jsonb NOT NULL, quantity_warnings jsonb NOT NULL
 );
 CREATE INDEX account_parent ON {{schema}}.budget_accounts(parent);
+-- Admission may create a new account but cannot change saved accounting.
+CREATE FUNCTION {{schema}}.create_budget_account(
+    account_id text, account_tenant text, parent_id text, spend_limit jsonb, account_policy jsonb
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF parent_id IS NOT NULL THEN
+        PERFORM FROM {{schema}}.budget_accounts a WHERE a.id = parent_id;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION USING ERRCODE = 'RT002', MESSAGE = 'Budget account not found';
+        END IF;
+        IF NOT EXISTS (
+            SELECT FROM {{schema}}.budget_accounts a
+            WHERE a.id = parent_id AND a.tenant IN (account_tenant, '*')
+        ) THEN
+            RETURN false;
+        END IF;
+    END IF;
+    INSERT INTO {{schema}}.budget_accounts
+        (id, tenant, parent, "limit", policy, reserved, used, unknown, exhausted, warnings,
+         quantity_reserved, quantity_used, quantity_warnings)
+    VALUES (account_id, account_tenant, parent_id, spend_limit, account_policy,
+            '{"tokens":0,"micro_usd":0}', '{"tokens":0,"micro_usd":0}', 0, false, '[0,0]',
+            '{}', '{}', '{}');
+    RETURN true;
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.create_budget_account(text, text, text, jsonb, jsonb) FROM PUBLIC;
+
+CREATE FUNCTION {{schema}}.lock_budget_account(account_id text, account_tenant text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    saved jsonb;
+BEGIN
+    -- The same order as reservation and settlement, including shared ancestors.
+    PERFORM FROM {{schema}}.budget_accounts a
+    WHERE a.id IN (
+        WITH RECURSIVE chain AS (
+            SELECT id,parent FROM {{schema}}.budget_accounts WHERE (id, tenant) = (account_id, account_tenant)
+            UNION SELECT p.id,p.parent FROM {{schema}}.budget_accounts p JOIN chain c ON p.id = c.parent
+        )
+        SELECT id FROM chain
+    ) ORDER BY a.id FOR UPDATE;
+    SELECT to_jsonb(a) INTO saved FROM {{schema}}.budget_accounts a
+    WHERE (a.id, a.tenant) = (account_id, account_tenant);
+    RETURN saved;
+END
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.lock_budget_account(text, text) FROM PUBLIC;
+
 CREATE TABLE {{schema}}.attempts (
     id text PRIMARY KEY, run jsonb NOT NULL,
     tenant text GENERATED ALWAYS AS (run->>'tenant') STORED NOT NULL,
@@ -147,6 +196,9 @@ CREATE TABLE {{schema}}.owner_receipts (
     receipt jsonb NOT NULL,
     CHECK (key = receipt->'command'->>'key')
 );
+CREATE INDEX owner_receipts_run ON {{schema}}.owner_receipts
+    ((receipt#>>'{run,tenant}'), (receipt#>>'{run,id}'));
+
 
 -- Only opaque SVG provider JSON is redacted from immutable owner accounting
 -- receipts. Normalized counters, model, price, amount and basis remain intact.
@@ -677,6 +729,70 @@ END
 $$;
 REVOKE ALL ON FUNCTION {{schema}}.ready_erasure_targets(text, text) FROM PUBLIC;
 
+-- An erased attempt has one normalized accounting result. Check that
+-- the control copy is gone and no payload remains in the retained result.
+CREATE FUNCTION {{schema}}.run_erasure_copies_absent(target_tenant text, target_id text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT EXISTS (
+        SELECT FROM {{schema}}.runs r
+        WHERE (r.tenant, r.id) = (target_tenant, target_id)
+          AND r.owner IS NULL
+          AND r.stop IN ('"NotRequired"','"Confirmed"')
+          AND r.cleanup IN ('"NotRequired"','"Confirmed"')
+          AND r.settlement IN ('"NotRequired"','"Confirmed"')
+          AND NOT (
+               r.spec->>'input' IS DISTINCT FROM ''
+               OR r.spec->'images' IS DISTINCT FROM '[]'::jsonb
+               OR r.spec#>>'{continuation,instruction}' IS DISTINCT FROM ''
+               OR COALESCE(r.spec->'phases', '[]') <> '[]'
+               OR COALESCE(r.spec#>'{completion,output_schema}', 'null') <> 'null'
+               OR r.request_spec->>'input' IS DISTINCT FROM ''
+               OR r.request_spec->'images' IS DISTINCT FROM '[]'::jsonb
+               OR r.request_spec#>>'{continuation,instruction}' IS DISTINCT FROM ''
+               OR COALESCE(r.request_spec->'phases', '[]') <> '[]'
+               OR COALESCE(r.request_spec#>'{completion,output_schema}', 'null') <> 'null'
+               OR COALESCE(r.checkpoint, 'null') <> 'null'
+               OR COALESCE(r.phase, 'null') <> 'null'
+               OR COALESCE(r.output, 'null') <> 'null'
+               OR COALESCE(r.receipt, 'null') <> 'null'
+          )
+    ) AND NOT EXISTS (
+        SELECT FROM {{schema}}.executions e WHERE (e.tenant, e.run_id) = (target_tenant, target_id)
+    ) AND NOT EXISTS (
+        SELECT FROM {{schema}}.attempts a
+        WHERE (a.tenant, a.run_id) = (target_tenant, target_id) AND (
+            NOT a.settled OR COALESCE(a.request->'input', 'null') <> 'null'
+            OR COALESCE(a.request->'model_input_json', '"null"') <> '"null"'
+            OR COALESCE(a.unsettled_result, 'null') <> 'null'
+            OR COALESCE(a.control_result, 'null') <> 'null'
+            OR EXISTS (SELECT FROM {{schema}}.late_results l WHERE l.operation = a.id)
+            OR EXISTS (
+                SELECT FROM (VALUES (a.result)) AS c(result)
+                WHERE coalesce(c.result#>'{Applied,output}', 'null') <> 'null'
+                   OR coalesce(c.result#>'{Applied,physical_evidence}', 'null') <> 'null'
+                   OR coalesce(c.result#>'{Applied,external_id}', 'null') <> 'null'
+                   OR coalesce(c.result#>'{Failed,physical_evidence}', 'null') <> 'null'
+                   OR coalesce(c.result#>'{Failed,repair_hint}', 'null') <> 'null'
+                   OR coalesce(c.result#>'{Failed,provider_diagnostic}', 'null') <> 'null'
+                   OR coalesce(c.result#>>'{Failed,code}', 'erased') <> 'erased'
+                   OR coalesce(c.result#>>'{Accepted,external_id}', '') <> ''
+                   OR c.result#>'{Ambiguous,evidence,Provider}' IS NOT NULL
+                   OR EXISTS (
+                       SELECT FROM (VALUES (c.result#>'{Applied,usage,svg_usage}'),
+                                           (c.result#>'{Failed,usage,svg_usage}')) AS evidence(svg)
+                       WHERE jsonb_typeof(evidence.svg) = 'object'
+                         AND evidence.svg->'reported' IS DISTINCT FROM {{schema}}.erase_svg_reported(evidence.svg)
+                   )
+            )
+        )
+    ) AND NOT EXISTS (
+        SELECT FROM {{schema}}.owner_receipts o
+        WHERE (o.receipt#>>'{run,tenant}', o.receipt#>>'{run,id}') = (target_tenant, target_id)
+          AND o.receipt <> {{schema}}.erase_receipt_payload(o.receipt)
+    )
+$$;
+REVOKE ALL ON FUNCTION {{schema}}.run_erasure_copies_absent(text, text) FROM PUBLIC;
+
 CREATE FUNCTION {{schema}}.finish_run_erasure(target_tenant text, target_id text, erased_targets jsonb)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -690,9 +806,9 @@ BEGIN
     IF {{schema}}.lock_run_tree(target_tenant, target_id) IS DISTINCT FROM saved OR EXISTS (
         SELECT FROM jsonb_array_elements(saved) item
         JOIN {{schema}}.runs r ON (r.tenant,r.id) = (item->>'tenant',item->>'id')
-        WHERE r.erasure IS NULL
+        WHERE r.erasure IS NULL OR NOT {{schema}}.run_erasure_copies_absent(r.tenant, r.id)
     ) THEN
-        RAISE EXCEPTION USING ERRCODE = 'RT003', MESSAGE = 'Run erasure has not been staged';
+        RAISE EXCEPTION USING ERRCODE = 'RT003', MESSAGE = 'Run erasure still has stored copies';
     END IF;
     UPDATE {{schema}}.runs r SET erasure = 'done'
     FROM jsonb_array_elements(saved) item
